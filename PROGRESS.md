@@ -31,9 +31,13 @@
   - 依赖 DAG 焊接指南（两段式留脚防堵孔、换脚强制 `format_pin_label` 物理引脚标注、NetTie 显式指引、万用表 `must_be_connected`/`must_not_short` 检查表、`candidate_content_hash` 防过期、硬门控 DRC 拦截 `blocked_invalid` 导出）。
   - 1:1 毫米级正面装配图与翻书式镜像背视图 SVG（严格经 `geometry_kernel` 变换，内置 X/Y 50mm 标尺、10 孔间隔 25.40mm 校验标尺、`TOP-L` 角标、极性镜像符号及“严禁适应页面”警告），支持 `<workspace>/exports/<project_id>/` 沙箱与覆盖策略。
 - **本地工程存储、快照回滚与 Schema 迁移**：`perfpilot/storage.py`
-  - `.perfproj.json` 原子写盘、乐观版本检查（`RevisionConflictError`）、`.snapshots/` 写前备份与字节级哈希一致回滚、`2.0.0 → 2.1.0 → 2.2.0` 链式迁移（含写前备份、未映射字段保留与异常原子回滚）以及实焊验收记录 `record_prototype_verification`。
+  - `.perfproj.json` 原子写盘、乐观版本检查（`RevisionConflictError`）、`.snapshots/` 写前备份与字节级哈希一致回滚、`2.0.0 → 2.1.0 → 2.2.0` 链式迁移（含写前备份、未映射字段保留、风险状态补全与异常原子回滚）以及实焊验收记录 `record_prototype_verification`。
 - **Typer 命令行工具**：`perfpilot/cli.py`, `perfpilot/__main__.py`
   - 支持 `uv run python -m perfpilot <import|benchmark|solve|drc|export|migrate|rollback|verify>` 全流程操作。
+- **几何内核统一与 DRC 盲区封堵加固**：
+  - 所有 2D 几何计算（含线段-矩形相交、线段交点、正交路径展开、离散网格段/区间扫描叠线检测、NumPy 批量矩形重叠与坐标轴计算）已全部统一收归 `perfpilot/geometry_kernel.py`，删除 `placement.py` 私自手写的坐标/矩形函数，切断 `router.py` 对 `drc/checks.py` 的反向依赖。
+  - 封堵 3 个 DRC 漏检盲区：长直压缩裸线/弯脚路径先逐格展开再查异网平行连锡（覆盖无裸线连接的异网器件引脚焊盘）与 2~3 格直弯脚跨占孔冲突（`sequence_conflict`）；绝缘线叠层检查改为离散网格段+区间扫描，彻底拦截 3 根共线错位叠线；正式接通 `clearance_keepout_mm`（几何硬拦截+摆件避让）与 `solder_access_zones`（烙铁头可达性预警）。
+  - 修复 `tests/test_cli.py` 在 Windows GBK 环境下的 UTF-8 子进程解码问题，并在 `tests/test_drc.py` 与 `tests/test_geometry_kernel.py` 补齐防复发回归测试。
 
 ## 测试运行方式
 
@@ -43,4 +47,4 @@
 uv run pytest -v
 ```
 
-当前 `tests/` 下共 10 个测试文件（新增 `test_export.py`、`test_storage.py`、`test_cli.py`），**48 项测试 100% 全部通过**（T1~T4 均求解为 `success` 且完成 1:1 SVG 与焊接指南导出，T5 诚实拦截为 `failed` 并阻断导出）。
+当前 `tests/` 下共 10 个测试文件，**54 项测试 100% 全部通过**（`54 passed in 186.83s`，含 3 个 DRC 盲区防复发测试、`clearance_keepout_mm` / `solder_access_zones` 接入测试、几何内核模块边界守卫测试，以及 T1~T4 求解导出和 T5 硬拦截测试）。

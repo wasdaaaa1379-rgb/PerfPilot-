@@ -76,7 +76,7 @@ def _clean_t1_placements_and_routing() -> tuple[ProjectDocument, list[PlacementI
 
     routing = RoutingSolution(
         bottom_bare_traces=[
-            # VCC_5V: J1.1(0,2) -> R1.1(3,2) -> (3,1) -> (2,1) -> (2,8) -> R3.1(3,8)
+            # VCC_5V: J1.1(0,2) -> (0,0) -> (3,0) -> R1.1(3,2) -> (4,2) -> (4,6) -> (3,6) -> R3.1(3,8)
             BottomBareTrace(
                 trace_id="tr_vcc",
                 net_id="VCC_5V",
@@ -84,17 +84,19 @@ def _clean_t1_placements_and_routing() -> tuple[ProjectDocument, list[PlacementI
                 end_pad=r3.pin_grid_map["1"],
                 path_points=[
                     GridPoint(x=0, y=2),
+                    GridPoint(x=0, y=0),
+                    GridPoint(x=3, y=0),
                     GridPoint(x=3, y=2),
-                    GridPoint(x=3, y=1),
-                    GridPoint(x=2, y=1),
-                    GridPoint(x=2, y=8),
+                    GridPoint(x=4, y=2),
+                    GridPoint(x=4, y=6),
+                    GridPoint(x=3, y=6),
                     GridPoint(x=3, y=8),
                 ],
                 routing_method="tinned_copper_wire",
                 trace_width_mm=0.6,
                 wire_diameter_mm=0.6,
             ),
-            # GND: J1.2(0,3) -> (0,10) -> (9,10) -> D1.2(9,8) -> R2.2(9,5)
+            # GND: J1.2(0,3) -> (2,3) -> (2,5) -> (1,5) -> (1,10) -> (9,10) -> D1.2(9,8) -> R2.2(9,5)
             BottomBareTrace(
                 trace_id="tr_gnd",
                 net_id="GND",
@@ -102,7 +104,9 @@ def _clean_t1_placements_and_routing() -> tuple[ProjectDocument, list[PlacementI
                 end_pad=r2.pin_grid_map["2"],
                 path_points=[
                     GridPoint(x=0, y=3),
-                    GridPoint(x=1, y=3),
+                    GridPoint(x=2, y=3),
+                    GridPoint(x=2, y=5),
+                    GridPoint(x=1, y=5),
                     GridPoint(x=1, y=10),
                     GridPoint(x=9, y=10),
                     GridPoint(x=9, y=8),
@@ -672,3 +676,230 @@ def test_cat6_solder_bridge_three_tiers_and_ranking() -> None:
     )
     ranked = rank_candidates([c_invalid, c_low, c_high])
     assert [c.candidate_id for c in ranked] == ["high", "low", "bad"]
+
+
+def test_blind_spot_a_compressed_parallel_bare_traces_and_adjacent_pin_pad() -> None:
+    """Blind Spot A: long compressed straight bare traces and bare traces passing 1-grid next to a foreign pin pad."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+
+    # 1. Compressed parallel straight bare traces: (0,20)->(12,20) vs (2,21)->(10,21)
+    parallel_routing = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *routing.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="tr_long_vcc",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=0, y=20),
+                    end_pad=GridPoint(x=12, y=20),
+                    path_points=[GridPoint(x=0, y=20), GridPoint(x=12, y=20)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+                BottomBareTrace(
+                    trace_id="tr_long_gnd",
+                    net_id="GND",
+                    start_pad=GridPoint(x=2, y=21),
+                    end_pad=GridPoint(x=10, y=21),
+                    path_points=[GridPoint(x=2, y=21), GridPoint(x=10, y=21)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+            ]
+        }
+    )
+    rep_par = evaluate_candidate(proj, pls, parallel_routing)
+    assert rep_par.solderability_status == "pass_with_risk_confirmation"
+    assert any(
+        v.code == "routing_solder_bridge_risk" and v.action_level == "confirm_required"
+        for v in rep_par.violations
+    )
+
+    # 2. Bare trace passing 1 grid adjacent to a foreign-net component pin pad (D1.1 at (8,8), LED_A)
+    adj_pin_routing = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *routing.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="tr_vcc_near_d1",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=7, y=7),
+                    end_pad=GridPoint(x=8, y=7),
+                    path_points=[GridPoint(x=7, y=7), GridPoint(x=8, y=7)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+            ]
+        }
+    )
+    rep_adj = evaluate_candidate(proj, pls, adj_pin_routing)
+    assert rep_adj.solderability_status == "pass_with_risk_confirmation"
+    assert any(
+        v.code == "routing_solder_bridge_risk" and set(v.involved_nets) == {"LED_A", "VCC_5V"}
+        for v in rep_adj.violations
+    )
+
+
+def test_blind_spot_b_straight_bent_lead_crossing_occupied_hole() -> None:
+    """Blind Spot B: straight 2-3 grid BentLeadBridge [start, end] crossing another component's pin hole."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # R3.2 is at (5,8), D1.1 is at (8,8) (3 grids). Place an extra LED or move R1 so a pin sits at (7,8) on LED_A?
+    # Better: use R1.2 at (6,2) -> (6,5) R2.1, and place D1 at (6,3) or test with a 2-grid bent lead crossing R1.2.
+    # Place D1 at (6,3) (pins (6,3) & (7,3)), and bend R1.2(6,2) -> (6,4) -> (6,5) R2.1(V_DIV) with compressed [start, end]!
+    j1, r1, r2, r3, _ = pls
+    d1_blocking = _place(proj, "D1", GridPoint(x=6, y=3), rotation=0)  # pin1=(6,3), pin2=(7,3)
+    pls_blocking = [j1, r1, r2, r3, d1_blocking]
+
+    routing_bad_bend = routing.model_copy(
+        update={
+            "bottom_bare_traces": [t for t in routing.bottom_bare_traces if t.trace_id != "tr_div"],
+            "bent_lead_bridges": [
+                BentLeadBridge(
+                    bridge_id="br_cross_hole",
+                    net_id="V_DIV",
+                    source_refdes="R1",
+                    source_physical_pin="2",
+                    target_pad=r2.pin_grid_map["1"],  # (6,5)
+                    target_refdes_pin="R2.1",
+                    path_points=[r1.pin_grid_map["2"], r2.pin_grid_map["1"]],  # compressed [(6,2), (6,5)]
+                    lead_diameter_mm=0.6,
+                    bend_length_grids=3,
+                )
+            ],
+        }
+    )
+    rep = evaluate_candidate(proj, pls_blocking, routing_bad_bend)
+    assert rep.software_solderable is False
+    assert rep.solderability_status == "blocked_invalid"
+    assert any(
+        v.code == "sequence_conflict" and GridPoint(x=6, y=3) in v.coords
+        for v in rep.violations
+    )
+
+
+def test_blind_spot_c_three_collinear_staggered_ok_wires() -> None:
+    """Blind Spot C: 3 collinear staggered bottom OK wires overlapping on x=2..8 must trigger insulated_stack_overload."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    staggered_ok = routing.model_copy(
+        update={
+            "bottom_insulated_wires": [
+                BottomInsulatedWire(
+                    wire_id="ok_1",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=0, y=22),
+                    end_pad=GridPoint(x=10, y=22),
+                    waypoints=[GridPoint(x=0, y=22), GridPoint(x=10, y=22)],
+                    height_mm=0.4,
+                    length_mm=25.4,
+                ),
+                BottomInsulatedWire(
+                    wire_id="ok_2",
+                    net_id="GND",
+                    start_pad=GridPoint(x=0, y=22),
+                    end_pad=GridPoint(x=8, y=22),
+                    waypoints=[GridPoint(x=0, y=22), GridPoint(x=8, y=22)],
+                    height_mm=0.4,
+                    length_mm=20.32,
+                ),
+                BottomInsulatedWire(
+                    wire_id="ok_3",
+                    net_id="V_DIV",
+                    start_pad=GridPoint(x=2, y=22),
+                    end_pad=GridPoint(x=10, y=22),
+                    waypoints=[GridPoint(x=2, y=22), GridPoint(x=10, y=22)],
+                    height_mm=0.4,
+                    length_mm=20.32,
+                ),
+            ]
+        }
+    )
+    rep = evaluate_candidate(proj, pls, staggered_ok)
+    assert rep.software_solderable is False
+    assert rep.solderability_status == "blocked_invalid"
+    assert any(v.code == "insulated_stack_overload" for v in rep.violations)
+
+
+def test_clearance_keepout_and_solder_access_zones_wired() -> None:
+    """Verify clearance_keepout_mm (hard error + placer avoidance) and solder_access_zones (warning)."""
+    from perfpilot.models import LockedPlacement
+    from perfpilot.solver.placement import place_components
+
+    # 1. clearance_keepout_mm on terminal_2p_5mm (south keepout: y_min=3.8..y_max=8.0)
+    board = get_board_preset("perf_5x7cm")
+    nl = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(refdes="J1", part_def_id="conn_terminal_2p", footprint_id="terminal_2p_5mm", value="5V"),
+            ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="1k"),
+        ],
+        nets=[
+            NetDef(
+                net_id="N1",
+                name="N1",
+                net_class="power",
+                nodes=[NetNode(refdes="J1", logical_pin="1"), NetNode(refdes="R1", logical_pin="1")],
+                verified_by_user=True,
+            ),
+            NetDef(
+                net_id="N2",
+                name="N2",
+                net_class="ground",
+                nodes=[NetNode(refdes="J1", logical_pin="2"), NetNode(refdes="R1", logical_pin="2")],
+                verified_by_user=True,
+            ),
+        ],
+    )
+    parts, fps = resolve_libraries_for_netlist(nl)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="keepout-test",
+        name="Keepout Test",
+        created_at="2026-12-13T18:00:00+08:00",
+        updated_at="2026-12-13T18:00:00+08:00",
+        board=board,
+        netlist=nl,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            locked_placements=[LockedPlacement(refdes="J1", variant_id="standard", origin=GridPoint(x=4, y=4), rotation=0)]
+        ),
+    )
+    # R1 placed at y=6 (2 grids south of J1): body doesn't overlap J1 body (y_max=3.8), but enters keepout (3.8..8.0)
+    j1_pl = _place(proj, "J1", GridPoint(x=4, y=4), rotation=0)
+    r1_bad = _place(proj, "R1", GridPoint(x=4, y=6), rotation=0)
+    rep_ko = evaluate_candidate(proj, [j1_pl, r1_bad], RoutingSolution())
+    assert rep_ko.software_solderable is False
+    assert any(v.code == "clearance_keepout_conflict" for v in rep_ko.violations)
+
+    # Placer must respect J1's clearance_keepout_mm and place R1 outside it
+    res = place_components(proj)
+    assert not res.failure_reasons
+    rep_placed = evaluate_candidate(proj, res.placements, RoutingSolution())
+    assert not any(v.code == "clearance_keepout_conflict" for v in rep_placed.violations)
+
+    # 2. solder_access_zones on axial_0.25w (min_clear_radius_mm=1.2) blocked by adjacent body or OK wire
+    proj_t1, pls_t1, routing_t1 = _clean_t1_placements_and_routing()
+    # Run an unrelated bottom OK wire right across R1.1 (3,2) without terminating there
+    wire_blocking_pad = routing_t1.model_copy(
+        update={
+            "bottom_insulated_wires": [
+                BottomInsulatedWire(
+                    wire_id="ok_block",
+                    net_id="GND",
+                    start_pad=GridPoint(x=3, y=0),
+                    end_pad=GridPoint(x=3, y=4),
+                    waypoints=[GridPoint(x=3, y=0), GridPoint(x=3, y=4)],
+                    height_mm=0.55,
+                    length_mm=10.16,
+                )
+            ]
+        }
+    )
+    rep_access = evaluate_candidate(proj_t1, pls_t1, wire_blocking_pad)
+    assert any(
+        v.code == "solder_access_blocked" and "R1" in v.involved_refdes
+        for v in rep_access.violations
+    )

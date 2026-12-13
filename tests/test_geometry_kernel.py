@@ -208,3 +208,74 @@ def test_compute_placement_geometry() -> None:
     assert pin_map["2"] == GridPoint(x=2, y=3)
     assert len(body_rects) == 1
     assert courtyard.x_min < courtyard.x_max
+
+
+def test_unified_kernel_paths_intersections_stacks_and_numpy_batch() -> None:
+    board = _make_board(cols=16, rows=26)
+
+    # 1. expand_ortho_grid_path: orthogonal + diagonal safety
+    ortho = gk.expand_ortho_grid_path([GridPoint(x=0, y=0), GridPoint(x=3, y=0), GridPoint(x=3, y=2)])
+    assert ortho == [
+        GridPoint(x=0, y=0),
+        GridPoint(x=1, y=0),
+        GridPoint(x=2, y=0),
+        GridPoint(x=3, y=0),
+        GridPoint(x=3, y=1),
+        GridPoint(x=3, y=2),
+    ]
+    diag = gk.expand_ortho_grid_path([GridPoint(x=0, y=0), GridPoint(x=2, y=2)])
+    assert diag == [GridPoint(x=0, y=0), GridPoint(x=2, y=2)]
+
+    # 2. segment_intersects_rect_mm & segment_intersection_point_mm
+    rect = RectMM(x_min=5.0, y_min=5.0, x_max=10.0, y_max=10.0)
+    assert gk.segment_intersects_rect_mm(PointMM(x_mm=0.0, y_mm=7.0), PointMM(x_mm=12.0, y_mm=7.0), rect) is True
+    assert gk.segment_intersects_rect_mm(PointMM(x_mm=0.0, y_mm=1.0), PointMM(x_mm=12.0, y_mm=1.0), rect) is False
+    ix = gk.segment_intersection_point_mm(
+        PointMM(x_mm=0.0, y_mm=0.0),
+        PointMM(x_mm=4.0, y_mm=4.0),
+        PointMM(x_mm=0.0, y_mm=4.0),
+        PointMM(x_mm=4.0, y_mm=0.0),
+    )
+    assert ix is not None and ix.x_mm == pytest.approx(2.0) and ix.y_mm == pytest.approx(2.0)
+
+    # 3. find_insulated_wire_stacks: 3 collinear staggered wires + same-net shared terminal exemption
+    stacks = gk.find_insulated_wire_stacks(
+        [
+            ([GridPoint(x=0, y=22), GridPoint(x=10, y=22)], "N1", 0.4),
+            ([GridPoint(x=0, y=22), GridPoint(x=8, y=22)], "N2", 0.4),
+            ([GridPoint(x=2, y=22), GridPoint(x=10, y=22)], "N3", 0.4),
+        ],
+        board,
+    )
+    assert any(len(idxs) == 3 and total_h == pytest.approx(1.2) for _, idxs, total_h in stacks)
+
+    same_net_terminal_only = gk.find_insulated_wire_stacks(
+        [
+            ([GridPoint(x=1, y=1), GridPoint(x=1, y=4)], "VCC", 0.5),
+            ([GridPoint(x=1, y=4), GridPoint(x=4, y=4)], "VCC", 0.5),
+        ],
+        board,
+    )
+    assert same_net_terminal_only == []
+
+    # 4. NumPy batch rect overlap APIs
+    arr = gk.rect_tuples_to_array([(0.0, 0.0, 4.0, 4.0), (10.0, 10.0, 14.0, 14.0)])
+    assert gk.any_rect_overlaps_array([(3.0, 3.0, 5.0, 5.0)], arr) is True
+    assert gk.any_rect_overlaps_array([(5.0, 5.0, 9.0, 9.0)], arr) is False
+    assert gk.count_rect_overlaps_array((2.0, 2.0, 12.0, 12.0), arr) == 2
+
+
+def test_geometry_kernel_module_boundaries() -> None:
+    """Guard against reverse drc.checks imports in router and duplicate geometry helpers in placement."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    router_src = (root / "perfpilot" / "solver" / "router.py").read_text(encoding="utf-8")
+    assert "drc.checks" not in router_src
+
+    placement_tree = ast.parse((root / "perfpilot" / "solver" / "placement.py").read_text(encoding="utf-8"))
+    func_names = {node.name for node in ast.walk(placement_tree) if isinstance(node, ast.FunctionDef)}
+    assert "_rotate_rect_tuple" not in func_names
+    assert "_tuple_sets_overlap" not in func_names
+    assert "_is_body_tuples_within_board" not in func_names

@@ -9,7 +9,7 @@ import networkx as nx
 from perfpilot import geometry_kernel as gk
 from perfpilot.drc.grid_state import ProjectedBoardState
 from perfpilot.models.board import BoardSpec
-from perfpilot.models.common import GridPoint, GridRect, PointMM, RectMM
+from perfpilot.models.common import GridPoint, PointMM, RectMM
 from perfpilot.models.constraints import DesignConstraints
 from perfpilot.models.guide import SolderingGuide
 from perfpilot.models.layout import (
@@ -23,8 +23,8 @@ from perfpilot.models.layout import (
     ScoringConfig,
     ViolationSeverity,
 )
-from perfpilot.models.netlist import CanonicalNetlist, NetTieDef
-from perfpilot.models.parts import FootprintDef, PartDefinition
+from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetTieDef
+from perfpilot.models.parts import FootprintDef, MountingVariant, PartDefinition
 
 
 class _ViolationFactory:
@@ -63,27 +63,16 @@ class _ViolationFactory:
         )
 
 
-def _in_grid_rect(pt: GridPoint, rect: GridRect) -> bool:
-    return rect.x_min <= pt.x <= rect.x_max and rect.y_min <= pt.y <= rect.y_max
-
-
-def _segment_intersects_rect_mm(a: PointMM, b: PointMM, rect: RectMM, eps: float = 1e-6) -> bool:
-    """Return True if closed segment [a, b] intersects or lies inside axis-aligned RectMM."""
-    for p in (a, b):
-        if rect.x_min - eps <= p.x_mm <= rect.x_max + eps and rect.y_min - eps <= p.y_mm <= rect.y_max + eps:
-            return True
-    corners = [
-        PointMM(x_mm=rect.x_min, y_mm=rect.y_min),
-        PointMM(x_mm=rect.x_max, y_mm=rect.y_min),
-        PointMM(x_mm=rect.x_max, y_mm=rect.y_max),
-        PointMM(x_mm=rect.x_min, y_mm=rect.y_max),
-    ]
-    for i in range(4):
-        c1 = corners[i]
-        c2 = corners[(i + 1) % 4]
-        if gk.segment_to_segment_distance_mm(a, b, c1, c2) <= eps:
-            return True
-    return False
+def _get_placement_variant(
+    pl: PlacementItem,
+    comp_by_refdes: Mapping[str, ComponentInstance],
+    footprints: Mapping[str, FootprintDef],
+) -> MountingVariant | None:
+    comp = comp_by_refdes.get(pl.refdes)
+    if comp is None or comp.footprint_id not in footprints:
+        return None
+    fp = footprints[comp.footprint_id]
+    return next((v for v in fp.mounting_variants if v.variant_id == pl.variant_id), None)
 
 
 def _confirmed_single_pad_ties(
@@ -115,49 +104,6 @@ def _is_exempt_single_pad_contact(
 def _sub_segments_mm(seg: PhysicalSegment, board: BoardSpec) -> list[tuple[PointMM, PointMM]]:
     pts = [gk.grid_to_mm(wp, board) for wp in seg.waypoints]
     return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
-
-
-def _segments_cross_at_non_shared_terminal(
-    seg_a: PhysicalSegment,
-    seg_b: PhysicalSegment,
-    board: BoardSpec,
-) -> GridPoint | None:
-    """Return an approximate crossing GridPoint if two insulated segments cross or overlap."""
-    subs_a = _sub_segments_mm(seg_a, board)
-    subs_b = _sub_segments_mm(seg_b, board)
-    ends_a = {seg_a.waypoints[0], seg_a.waypoints[-1]}
-    ends_b = {seg_b.waypoints[0], seg_b.waypoints[-1]}
-    shared_same_net_ends = (ends_a & ends_b) if seg_a.net_id == seg_b.net_id else set()
-
-    for i, (a1, a2) in enumerate(subs_a):
-        for j, (b1, b2) in enumerate(subs_b):
-            dist = gk.segment_to_segment_distance_mm(a1, a2, b1, b2)
-            if dist <= 1e-6:
-                # Ignore if they only touch at a shared same-net terminal endpoint
-                pts_a = {seg_a.waypoints[i], seg_a.waypoints[i + 1]}
-                pts_b = {seg_b.waypoints[j], seg_b.waypoints[j + 1]}
-                common = pts_a & pts_b
-                if common and common.issubset(shared_same_net_ends):
-                    continue
-                if common:
-                    return next(iter(common))
-                # Compute actual 2D intersection point (not segment midpoint!)
-                dx_a = a2.x_mm - a1.x_mm
-                dy_a = a2.y_mm - a1.y_mm
-                dx_b = b2.x_mm - b1.x_mm
-                dy_b = b2.y_mm - b1.y_mm
-                denom = dx_a * dy_b - dy_a * dx_b
-                if abs(denom) > 1e-9:
-                    t = ((b1.x_mm - a1.x_mm) * dy_b - (b1.y_mm - a1.y_mm) * dx_b) / denom
-                    ix = PointMM(x_mm=a1.x_mm + t * dx_a, y_mm=a1.y_mm + t * dy_a)
-                else:
-                    # Collinear overlap: use midpoint of overlapping x/y interval
-                    ix = PointMM(
-                        x_mm=(max(min(a1.x_mm, a2.x_mm), min(b1.x_mm, b2.x_mm)) + min(max(a1.x_mm, a2.x_mm), max(b1.x_mm, b2.x_mm))) / 2.0,
-                        y_mm=(max(min(a1.y_mm, a2.y_mm), min(b1.y_mm, b2.y_mm)) + min(max(a1.y_mm, a2.y_mm), max(b1.y_mm, b2.y_mm))) / 2.0,
-                    )
-                return gk.mm_to_grid(ix, board, snap=True)
-    return None
 
 
 def run_geometry_drc(
@@ -197,7 +143,7 @@ def run_geometry_drc(
                         involved_refdes=[pl.refdes],
                     )
                 )
-            elif any(_in_grid_rect(pt, kz) for kz in board.keepout_zones):
+            elif any(gk.in_grid_rect(pt, kz) for kz in board.keepout_zones):
                 violations.append(
                     vf.make(
                         code="keepout_zone_conflict",
@@ -255,7 +201,7 @@ def run_geometry_drc(
                     )
                 )
             elif seg.layer == "top_insulated" and wp in (seg.waypoints[0], seg.waypoints[-1]):
-                if any(_in_grid_rect(wp, kz) for kz in board.keepout_zones):
+                if any(gk.in_grid_rect(wp, kz) for kz in board.keepout_zones):
                     violations.append(
                         vf.make(
                             code="keepout_zone_conflict",
@@ -270,7 +216,16 @@ def run_geometry_drc(
                         )
                     )
 
-    # 3. Pairwise component body & courtyard overlaps
+    # 3. Pairwise component body, courtyard, and clearance_keepout_mm overlaps
+    comp_by_refdes = {c.refdes: c for c in netlist.components}
+    keepout_by_refdes: dict[str, RectMM] = {}
+    for pl in placements:
+        variant = _get_placement_variant(pl, comp_by_refdes, footprints)
+        if variant is not None and variant.clearance_keepout_mm is not None:
+            keepout_by_refdes[pl.refdes] = gk.transform_local_rect_to_board_mm(
+                variant.clearance_keepout_mm, pl.origin, pl.rotation, board
+            )
+
     for i in range(len(placements)):
         for j in range(i + 1, len(placements)):
             pa = placements[i]
@@ -299,6 +254,25 @@ def run_geometry_drc(
                         risk_origin="process_congestion",
                         category="courtyard",
                         message=f"Courtyard proximity warning between {pa.refdes} and {pb.refdes}",
+                        coords=[pa.origin, pb.origin],
+                        involved_refdes=[pa.refdes, pb.refdes],
+                    )
+                )
+
+            ka = keepout_by_refdes.get(pa.refdes)
+            kb = keepout_by_refdes.get(pb.refdes)
+            if (ka is not None and gk.rect_sets_overlap([ka], pb.occupied_body_rects_mm)) or (
+                kb is not None and gk.rect_sets_overlap([kb], pa.occupied_body_rects_mm)
+            ):
+                violations.append(
+                    vf.make(
+                        code="clearance_keepout_conflict",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="keepout",
+                        message=f"Clearance keepout conflict between {pa.refdes} and {pb.refdes}",
                         coords=[pa.origin, pb.origin],
                         involved_refdes=[pa.refdes, pb.refdes],
                     )
@@ -363,7 +337,9 @@ def run_geometry_drc(
             )
             # Check if the only contact is an exempted single_pad_bridge anchor_pad
             if min_dist <= ra + rb + 1e-6:
-                shared_pts = set(sa.waypoints) & set(sb.waypoints)
+                shared_pts = set(gk.expand_ortho_grid_path(sa.waypoints)) & set(
+                    gk.expand_ortho_grid_path(sb.waypoints)
+                )
                 if len(shared_pts) == 1 and _is_exempt_single_pad_contact(
                     sa.net_id, sb.net_id, next(iter(shared_pts)), single_pad_ties
                 ):
@@ -383,7 +359,9 @@ def run_geometry_drc(
                 )
             elif min_dist < ra + rb + req - 1e-6:
                 # Ignore legitimate single_pad_bridge approach near anchor_pad
-                shared_pts = set(sa.waypoints) & set(sb.waypoints)
+                shared_pts = set(gk.expand_ortho_grid_path(sa.waypoints)) & set(
+                    gk.expand_ortho_grid_path(sb.waypoints)
+                )
                 if shared_pts and all(
                     _is_exempt_single_pad_contact(sa.net_id, sb.net_id, p, single_pad_ties) for p in shared_pts
                 ):
@@ -405,7 +383,7 @@ def run_geometry_drc(
                     )
                 )
 
-    # 7. Insulated wire stacking count & total height limits
+    # 7. Insulated wire stacking count & total height limits (discrete segment + interval scan)
     craft = constraints.craft_preferences
     for layer_name, max_h in (
         ("top_insulated", craft.max_top_wire_stack_height_mm),
@@ -414,18 +392,12 @@ def run_geometry_drc(
         layer_segs = [s for s in state.segments if s.layer == layer_name]
         if len(layer_segs) < 2:
             continue
-        crossing_points: dict[GridPoint, set[int]] = {}
-        for i in range(len(layer_segs)):
-            for j in range(i + 1, len(layer_segs)):
-                cross_pt = _segments_cross_at_non_shared_terminal(layer_segs[i], layer_segs[j], board)
-                if cross_pt is not None:
-                    crossing_points.setdefault(cross_pt, set()).update((i, j))
-
-        for sample_pt, seg_indices in crossing_points.items():
-            if len(seg_indices) < 2:
-                continue
+        stacks = gk.find_insulated_wire_stacks(
+            [(s.waypoints, s.net_id, s.height_mm) for s in layer_segs],
+            board,
+        )
+        for sample_pt, seg_indices, total_h in stacks:
             clique_segs = [layer_segs[k] for k in seg_indices]
-            total_h = sum(s.height_mm for s in clique_segs)
             if len(clique_segs) > craft.max_stacked_insulated_wires:
                 violations.append(
                     vf.make(
@@ -485,31 +457,13 @@ def run_electrical_drc(
         conductive_graph.add_node(pt)
 
     for tr in routing.bottom_bare_traces:
-        for i in range(len(tr.path_points) - 1):
-            a, b = tr.path_points[i], tr.path_points[i + 1]
-            dx = 0 if b.x == a.x else (1 if b.x > a.x else -1)
-            dy = 0 if b.y == a.y else (1 if b.y > a.y else -1)
-            if dx == 0 or dy == 0:
-                cx, cy = a.x, a.y
-                while (cx, cy) != (b.x, b.y):
-                    nx_, ny_ = cx + dx, cy + dy
-                    conductive_graph.add_edge(GridPoint(x=cx, y=cy), GridPoint(x=nx_, y=ny_))
-                    cx, cy = nx_, ny_
-            else:
-                conductive_graph.add_edge(a, b)
+        exp = gk.expand_ortho_grid_path(tr.path_points)
+        for i in range(len(exp) - 1):
+            conductive_graph.add_edge(exp[i], exp[i + 1])
     for br in routing.bent_lead_bridges:
-        for i in range(len(br.path_points) - 1):
-            a, b = br.path_points[i], br.path_points[i + 1]
-            dx = 0 if b.x == a.x else (1 if b.x > a.x else -1)
-            dy = 0 if b.y == a.y else (1 if b.y > a.y else -1)
-            if dx == 0 or dy == 0:
-                cx, cy = a.x, a.y
-                while (cx, cy) != (b.x, b.y):
-                    nx_, ny_ = cx + dx, cy + dy
-                    conductive_graph.add_edge(GridPoint(x=cx, y=cy), GridPoint(x=nx_, y=ny_))
-                    cx, cy = nx_, ny_
-            else:
-                conductive_graph.add_edge(a, b)
+        exp = gk.expand_ortho_grid_path(br.path_points)
+        for i in range(len(exp) - 1):
+            conductive_graph.add_edge(exp[i], exp[i + 1])
     for jp in routing.top_insulated_jumpers:
         conductive_graph.add_edge(jp.start_hole, jp.end_hole)
     for wire in routing.bottom_insulated_wires:
@@ -798,11 +752,18 @@ def run_soldering_drc(
                 )
 
     # 2. Routing-introduced solder-bridge risk (warning / confirm_required)
-    bare_points_by_net: dict[str, set[GridPoint]] = {}
+    bare_routed_by_net: dict[str, set[GridPoint]] = {}
     for tr in routing.bottom_bare_traces:
-        bare_points_by_net.setdefault(tr.net_id, set()).update(tr.path_points)
+        bare_routed_by_net.setdefault(tr.net_id, set()).update(gk.expand_ortho_grid_path(tr.path_points))
     for br in routing.bent_lead_bridges:
-        bare_points_by_net.setdefault(br.net_id, set()).update(br.path_points)
+        bare_routed_by_net.setdefault(br.net_id, set()).update(gk.expand_ortho_grid_path(br.path_points))
+
+    pad_to_exposed_nets: dict[GridPoint, set[str]] = {}
+    for nid, pts in bare_routed_by_net.items():
+        for pt in pts:
+            pad_to_exposed_nets.setdefault(pt, set()).add(nid)
+    for pt, nets in state.pin_pad_nets.items():
+        pad_to_exposed_nets.setdefault(pt, set()).update(nets)
 
     # Exclude pure pin-to-pin inherent adjacency (both pads are pins on the same component)
     same_comp_pin_pairs: set[frozenset[GridPoint]] = set()
@@ -814,21 +775,22 @@ def run_soldering_drc(
                     same_comp_pin_pairs.add(frozenset((pts[i], pts[j])))
 
     risk_pairs: set[tuple[str, str, frozenset[GridPoint]]] = set()
-    bare_nets = sorted(bare_points_by_net)
-    for i in range(len(bare_nets)):
-        for j in range(i + 1, len(bare_nets)):
-            na, nb = bare_nets[i], bare_nets[j]
-            for pa in bare_points_by_net[na]:
-                for pb in bare_points_by_net[nb]:
-                    if gk.manhattan_distance(pa, pb) == 1:
-                        pair = frozenset((pa, pb))
-                        if pair in same_comp_pin_pairs:
-                            continue
-                        if _is_exempt_single_pad_contact(na, nb, pa, single_pad_ties) or _is_exempt_single_pad_contact(
-                            na, nb, pb, single_pad_ties
-                        ):
-                            continue
-                        risk_pairs.add((na, nb, pair))
+    for na, bare_pts in sorted(bare_routed_by_net.items()):
+        for pa in bare_pts:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                pb = GridPoint(x=pa.x + dx, y=pa.y + dy)
+                for nb in pad_to_exposed_nets.get(pb, ()):
+                    if nb == na:
+                        continue
+                    pair = frozenset((pa, pb))
+                    if pair in same_comp_pin_pairs:
+                        continue
+                    if _is_exempt_single_pad_contact(na, nb, pa, single_pad_ties) or _is_exempt_single_pad_contact(
+                        na, nb, pb, single_pad_ties
+                    ):
+                        continue
+                    n1, n2 = (na, nb) if na < nb else (nb, na)
+                    risk_pairs.add((n1, n2, pair))
 
     for na, nb, pair in sorted(risk_pairs, key=lambda x: (x[0], x[1])):
         pts = sorted(pair, key=lambda p: (p.x, p.y))
@@ -894,6 +856,69 @@ def run_soldering_drc(
             )
         )
 
+    # 5. Soldering iron access clearance (solder_access_zones)
+    comp_by_refdes = {c.refdes: c for c in netlist.components}
+    wire_pts_mm = [
+        (wire, [gk.grid_to_mm(wp, board) for wp in wire.waypoints]) for wire in routing.bottom_insulated_wires
+    ]
+    for pl in placements:
+        variant = _get_placement_variant(pl, comp_by_refdes, footprints)
+        if variant is None or not variant.solder_access_zones:
+            continue
+        for zone in variant.solder_access_zones:
+            pad_pt = gk.place_local_pin_to_grid(pl.origin, zone.pad_offset.x, zone.pad_offset.y, pl.rotation)
+            pad_mm = gk.grid_to_mm(pad_pt, board)
+            rot_side = gk.rotate_approach_cone_side(zone.approach_cone_side, pl.rotation)
+            for other_pl in placements:
+                if other_pl.refdes == pl.refdes:
+                    continue
+                if any(
+                    gk.solder_access_zone_blocked_by_rect_mm(pad_mm, rot_side, zone.min_clear_radius_mm, rect)
+                    for rect in other_pl.occupied_body_rects_mm
+                ):
+                    violations.append(
+                        vf.make(
+                            code="solder_access_blocked",
+                            severity="warning",
+                            action_level="confirm_required",
+                            drc_layer="soldering",
+                            risk_origin="process_congestion",
+                            category="solder_access",
+                            message=(
+                                f"Soldering iron access for {pl.refdes} pad {pad_pt} "
+                                f"is obstructed by {other_pl.refdes} body"
+                            ),
+                            coords=[pad_pt],
+                            involved_refdes=[pl.refdes, other_pl.refdes],
+                        )
+                    )
+            for wire, pts_mm in wire_pts_mm:
+                if pad_pt in (wire.start_pad, wire.end_pad):
+                    continue
+                if any(
+                    gk.solder_access_zone_blocked_by_segment_mm(
+                        pad_mm, rot_side, zone.min_clear_radius_mm, pts_mm[k], pts_mm[k + 1]
+                    )
+                    for k in range(len(pts_mm) - 1)
+                ):
+                    violations.append(
+                        vf.make(
+                            code="solder_access_blocked",
+                            severity="warning",
+                            action_level="confirm_required",
+                            drc_layer="soldering",
+                            risk_origin="process_congestion",
+                            category="solder_access",
+                            message=(
+                                f"Soldering iron access for {pl.refdes} pad {pad_pt} "
+                                f"is obstructed by bottom OK wire {wire.wire_id}"
+                            ),
+                            coords=[pad_pt],
+                            involved_refdes=[pl.refdes],
+                            involved_nets=[wire.net_id],
+                        )
+                    )
+
     return violations, len(risk_pairs), package_high_risk_pairs
 
 
@@ -923,9 +948,17 @@ def run_craft_sequence_drc(
             if not (fp.is_flush_mounted or fp.is_adjustable):
                 continue
             hit = False
+            check_rects = list(pl.occupied_body_rects_mm)
+            variant = _get_placement_variant(pl, comp_by_refdes, footprints)
+            if variant is not None and variant.clearance_keepout_mm is not None:
+                check_rects.append(
+                    gk.transform_local_rect_to_board_mm(
+                        variant.clearance_keepout_mm, pl.origin, pl.rotation, board
+                    )
+                )
             for i in range(len(pts_mm) - 1):
-                for rect in pl.occupied_body_rects_mm:
-                    if _segment_intersects_rect_mm(pts_mm[i], pts_mm[i + 1], rect):
+                for rect in check_rects:
+                    if gk.segment_intersects_rect_mm(pts_mm[i], pts_mm[i + 1], rect):
                         hit = True
                         break
                 if hit:
@@ -1022,7 +1055,7 @@ def run_craft_sequence_drc(
                 )
 
         # Intermediate waypoint blocking another component's pin hole
-        for wp in br.path_points[1:-1]:
+        for wp in gk.expand_ortho_grid_path(br.path_points)[1:-1]:
             if wp in state.hole_occupants:
                 violations.append(
                     vf.make(

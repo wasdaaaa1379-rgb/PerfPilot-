@@ -11,9 +11,11 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
+import numpy as np
+
 from perfpilot.models.board import BoardSpec
-from perfpilot.models.common import GridPoint, LocalSide, PointMM, RectMM, RotationDeg
-from perfpilot.models.parts import MountingVariant
+from perfpilot.models.common import GridPoint, GridRect, LocalSide, PointMM, RectMM, RotationDeg
+from perfpilot.models.parts import ApproachConeSide, MountingVariant
 
 _SIDE_CYCLE: tuple[LocalSide, ...] = ("north", "east", "south", "west")
 
@@ -21,6 +23,43 @@ _SIDE_CYCLE: tuple[LocalSide, ...] = ("north", "east", "south", "west")
 def is_in_bounds(coord: GridPoint, board: BoardSpec) -> bool:
     """Return True if coord is inside [0, cols) x [0, rows)."""
     return 0 <= coord.x < board.cols and 0 <= coord.y < board.rows
+
+
+def in_grid_rect(pt: GridPoint, rect: GridRect) -> bool:
+    """Return True if GridPoint pt lies inside closed GridRect."""
+    return rect.x_min <= pt.x <= rect.x_max and rect.y_min <= pt.y <= rect.y_max
+
+
+def expand_ortho_grid_path(waypoints: Sequence[GridPoint]) -> list[GridPoint]:
+    """Expand orthogonal polyline waypoints into consecutive unit-step GridPoints.
+
+    For non-orthogonal (diagonal) steps, appends the endpoint directly without looping.
+    """
+    if not waypoints:
+        return []
+    pts: list[GridPoint] = [waypoints[0]]
+    for i in range(len(waypoints) - 1):
+        a, b = waypoints[i], waypoints[i + 1]
+        if a == b:
+            continue
+        if a.x != b.x and a.y != b.y:
+            pts.append(b)
+            continue
+        dx = 0 if b.x == a.x else (1 if b.x > a.x else -1)
+        dy = 0 if b.y == a.y else (1 if b.y > a.y else -1)
+        cx, cy = a.x, a.y
+        while (cx, cy) != (b.x, b.y):
+            cx += dx
+            cy += dy
+            pts.append(GridPoint(x=cx, y=cy))
+    return pts
+
+
+def grid_axes_mm(board: BoardSpec) -> tuple[np.ndarray, np.ndarray]:
+    """Return 1D float64 NumPy arrays of board hole center coordinates (x_mm, y_mm)."""
+    x_coords = board.edge_margin_mm.left + np.arange(board.cols, dtype=np.float64) * board.pitch_mm
+    y_coords = board.edge_margin_mm.top + np.arange(board.rows, dtype=np.float64) * board.pitch_mm
+    return x_coords, y_coords
 
 
 def grid_to_mm(coord: GridPoint, board: BoardSpec) -> PointMM:
@@ -211,6 +250,103 @@ def rect_sets_overlap(rects_a: Sequence[RectMM], rects_b: Sequence[RectMM], eps:
     return False
 
 
+def rotate_local_rect_tuple(local_rect: RectMM, rotation: RotationDeg) -> tuple[float, float, float, float]:
+    """Rotate a local RectMM CW around (0, 0) and return (x_min, y_min, x_max, y_max)."""
+    corners = (
+        (local_rect.x_min, local_rect.y_min),
+        (local_rect.x_min, local_rect.y_max),
+        (local_rect.x_max, local_rect.y_min),
+        (local_rect.x_max, local_rect.y_max),
+    )
+    rc = [rotate_mm_offset(cx, cy, rotation) for cx, cy in corners]
+    xs = [p[0] for p in rc]
+    ys = [p[1] for p in rc]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def translate_rect_tuple(
+    rect_tuple: tuple[float, float, float, float],
+    ox_mm: float,
+    oy_mm: float,
+) -> tuple[float, float, float, float]:
+    """Translate a (x_min, y_min, x_max, y_max) tuple by (ox_mm, oy_mm)."""
+    return (rect_tuple[0] + ox_mm, rect_tuple[1] + oy_mm, rect_tuple[2] + ox_mm, rect_tuple[3] + oy_mm)
+
+
+def translate_rect_tuples(
+    local_rects: Sequence[tuple[float, float, float, float]],
+    ox_mm: float,
+    oy_mm: float,
+) -> list[tuple[float, float, float, float]]:
+    """Translate a sequence of local rect tuples by (ox_mm, oy_mm)."""
+    return [(x0 + ox_mm, y0 + oy_mm, x1 + ox_mm, y1 + oy_mm) for x0, y0, x1, y1 in local_rects]
+
+
+def rect_tuples_within_board(
+    rect_tuples: Sequence[tuple[float, float, float, float]],
+    board: BoardSpec,
+    overhang_edge: Literal["top", "bottom", "left", "right"] | None = None,
+) -> bool:
+    """Return True if all rect tuples lie within board_size_mm (exempting overhang_edge)."""
+    tol = board.manufacturing_tolerance_mm + 1e-6
+    w = board.board_size_mm.width_mm
+    h = board.board_size_mm.height_mm
+    for xmin, ymin, xmax, ymax in rect_tuples:
+        if xmin < -tol and overhang_edge != "left":
+            return False
+        if xmax > w + tol and overhang_edge != "right":
+            return False
+        if ymin < -tol and overhang_edge != "top":
+            return False
+        if ymax > h + tol and overhang_edge != "bottom":
+            return False
+    return True
+
+
+def rect_tuples_to_array(rect_tuples: Sequence[tuple[float, float, float, float]]) -> np.ndarray:
+    """Convert rect tuples to an (N, 4) float64 NumPy array."""
+    if not rect_tuples:
+        return np.empty((0, 4), dtype=np.float64)
+    return np.asarray(rect_tuples, dtype=np.float64)
+
+
+def any_rect_overlaps_array(
+    cand_rects: Sequence[tuple[float, float, float, float]],
+    existing_rects_arr: np.ndarray,
+    eps: float = 1e-9,
+) -> bool:
+    """Vectorized NumPy AABB overlap check against an (N, 4) array of existing rects."""
+    if not cand_rects or existing_rects_arr.shape[0] == 0:
+        return False
+    x0 = existing_rects_arr[:, 0]
+    y0 = existing_rects_arr[:, 1]
+    x1 = existing_rects_arr[:, 2]
+    y1 = existing_rects_arr[:, 3]
+    for ax0, ay0, ax1, ay1 in cand_rects:
+        mask = (ax1 > x0 + eps) & (x1 > ax0 + eps) & (ay1 > y0 + eps) & (y1 > ay0 + eps)
+        if bool(np.any(mask)):
+            return True
+    return False
+
+
+def count_rect_overlaps_array(
+    cand_rect: tuple[float, float, float, float],
+    existing_rects_arr: np.ndarray,
+    eps: float = 1e-9,
+) -> int:
+    """Vectorized NumPy count of existing rects overlapping cand_rect."""
+    if existing_rects_arr.shape[0] == 0:
+        return 0
+    ax0, ay0, ax1, ay1 = cand_rect
+    mask = (
+        (ax1 > existing_rects_arr[:, 0] + eps)
+        & (existing_rects_arr[:, 2] > ax0 + eps)
+        & (ay1 > existing_rects_arr[:, 1] + eps)
+        & (existing_rects_arr[:, 3] > ay0 + eps)
+    )
+    return int(np.count_nonzero(mask))
+
+
 def manhattan_distance(a: GridPoint, b: GridPoint) -> int:
     """Manhattan distance in grid units."""
     return abs(a.x - b.x) + abs(a.y - b.y)
@@ -281,6 +417,277 @@ def segment_to_segment_distance_mm(
         point_to_segment_distance_mm(b1, a1, a2),
         point_to_segment_distance_mm(b2, a1, a2),
     )
+
+
+def point_to_rect_distance_mm(p: PointMM, rect: RectMM) -> float:
+    """Minimum Euclidean distance in mm from point p to closed axis-aligned RectMM."""
+    dx = max(rect.x_min - p.x_mm, 0.0, p.x_mm - rect.x_max)
+    dy = max(rect.y_min - p.y_mm, 0.0, p.y_mm - rect.y_max)
+    return math.hypot(dx, dy)
+
+
+def segment_intersects_rect_mm(a: PointMM, b: PointMM, rect: RectMM, eps: float = 1e-6) -> bool:
+    """Return True if closed segment [a, b] intersects or lies inside axis-aligned RectMM."""
+    for p in (a, b):
+        if rect.x_min - eps <= p.x_mm <= rect.x_max + eps and rect.y_min - eps <= p.y_mm <= rect.y_max + eps:
+            return True
+    corners = (
+        PointMM(x_mm=rect.x_min, y_mm=rect.y_min),
+        PointMM(x_mm=rect.x_max, y_mm=rect.y_min),
+        PointMM(x_mm=rect.x_max, y_mm=rect.y_max),
+        PointMM(x_mm=rect.x_min, y_mm=rect.y_max),
+    )
+    for i in range(4):
+        if segment_to_segment_distance_mm(a, b, corners[i], corners[(i + 1) % 4]) <= eps:
+            return True
+    return False
+
+
+def segment_intersection_point_mm(
+    a1: PointMM,
+    a2: PointMM,
+    b1: PointMM,
+    b2: PointMM,
+    eps: float = 1e-9,
+) -> PointMM | None:
+    """Return the intersection PointMM (or collinear overlap midpoint) of [a1, a2] and [b1, b2], or None."""
+    if segment_to_segment_distance_mm(a1, a2, b1, b2) > eps:
+        return None
+    dx_a = a2.x_mm - a1.x_mm
+    dy_a = a2.y_mm - a1.y_mm
+    dx_b = b2.x_mm - b1.x_mm
+    dy_b = b2.y_mm - b1.y_mm
+    denom = dx_a * dy_b - dy_a * dx_b
+    if abs(denom) > eps:
+        t = ((b1.x_mm - a1.x_mm) * dy_b - (b1.y_mm - a1.y_mm) * dx_b) / denom
+        return PointMM(x_mm=a1.x_mm + t * dx_a, y_mm=a1.y_mm + t * dy_a)
+    return PointMM(
+        x_mm=(max(min(a1.x_mm, a2.x_mm), min(b1.x_mm, b2.x_mm)) + min(max(a1.x_mm, a2.x_mm), max(b1.x_mm, b2.x_mm)))
+        / 2.0,
+        y_mm=(max(min(a1.y_mm, a2.y_mm), min(b1.y_mm, b2.y_mm)) + min(max(a1.y_mm, a2.y_mm), max(b1.y_mm, b2.y_mm)))
+        / 2.0,
+    )
+
+
+def rotate_approach_cone_side(side: ApproachConeSide, rotation: RotationDeg) -> ApproachConeSide:
+    """Rotate a SolderAccessZone approach_cone_side clockwise by 0/90/180/270 degrees."""
+    if side == "any":
+        return "any"
+    rotated = rotate_side(side, rotation)
+    assert rotated is not None and rotated != "top"
+    return rotated
+
+
+def solder_access_zone_rect_mm(
+    pad_mm: PointMM,
+    rotated_side: ApproachConeSide,
+    min_clear_radius_mm: float,
+) -> RectMM:
+    """Return the 2D clearance bounding box for a SolderAccessZone centered at pad_mm."""
+    r = min_clear_radius_mm
+    px, py = pad_mm.x_mm, pad_mm.y_mm
+    if rotated_side == "north":
+        return RectMM(x_min=px - r, y_min=py - r, x_max=px + r, y_max=py)
+    if rotated_side == "south":
+        return RectMM(x_min=px - r, y_min=py, x_max=px + r, y_max=py + r)
+    if rotated_side == "west":
+        return RectMM(x_min=px - r, y_min=py - r, x_max=px, y_max=py + r)
+    if rotated_side == "east":
+        return RectMM(x_min=px, y_min=py - r, x_max=px + r, y_max=py + r)
+    return RectMM(x_min=px - r, y_min=py - r, x_max=px + r, y_max=py + r)
+
+
+def solder_access_zone_blocked_by_rect_mm(
+    pad_mm: PointMM,
+    rotated_side: ApproachConeSide,
+    min_clear_radius_mm: float,
+    rect: RectMM,
+    eps: float = 1e-6,
+) -> bool:
+    """Return True if rect encroaches on the soldering iron approach zone."""
+    if rotated_side == "any":
+        return point_to_rect_distance_mm(pad_mm, rect) < min_clear_radius_mm - eps
+    zone_rect = solder_access_zone_rect_mm(pad_mm, rotated_side, min_clear_radius_mm)
+    return rects_overlap(zone_rect, rect, eps=eps)
+
+
+def solder_access_zone_blocked_by_segment_mm(
+    pad_mm: PointMM,
+    rotated_side: ApproachConeSide,
+    min_clear_radius_mm: float,
+    seg_a: PointMM,
+    seg_b: PointMM,
+    eps: float = 1e-6,
+) -> bool:
+    """Return True if a wire segment encroaches on the soldering iron approach zone."""
+    if rotated_side == "any":
+        return point_to_segment_distance_mm(pad_mm, seg_a, seg_b) < min_clear_radius_mm - eps
+    zone_rect = solder_access_zone_rect_mm(pad_mm, rotated_side, min_clear_radius_mm)
+    return segment_intersects_rect_mm(seg_a, seg_b, zone_rect, eps=eps)
+
+
+def find_insulated_wire_stacks(
+    wires: Sequence[tuple[Sequence[GridPoint], str, float]],
+    board: BoardSpec,
+    eps: float = 1e-6,
+) -> list[tuple[GridPoint, list[int], float]]:
+    """Detect all wire stacking/crossing cliques by scanning discrete grid segments and 2D intersections.
+
+    Each input entry is ``(waypoints, net_id, height_mm)``. Returns a deduplicated list of
+    ``(approx_grid_coord, sorted_wire_indices, total_stack_height_mm)`` for every location where
+    2 or more wires overlap (excluding same-net wires meeting solely at a shared terminal endpoint).
+    """
+    if len(wires) < 2:
+        return []
+
+    wire_pts_mm: list[list[PointMM]] = []
+    wire_subs: list[list[tuple[PointMM, PointMM, tuple[float, float, float, float]]]] = []
+    wire_bboxes: list[tuple[float, float, float, float]] = []
+    sample_points: dict[tuple[int, int], PointMM] = {}
+
+    def _add_sample(pt: PointMM) -> None:
+        key = (round(pt.x_mm * 10000), round(pt.y_mm * 10000))
+        if key not in sample_points:
+            sample_points[key] = pt
+
+    for wps, _, _ in wires:
+        if len(wps) < 2:
+            wire_pts_mm.append([])
+            wire_subs.append([])
+            wire_bboxes.append((0.0, 0.0, -1.0, -1.0))
+            continue
+        pts_mm = [grid_to_mm(wp, board) for wp in wps]
+        wire_pts_mm.append(pts_mm)
+        subs: list[tuple[PointMM, PointMM, tuple[float, float, float, float]]] = []
+        for idx in range(len(wps) - 1):
+            a_gp, b_gp = wps[idx], wps[idx + 1]
+            a_mm, b_mm = pts_mm[idx], pts_mm[idx + 1]
+            subs.append(
+                (
+                    a_mm,
+                    b_mm,
+                    (
+                        min(a_mm.x_mm, b_mm.x_mm),
+                        min(a_mm.y_mm, b_mm.y_mm),
+                        max(a_mm.x_mm, b_mm.x_mm),
+                        max(a_mm.y_mm, b_mm.y_mm),
+                    ),
+                )
+            )
+            if a_gp.x == b_gp.x or a_gp.y == b_gp.y:
+                expanded = expand_ortho_grid_path([a_gp, b_gp])
+                exp_mm = [grid_to_mm(gp, board) for gp in expanded]
+                for p in exp_mm:
+                    _add_sample(p)
+                for r in range(len(exp_mm) - 1):
+                    _add_sample(
+                        PointMM(
+                            x_mm=(exp_mm[r].x_mm + exp_mm[r + 1].x_mm) / 2.0,
+                            y_mm=(exp_mm[r].y_mm + exp_mm[r + 1].y_mm) / 2.0,
+                        )
+                    )
+            else:
+                _add_sample(a_mm)
+                _add_sample(b_mm)
+                _add_sample(PointMM(x_mm=(a_mm.x_mm + b_mm.x_mm) / 2.0, y_mm=(a_mm.y_mm + b_mm.y_mm) / 2.0))
+
+        wire_subs.append(subs)
+        xs = [p.x_mm for p in pts_mm]
+        ys = [p.y_mm for p in pts_mm]
+        wire_bboxes.append((min(xs), min(ys), max(xs), max(ys)))
+
+    # Pairwise 2D intersections & collinear interval midpoints (handles crossing & diagonal overlaps)
+    for i in range(len(wires)):
+        bi = wire_bboxes[i]
+        if bi[2] < bi[0]:
+            continue
+        for j in range(i + 1, len(wires)):
+            bj = wire_bboxes[j]
+            if bj[2] < bj[0]:
+                continue
+            if bi[2] < bj[0] - eps or bj[2] < bi[0] - eps or bi[3] < bj[1] - eps or bj[3] < bi[1] - eps:
+                continue
+            for a1, a2, ba in wire_subs[i]:
+                for b1, b2, bb in wire_subs[j]:
+                    if ba[2] < bb[0] - eps or bb[2] < ba[0] - eps or ba[3] < bb[1] - eps or bb[3] < ba[1] - eps:
+                        continue
+                    ix = segment_intersection_point_mm(a1, a2, b1, b2, eps=eps)
+                    if ix is not None:
+                        _add_sample(ix)
+                        # If collinear overlap, also sample elementary intervals among all collinear sub-segments
+                        dx_a, dy_a = a2.x_mm - a1.x_mm, a2.y_mm - a1.y_mm
+                        dx_b, dy_b = b2.x_mm - b1.x_mm, b2.y_mm - b1.y_mm
+                        if abs(dx_a * dy_b - dy_a * dx_b) <= 1e-6:
+                            seg_len = math.hypot(dx_a, dy_a)
+                            if seg_len > 1e-9:
+                                ux, uy = dx_a / seg_len, dy_a / seg_len
+                                ts = sorted(
+                                    {
+                                        round((p.x_mm - a1.x_mm) * ux + (p.y_mm - a1.y_mm) * uy, 6)
+                                        for k in range(len(wires))
+                                        for s1, s2, _ in wire_subs[k]
+                                        if point_to_segment_distance_mm(s1, a1, a2) <= eps
+                                        or point_to_segment_distance_mm(s2, a1, a2) <= eps
+                                        or point_to_segment_distance_mm(a1, s1, s2) <= eps
+                                        for p in (s1, s2)
+                                    }
+                                )
+                                for r in range(len(ts) - 1):
+                                    tm = (ts[r] + ts[r + 1]) / 2.0
+                                    _add_sample(PointMM(x_mm=a1.x_mm + tm * ux, y_mm=a1.y_mm + tm * uy))
+
+    stacks_by_clique: dict[frozenset[int], tuple[GridPoint, list[int], float]] = {}
+    for p in sample_points.values():
+        covering: list[int] = []
+        for k, subs in enumerate(wire_subs):
+            if not subs:
+                continue
+            bk = wire_bboxes[k]
+            if not (bk[0] - eps <= p.x_mm <= bk[2] + eps and bk[1] - eps <= p.y_mm <= bk[3] + eps):
+                continue
+            if any(point_to_segment_distance_mm(p, s1, s2) <= eps for s1, s2, _ in subs):
+                covering.append(k)
+
+        if len(covering) < 2:
+            continue
+
+        # Exempt same-net wires meeting solely at a shared terminal endpoint
+        nets = {wires[k][1] for k in covering}
+        if len(nets) == 1 and all(
+            euclidean_distance_mm(p, wire_pts_mm[k][0]) <= eps
+            or euclidean_distance_mm(p, wire_pts_mm[k][-1]) <= eps
+            for k in covering
+        ):
+            continue
+
+        clique_key = frozenset(covering)
+        if clique_key not in stacks_by_clique:
+            total_h = sum(wires[k][2] for k in covering)
+            stacks_by_clique[clique_key] = (mm_to_grid(p, board, snap=True), covering, total_h)
+
+    return list(stacks_by_clique.values())
+
+
+def check_candidate_wire_stack(
+    cand_waypoints: Sequence[GridPoint],
+    cand_net_id: str,
+    cand_height_mm: float,
+    existing_wires: Sequence[tuple[Sequence[GridPoint], str, float]],
+    board: BoardSpec,
+    max_stack: int,
+    max_height_mm: float,
+    eps: float = 1e-6,
+) -> tuple[bool, int]:
+    """Check whether adding a candidate insulated wire stays within stack count and height limits."""
+    all_wires = [*existing_wires, (cand_waypoints, cand_net_id, cand_height_mm)]
+    cand_idx = len(existing_wires)
+    stacks = find_insulated_wire_stacks(all_wires, board, eps=eps)
+    cand_stacks = [item for item in stacks if cand_idx in item[1]]
+    crossed_other = {k for _, idxs, _ in cand_stacks for k in idxs if k != cand_idx}
+    for _, idxs, total_h in cand_stacks:
+        if len(idxs) > max_stack or total_h > max_height_mm + eps:
+            return False, len(crossed_other)
+    return True, len(crossed_other)
 
 
 def compute_placement_geometry(

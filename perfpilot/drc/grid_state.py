@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
+from perfpilot import geometry_kernel as gk
 from perfpilot.models.board import (
     AttachedTerminal,
     BoardGridState,
@@ -305,7 +306,7 @@ def project_board_state(
                 pad_nets.setdefault(coord, set()).add(net_id)
 
     for tr in routing.bottom_bare_traces:
-        for pt in tr.path_points:
+        for pt in gk.expand_ortho_grid_path(tr.path_points):
             pad_nets.setdefault(pt, set()).add(tr.net_id)
         for end_pt in (tr.start_pad, tr.end_pad):
             solder_attachments.setdefault(end_pt, []).append(
@@ -319,7 +320,7 @@ def project_board_state(
             )
 
     for br in routing.bent_lead_bridges:
-        for pt in br.path_points:
+        for pt in gk.expand_ortho_grid_path(br.path_points):
             pad_nets.setdefault(pt, set()).add(br.net_id)
         solder_attachments.setdefault(br.target_pad, []).append(
             WireTerminal(

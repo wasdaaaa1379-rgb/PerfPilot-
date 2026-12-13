@@ -8,7 +8,6 @@ from collections.abc import Sequence
 import networkx as nx
 
 from perfpilot import geometry_kernel as gk
-from perfpilot.drc.checks import _segment_intersects_rect_mm, _segments_cross_at_non_shared_terminal
 from perfpilot.drc.grid_state import expand_routing_to_segments
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import GridPoint, RectMM
@@ -31,22 +30,6 @@ from perfpilot.models.netlist import NetDef
 from perfpilot.models.project import ProjectDocument
 
 _DIRS = ((1, 0), (-1, 0), (0, 1), (0, -1))
-
-
-def _expand_ortho_points(waypoints: Sequence[GridPoint]) -> list[GridPoint]:
-    if not waypoints:
-        return []
-    pts = [waypoints[0]]
-    for i in range(len(waypoints) - 1):
-        a, b = waypoints[i], waypoints[i + 1]
-        dx = 0 if b.x == a.x else (1 if b.x > a.x else -1)
-        dy = 0 if b.y == a.y else (1 if b.y > a.y else -1)
-        cx, cy = a.x, a.y
-        while (cx, cy) != (b.x, b.y):
-            cx += dx
-            cy += dy
-            pts.append(GridPoint(x=cx, y=cy))
-    return pts
 
 
 def _compress_ortho_waypoints(points: Sequence[GridPoint]) -> list[GridPoint]:
@@ -199,25 +182,17 @@ def _ok_wire_stack_valid(
     max_stack: int,
     max_height_mm: float,
 ) -> tuple[bool, int]:
-    """Validate insulated OK-wire stacking per crossing point matching Layer 1 DRC."""
-    cand_seg = _make_dummy_ok_segment("cand", net_id, cand_waypoints, height_mm=0.55)
-    crossing_points: dict[GridPoint, list[PhysicalSegment]] = {}
-    cross_count = 0
-    for seg in existing_ok_segs:
-        pt = _segments_cross_at_non_shared_terminal(cand_seg, seg, board)
-        if pt is not None:
-            cross_count += 1
-            crossing_points.setdefault(pt, []).append(seg)
-    if not crossing_points:
-        return True, 0
-
-    for pt, segs in crossing_points.items():
-        # Include any existing wire that also passes through pt (within 0.001mm of pt)
-        if 1 + len(segs) > max_stack:
-            return False, cross_count
-        if 0.55 + sum(s.height_mm for s in segs) > max_height_mm + 1e-6:
-            return False, cross_count
-    return True, cross_count
+    """Validate insulated OK-wire stacking per discrete grid segment/intersection matching Layer 1 DRC."""
+    existing_wires = [(s.waypoints, s.net_id, s.height_mm) for s in existing_ok_segs]
+    return gk.check_candidate_wire_stack(
+        cand_waypoints=cand_waypoints,
+        cand_net_id=net_id,
+        cand_height_mm=0.55,
+        existing_wires=existing_wires,
+        board=board,
+        max_stack=max_stack,
+        max_height_mm=max_height_mm,
+    )
 
 
 def _astar_ok_wire_multi(
@@ -326,7 +301,7 @@ def _find_ok_wire_multi(
                 wps, net_id, existing_ok_segs, board, max_stack, max_height_mm
             )
             if ok and cross_cnt == 0:
-                expanded = _expand_ortho_points(wps)
+                expanded = gk.expand_ortho_grid_path(wps)
                 if not any(
                     pt in pin_owner and pt not in net_terminals_set and pt != src and pt != dst
                     for pt in expanded
@@ -543,7 +518,7 @@ def route_board(
                         is_power_trunk=net.net_class in ("power", "ground"),
                     )
                 )
-                for ep in _expand_ortho_points(path_wps):
+                for ep in gk.expand_ortho_grid_path(path_wps):
                     if ep not in exempt_anchors:
                         bare_pad_net[ep] = net.net_id
                     if ep not in connected:
@@ -587,7 +562,7 @@ def route_board(
                         )
                     )
                     existing_ok_segs.append(_make_dummy_ok_segment(wid, net.net_id, wps))
-                    for ep in _expand_ortho_points(wps):
+                    for ep in gk.expand_ortho_grid_path(wps):
                         ok_cell_count[ep] = ok_cell_count.get(ep, 0) + 1
                     if dst not in connected:
                         connected.append(dst)
@@ -633,7 +608,7 @@ def route_board(
                     if h1 is None or h2 is None or h1 == h2:
                         continue
                     p1_mm, p2_mm = gk.grid_to_mm(h1, board), gk.grid_to_mm(h2, board)
-                    if any(_segment_intersects_rect_mm(p1_mm, p2_mm, r) for r in flush_or_adj_rects):
+                    if any(gk.segment_intersects_rect_mm(p1_mm, p2_mm, r) for r in flush_or_adj_rects):
                         continue
                     cand_jp_seg = PhysicalSegment(
                         segment_id="tmp_jp",
@@ -653,14 +628,16 @@ def route_board(
                         is_insulated=True,
                         required_clearance_mm=0.0,
                     )
-                    crossings = [
-                        s
-                        for s in existing_top_segs
-                        if _segments_cross_at_non_shared_terminal(cand_jp_seg, s, board) is not None
-                    ]
-                    if 1 + len(crossings) > craft.max_stacked_insulated_wires:
-                        continue
-                    if 1.0 + sum(s.height_mm for s in crossings) > craft.max_top_wire_stack_height_mm + 1e-6:
+                    top_ok, _ = gk.check_candidate_wire_stack(
+                        cand_waypoints=[h1, h2],
+                        cand_net_id=net.net_id,
+                        cand_height_mm=1.0,
+                        existing_wires=[(s.waypoints, s.net_id, s.height_mm) for s in existing_top_segs],
+                        board=board,
+                        max_stack=craft.max_stacked_insulated_wires,
+                        max_height_mm=craft.max_top_wire_stack_height_mm,
+                    )
+                    if not top_ok:
                         continue
 
                     trace_seq += 1
@@ -750,7 +727,7 @@ def route_board(
                         and 1 <= dist <= max_b
                         and (refdes, ppin) not in used_bent_pins
                     ):
-                        expanded = _expand_ortho_points(tr.path_points)
+                        expanded = gk.expand_ortho_grid_path(tr.path_points)
                         if all(pt not in hole_occupied for pt in expanded[1:-1]):
                             br_seq += 1
                             used_bent_pins.add((refdes, ppin))

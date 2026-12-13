@@ -296,9 +296,15 @@ def _migrate_2_1_to_2_2(data: dict[str, Any], unmapped: dict[str, Any]) -> dict[
             ev.setdefault("acknowledged_warning_ids", [])
             ev.setdefault("requires_risk_ack", False)
             if "solderability_status" not in ev:
-                ev["solderability_status"] = (
-                    "pass_clean" if ev.get("software_solderable") else "blocked_invalid"
-                )
+                if not ev.get("software_solderable"):
+                    ev["solderability_status"] = "blocked_invalid"
+                elif ev.get("requires_risk_ack") or any(
+                    isinstance(v, dict) and v.get("action_level") == "confirm_required"
+                    for v in (ev.get("violations") or [])
+                ):
+                    ev["solderability_status"] = "pass_with_risk_confirmation"
+                else:
+                    ev["solderability_status"] = "pass_clean"
     guide = out.get("soldering_guide")
     if isinstance(guide, dict):
         guide.setdefault("unacknowledged_risks", [])

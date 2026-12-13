@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from perfpilot import geometry_kernel as gk
 from perfpilot.models.board import BoardSpec
-from perfpilot.models.common import GridPoint, GridRect, RectMM, RotationDeg
+from perfpilot.models.common import GridPoint, RectMM, RotationDeg
 from perfpilot.models.layout import FailureReason, PlacementItem, StrategyProfile
 from perfpilot.models.netlist import ComponentInstance
 from perfpilot.models.parts import FootprintDef, MountingVariant, PartDefinition
@@ -21,50 +21,6 @@ class PlacementResult:
 
     placements: list[PlacementItem] = field(default_factory=list)
     failure_reasons: list[FailureReason] = field(default_factory=list)
-
-
-def _in_grid_rect(pt: GridPoint, rect: GridRect) -> bool:
-    return rect.x_min <= pt.x <= rect.x_max and rect.y_min <= pt.y <= rect.y_max
-
-
-def _is_body_tuples_within_board(
-    body_tuples: Sequence[tuple[float, float, float, float]],
-    board: BoardSpec,
-    overhang: str | None,
-) -> bool:
-    tol = board.manufacturing_tolerance_mm + 1e-6
-    w = board.board_size_mm.width_mm
-    h = board.board_size_mm.height_mm
-    for xmin, ymin, xmax, ymax in body_tuples:
-        if xmin < -tol and overhang != "left":
-            return False
-        if xmax > w + tol and overhang != "right":
-            return False
-        if ymin < -tol and overhang != "top":
-            return False
-        if ymax > h + tol and overhang != "bottom":
-            return False
-    return True
-
-
-def _tuple_sets_overlap(
-    a_list: Sequence[tuple[float, float, float, float]],
-    b_list: Sequence[tuple[float, float, float, float]],
-    eps: float = 1e-9,
-) -> bool:
-    for ax0, ay0, ax1, ay1 in a_list:
-        for bx0, by0, bx1, by1 in b_list:
-            if not (ax1 <= bx0 + eps or bx1 <= ax0 + eps or ay1 <= by0 + eps or by1 <= ay0 + eps):
-                return True
-    return False
-
-
-def _rotate_rect_tuple(r: RectMM, rot: RotationDeg) -> tuple[float, float, float, float]:
-    corners = ((r.x_min, r.y_min), (r.x_min, r.y_max), (r.x_max, r.y_min), (r.x_max, r.y_max))
-    rc = [gk.rotate_mm_offset(cx, cy, rot) for cx, cy in corners]
-    xs = [p[0] for p in rc]
-    ys = [p[1] for p in rc]
-    return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _candidate_variants(
@@ -143,9 +99,14 @@ def place_components(
     forbidden_holes: set[GridPoint] = set(board.mounting_holes)
     occupied_holes: set[GridPoint] = set(board.mounting_holes)
     placed_items: list[PlacementItem] = []
-    placed_body_tuples: list[list[tuple[float, float, float, float]]] = []
+    placed_body_rects_flat: list[tuple[float, float, float, float]] = []
+    placed_keepout_rects_flat: list[tuple[float, float, float, float]] = []
     placed_courtyard_tuples: list[tuple[float, float, float, float]] = []
+    placed_body_arr = gk.rect_tuples_to_array(placed_body_rects_flat)
+    placed_keepout_arr = gk.rect_tuples_to_array(placed_keepout_rects_flat)
+    placed_courtyard_arr = gk.rect_tuples_to_array(placed_courtyard_tuples)
     placed_by_refdes: dict[str, PlacementItem] = {}
+    x_axes_mm, y_axes_mm = gk.grid_axes_mm(board)
 
     # Build net adjacency for wirelength estimation
     net_members: dict[str, list[tuple[str, str]]] = {}
@@ -211,7 +172,7 @@ def place_components(
             if (
                 not gk.is_in_bounds(pt, board)
                 or pt in occupied_holes
-                or any(_in_grid_rect(pt, kz) for kz in board.keepout_zones)
+                or any(gk.in_grid_rect(pt, kz) for kz in board.keepout_zones)
             ):
                 return PlacementResult(
                     failure_reasons=[
@@ -223,7 +184,7 @@ def place_components(
                     ]
                 )
         body_tuples = [(r.x_min, r.y_min, r.x_max, r.y_max) for r in body_rects]
-        if not _is_body_tuples_within_board(body_tuples, board, gk.side_to_board_edge(access_edge)):
+        if not gk.rect_tuples_within_board(body_tuples, board, gk.side_to_board_edge(access_edge)):
             return PlacementResult(
                 failure_reasons=[
                     FailureReason(
@@ -233,17 +194,24 @@ def place_components(
                     )
                 ]
             )
-        for prev in placed_items:
-            if gk.rect_sets_overlap(body_rects, prev.occupied_body_rects_mm):
-                return PlacementResult(
-                    failure_reasons=[
-                        FailureReason(
-                            code="locked_conflict",
-                            detail=f"Locked placement {lp.refdes} overlaps {prev.refdes}",
-                            involved_refdes=[lp.refdes, prev.refdes],
-                        )
-                    ]
-                )
+        keepout_tuples: list[tuple[float, float, float, float]] = []
+        if variant.clearance_keepout_mm is not None:
+            kr = gk.transform_local_rect_to_board_mm(variant.clearance_keepout_mm, lp.origin, lp.rotation, board)
+            keepout_tuples.append((kr.x_min, kr.y_min, kr.x_max, kr.y_max))
+        if (
+            gk.any_rect_overlaps_array(body_tuples, placed_body_arr)
+            or gk.any_rect_overlaps_array(body_tuples, placed_keepout_arr)
+            or gk.any_rect_overlaps_array(keepout_tuples, placed_body_arr)
+        ):
+            return PlacementResult(
+                failure_reasons=[
+                    FailureReason(
+                        code="locked_conflict",
+                        detail=f"Locked placement {lp.refdes} overlaps existing component or clearance keepout",
+                        involved_refdes=[lp.refdes],
+                    )
+                ]
+            )
 
         item = PlacementItem(
             refdes=lp.refdes,
@@ -257,8 +225,12 @@ def place_components(
             is_locked=True,
         )
         placed_items.append(item)
-        placed_body_tuples.append(body_tuples)
+        placed_body_rects_flat.extend(body_tuples)
+        placed_keepout_rects_flat.extend(keepout_tuples)
         placed_courtyard_tuples.append((courtyard.x_min, courtyard.y_min, courtyard.x_max, courtyard.y_max))
+        placed_body_arr = gk.rect_tuples_to_array(placed_body_rects_flat)
+        placed_keepout_arr = gk.rect_tuples_to_array(placed_keepout_rects_flat)
+        placed_courtyard_arr = gk.rect_tuples_to_array(placed_courtyard_tuples)
         placed_by_refdes[lp.refdes] = item
         occupied_holes.update(pin_map.values())
 
@@ -312,6 +284,7 @@ def place_components(
             dict[str, GridPoint],
             list[tuple[float, float, float, float]],
             tuple[float, float, float, float],
+            tuple[float, float, float, float] | None,
             str | None,
         ] | None = None
 
@@ -352,13 +325,18 @@ def place_components(
 
                 access_edge = gk.rotate_side(fp.access_keepout_side, rot)
                 overhang_edge = gk.side_to_board_edge(access_edge)
-                rot_body_local = [_rotate_rect_tuple(r, rot) for r in variant.body_rects_mm]
-                rot_court_local = _rotate_rect_tuple(variant.courtyard_mm, rot)
+                rot_body_local = [gk.rotate_local_rect_tuple(r, rot) for r in variant.body_rects_mm]
+                rot_court_local = gk.rotate_local_rect_tuple(variant.courtyard_mm, rot)
+                rot_keepout_local = (
+                    gk.rotate_local_rect_tuple(variant.clearance_keepout_mm, rot)
+                    if variant.clearance_keepout_mm is not None
+                    else None
+                )
 
                 for ox in range(x_lo, x_hi + 1):
-                    ox_mm = board.edge_margin_mm.left + ox * board.pitch_mm
+                    ox_mm = float(x_axes_mm[ox])
                     for oy in range(y_lo, y_hi + 1):
-                        oy_mm = board.edge_margin_mm.top + oy * board.pitch_mm
+                        oy_mm = float(y_axes_mm[oy])
 
                         # Fast integer hole collision & keepout check
                         hole_ok = True
@@ -368,25 +346,28 @@ def place_components(
                             if pt in occupied_holes or pt in forbidden_holes:
                                 hole_ok = False
                                 break
-                            if board.keepout_zones and any(_in_grid_rect(pt, kz) for kz in board.keepout_zones):
+                            if board.keepout_zones and any(gk.in_grid_rect(pt, kz) for kz in board.keepout_zones):
                                 hole_ok = False
                                 break
                             phys_pts[ppin] = pt
                         if not hole_ok:
                             continue
 
-                        # Fast float-tuple body bounds & overlap check
-                        body_tuples = [
-                            (x0 + ox_mm, y0 + oy_mm, x1 + ox_mm, y1 + oy_mm)
-                            for x0, y0, x1, y1 in rot_body_local
-                        ]
-                        if not _is_body_tuples_within_board(body_tuples, board, overhang_edge):
+                        # Vectorized NumPy body & clearance_keepout bounds/overlap check
+                        body_tuples = gk.translate_rect_tuples(rot_body_local, ox_mm, oy_mm)
+                        if not gk.rect_tuples_within_board(body_tuples, board, overhang_edge):
                             continue
-                        if any(_tuple_sets_overlap(body_tuples, prev_bt) for prev_bt in placed_body_tuples):
+                        if gk.any_rect_overlaps_array(body_tuples, placed_body_arr):
                             continue
+                        if gk.any_rect_overlaps_array(body_tuples, placed_keepout_arr):
+                            continue
+                        keepout_tuple: tuple[float, float, float, float] | None = None
+                        if rot_keepout_local is not None:
+                            keepout_tuple = gk.translate_rect_tuple(rot_keepout_local, ox_mm, oy_mm)
+                            if gk.any_rect_overlaps_array((keepout_tuple,), placed_body_arr):
+                                continue
 
-                        cx0, cy0, cx1, cy1 = rot_court_local
-                        court_tuple = (cx0 + ox_mm, cy0 + oy_mm, cx1 + ox_mm, cy1 + oy_mm)
+                        court_tuple = gk.translate_rect_tuple(rot_court_local, ox_mm, oy_mm)
                         origin = GridPoint(x=ox, y=oy)
 
                         # Evaluate each legal pin_swap_map at this valid position
@@ -452,9 +433,7 @@ def place_components(
                                         cost += 15.0
 
                             # 4. Courtyard spacing / routing channel preference
-                            courtyard_hits = sum(
-                                1 for prev_ct in placed_courtyard_tuples if _tuple_sets_overlap((court_tuple,), (prev_ct,))
-                            )
+                            courtyard_hits = gk.count_rect_overlaps_array(court_tuple, placed_courtyard_arr)
                             cost += channel_weight * rep_factor * 12.0 * courtyard_hits
 
                             # Leave a 1-2 grid perimeter channel unless edge-preferred
@@ -488,6 +467,7 @@ def place_components(
                                     pin_map,
                                     body_tuples,
                                     court_tuple,
+                                    keepout_tuple,
                                     access_edge,
                                 )
 
@@ -503,7 +483,7 @@ def place_components(
                 ],
             )
 
-        b_var, b_rot, b_orig, b_swap, b_pmap, b_btuples, b_ctuple, b_edge = best_choice
+        b_var, b_rot, b_orig, b_swap, b_pmap, b_btuples, b_ctuple, b_ktuple, b_edge = best_choice
         best_item = PlacementItem(
             refdes=comp.refdes,
             variant_id=b_var.variant_id,
@@ -521,8 +501,13 @@ def place_components(
             is_locked=False,
         )
         placed_items.append(best_item)
-        placed_body_tuples.append(b_btuples)
+        placed_body_rects_flat.extend(b_btuples)
+        if b_ktuple is not None:
+            placed_keepout_rects_flat.append(b_ktuple)
+            placed_keepout_arr = gk.rect_tuples_to_array(placed_keepout_rects_flat)
         placed_courtyard_tuples.append(b_ctuple)
+        placed_body_arr = gk.rect_tuples_to_array(placed_body_rects_flat)
+        placed_courtyard_arr = gk.rect_tuples_to_array(placed_courtyard_tuples)
         placed_by_refdes[comp.refdes] = best_item
         occupied_holes.update(best_item.pin_grid_map.values())
 
