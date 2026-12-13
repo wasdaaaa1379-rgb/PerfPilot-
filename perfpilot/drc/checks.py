@@ -1,0 +1,1099 @@
+"""Four-layer hard-gated DRC checks: geometry, electrical, soldering, and craft_sequence."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+import networkx as nx
+
+from perfpilot import geometry_kernel as gk
+from perfpilot.drc.grid_state import ProjectedBoardState
+from perfpilot.models.board import BoardSpec
+from perfpilot.models.common import GridPoint, GridRect, PointMM, RectMM
+from perfpilot.models.constraints import DesignConstraints
+from perfpilot.models.guide import SolderingGuide
+from perfpilot.models.layout import (
+    ActionLevel,
+    DrcLayer,
+    DrcViolation,
+    PhysicalSegment,
+    PlacementItem,
+    RiskOrigin,
+    RoutingSolution,
+    ScoringConfig,
+    ViolationSeverity,
+)
+from perfpilot.models.netlist import CanonicalNetlist, NetTieDef
+from perfpilot.models.parts import FootprintDef, PartDefinition
+
+
+class _ViolationFactory:
+    def __init__(self) -> None:
+        self._seq = 0
+
+    def make(
+        self,
+        *,
+        code: str,
+        severity: ViolationSeverity,
+        action_level: ActionLevel,
+        drc_layer: DrcLayer,
+        risk_origin: RiskOrigin,
+        category: str,
+        message: str,
+        coords: Sequence[GridPoint] = (),
+        involved_refdes: Sequence[str] = (),
+        involved_nets: Sequence[str] = (),
+        fix_hint: str | None = None,
+    ) -> DrcViolation:
+        self._seq += 1
+        return DrcViolation(
+            violation_id=f"drc_{drc_layer}_{self._seq:04d}",
+            code=code,
+            severity=severity,
+            action_level=action_level,
+            drc_layer=drc_layer,
+            risk_origin=risk_origin,
+            category=category,
+            message=message,
+            coords=list(coords),
+            involved_refdes=list(involved_refdes),
+            involved_nets=list(involved_nets),
+            fix_hint=fix_hint,
+        )
+
+
+def _in_grid_rect(pt: GridPoint, rect: GridRect) -> bool:
+    return rect.x_min <= pt.x <= rect.x_max and rect.y_min <= pt.y <= rect.y_max
+
+
+def _segment_intersects_rect_mm(a: PointMM, b: PointMM, rect: RectMM, eps: float = 1e-6) -> bool:
+    """Return True if closed segment [a, b] intersects or lies inside axis-aligned RectMM."""
+    for p in (a, b):
+        if rect.x_min - eps <= p.x_mm <= rect.x_max + eps and rect.y_min - eps <= p.y_mm <= rect.y_max + eps:
+            return True
+    corners = [
+        PointMM(x_mm=rect.x_min, y_mm=rect.y_min),
+        PointMM(x_mm=rect.x_max, y_mm=rect.y_min),
+        PointMM(x_mm=rect.x_max, y_mm=rect.y_max),
+        PointMM(x_mm=rect.x_min, y_mm=rect.y_max),
+    ]
+    for i in range(4):
+        c1 = corners[i]
+        c2 = corners[(i + 1) % 4]
+        if gk.segment_to_segment_distance_mm(a, b, c1, c2) <= eps:
+            return True
+    return False
+
+
+def _confirmed_single_pad_ties(
+    netlist: CanonicalNetlist, routing: RoutingSolution
+) -> list[tuple[frozenset[str], GridPoint, NetTieDef]]:
+    realization_by_id = {r.tie_id: r for r in routing.net_tie_realizations}
+    result: list[tuple[frozenset[str], GridPoint, NetTieDef]] = []
+    for tie in netlist.net_ties:
+        if tie.confirmed_by_user and tie.implementation == "single_pad_bridge":
+            real = realization_by_id.get(tie.tie_id)
+            pad = real.pad if (real is not None and real.pad is not None) else tie.anchor_pad
+            if pad is not None:
+                result.append((frozenset(tie.connected_nets), pad, tie))
+    return result
+
+
+def _is_exempt_single_pad_contact(
+    net_a: str,
+    net_b: str,
+    pt: GridPoint,
+    single_pad_ties: Sequence[tuple[frozenset[str], GridPoint, NetTieDef]],
+) -> bool:
+    for net_set, anchor_pad, _ in single_pad_ties:
+        if pt == anchor_pad and net_a in net_set and net_b in net_set:
+            return True
+    return False
+
+
+def _sub_segments_mm(seg: PhysicalSegment, board: BoardSpec) -> list[tuple[PointMM, PointMM]]:
+    pts = [gk.grid_to_mm(wp, board) for wp in seg.waypoints]
+    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+
+
+def _segments_cross_at_non_shared_terminal(
+    seg_a: PhysicalSegment,
+    seg_b: PhysicalSegment,
+    board: BoardSpec,
+) -> GridPoint | None:
+    """Return an approximate crossing GridPoint if two insulated segments cross or overlap."""
+    subs_a = _sub_segments_mm(seg_a, board)
+    subs_b = _sub_segments_mm(seg_b, board)
+    ends_a = {seg_a.waypoints[0], seg_a.waypoints[-1]}
+    ends_b = {seg_b.waypoints[0], seg_b.waypoints[-1]}
+    shared_same_net_ends = (ends_a & ends_b) if seg_a.net_id == seg_b.net_id else set()
+
+    for i, (a1, a2) in enumerate(subs_a):
+        for j, (b1, b2) in enumerate(subs_b):
+            dist = gk.segment_to_segment_distance_mm(a1, a2, b1, b2)
+            if dist <= 1e-6:
+                # Ignore if they only touch at a shared same-net terminal endpoint
+                pts_a = {seg_a.waypoints[i], seg_a.waypoints[i + 1]}
+                pts_b = {seg_b.waypoints[j], seg_b.waypoints[j + 1]}
+                common = pts_a & pts_b
+                if common and common.issubset(shared_same_net_ends):
+                    continue
+                if common:
+                    return next(iter(common))
+                # Compute actual 2D intersection point (not segment midpoint!)
+                dx_a = a2.x_mm - a1.x_mm
+                dy_a = a2.y_mm - a1.y_mm
+                dx_b = b2.x_mm - b1.x_mm
+                dy_b = b2.y_mm - b1.y_mm
+                denom = dx_a * dy_b - dy_a * dx_b
+                if abs(denom) > 1e-9:
+                    t = ((b1.x_mm - a1.x_mm) * dy_b - (b1.y_mm - a1.y_mm) * dx_b) / denom
+                    ix = PointMM(x_mm=a1.x_mm + t * dx_a, y_mm=a1.y_mm + t * dy_a)
+                else:
+                    # Collinear overlap: use midpoint of overlapping x/y interval
+                    ix = PointMM(
+                        x_mm=(max(min(a1.x_mm, a2.x_mm), min(b1.x_mm, b2.x_mm)) + min(max(a1.x_mm, a2.x_mm), max(b1.x_mm, b2.x_mm))) / 2.0,
+                        y_mm=(max(min(a1.y_mm, a2.y_mm), min(b1.y_mm, b2.y_mm)) + min(max(a1.y_mm, a2.y_mm), max(b1.y_mm, b2.y_mm))) / 2.0,
+                    )
+                return gk.mm_to_grid(ix, board, snap=True)
+    return None
+
+
+def run_geometry_drc(
+    board: BoardSpec,
+    netlist: CanonicalNetlist,
+    parts: Mapping[str, PartDefinition],
+    footprints: Mapping[str, FootprintDef],
+    constraints: DesignConstraints,
+    placements: Sequence[PlacementItem],
+    routing: RoutingSolution,
+    state: ProjectedBoardState,
+) -> list[DrcViolation]:
+    """Layer 1: Geometry DRC (bounds, overlaps, hole capacity, bare clearance, insulated stack)."""
+    vf = _ViolationFactory()
+    violations: list[DrcViolation] = []
+    tol = board.manufacturing_tolerance_mm + 1e-6
+    single_pad_ties = _confirmed_single_pad_ties(netlist, routing)
+    net_clearance = {
+        n.net_id: (n.electrical_spec.min_clearance_mm if n.electrical_spec and n.electrical_spec.min_clearance_mm is not None else 0.0)
+        for n in netlist.nets
+    }
+
+    # 1. Placement bounds, mounting holes, keepout zones
+    for pl in placements:
+        for lpin, pt in pl.pin_grid_map.items():
+            if not gk.is_in_bounds(pt, board):
+                violations.append(
+                    vf.make(
+                        code="out_of_bounds",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="bounds",
+                        message=f"{pl.refdes}.{lpin} at {pt} is outside board {board.cols}x{board.rows}",
+                        coords=[pt],
+                        involved_refdes=[pl.refdes],
+                    )
+                )
+            elif any(_in_grid_rect(pt, kz) for kz in board.keepout_zones):
+                violations.append(
+                    vf.make(
+                        code="keepout_zone_conflict",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="keepout",
+                        message=f"{pl.refdes}.{lpin} at {pt} lands inside a board keepout zone",
+                        coords=[pt],
+                        involved_refdes=[pl.refdes],
+                    )
+                )
+
+        # Check non-overhang body edges against board_size_mm
+        overhang_edge = gk.side_to_board_edge(pl.board_access_edge)
+        for rect in pl.occupied_body_rects_mm:
+            exceeds = (
+                (rect.x_min < -tol and overhang_edge != "left")
+                or (rect.x_max > board.board_size_mm.width_mm + tol and overhang_edge != "right")
+                or (rect.y_min < -tol and overhang_edge != "top")
+                or (rect.y_max > board.board_size_mm.height_mm + tol and overhang_edge != "bottom")
+            )
+            if exceeds:
+                violations.append(
+                    vf.make(
+                        code="out_of_bounds",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="bounds",
+                        message=f"Component {pl.refdes} body {rect} extends outside board dimensions",
+                        coords=[pl.origin],
+                        involved_refdes=[pl.refdes],
+                    )
+                )
+                break
+
+    # 2. Routing bounds & keepout zones
+    for seg in state.segments:
+        for wp in seg.waypoints:
+            if not gk.is_in_bounds(wp, board):
+                violations.append(
+                    vf.make(
+                        code="out_of_bounds",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="bounds",
+                        message=f"Segment {seg.source_routing_id} waypoint {wp} is out of board bounds",
+                        coords=[wp],
+                        involved_nets=[seg.net_id],
+                    )
+                )
+            elif seg.layer == "top_insulated" and wp in (seg.waypoints[0], seg.waypoints[-1]):
+                if any(_in_grid_rect(wp, kz) for kz in board.keepout_zones):
+                    violations.append(
+                        vf.make(
+                            code="keepout_zone_conflict",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="geometry",
+                            risk_origin="actual_contact",
+                            category="keepout",
+                            message=f"Top jumper {seg.source_routing_id} hole {wp} is inside a keepout zone",
+                            coords=[wp],
+                            involved_nets=[seg.net_id],
+                        )
+                    )
+
+    # 3. Pairwise component body & courtyard overlaps
+    for i in range(len(placements)):
+        for j in range(i + 1, len(placements)):
+            pa = placements[i]
+            pb = placements[j]
+            if gk.rect_sets_overlap(pa.occupied_body_rects_mm, pb.occupied_body_rects_mm):
+                violations.append(
+                    vf.make(
+                        code="body_overlap",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="collision",
+                        message=f"Component body collision between {pa.refdes} and {pb.refdes}",
+                        coords=[pa.origin, pb.origin],
+                        involved_refdes=[pa.refdes, pb.refdes],
+                    )
+                )
+            elif gk.rects_overlap(pa.occupied_courtyard_mm, pb.occupied_courtyard_mm):
+                violations.append(
+                    vf.make(
+                        code="courtyard_overlap",
+                        severity="warning",
+                        action_level="advisory",
+                        drc_layer="geometry",
+                        risk_origin="process_congestion",
+                        category="courtyard",
+                        message=f"Courtyard proximity warning between {pa.refdes} and {pb.refdes}",
+                        coords=[pa.origin, pb.origin],
+                        involved_refdes=[pa.refdes, pb.refdes],
+                    )
+                )
+
+    # 4. Locked placement compliance
+    for lp in constraints.locked_placements:
+        pl = state.placement_by_refdes.get(lp.refdes)
+        if pl is None or pl.origin != lp.origin or pl.rotation != lp.rotation or pl.variant_id != lp.variant_id:
+            violations.append(
+                vf.make(
+                    code="locked_placement_violation",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="locked_constraint",
+                    message=f"Locked placement constraint violated for {lp.refdes}",
+                    coords=[lp.origin],
+                    involved_refdes=[lp.refdes],
+                )
+            )
+
+    # 5. Single-hole capacity <= 1
+    for pt, occs in state.hole_occupants.items():
+        if len(occs) > board.hole_capacity_default:
+            violations.append(
+                vf.make(
+                    code="hole_overload",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="hole_capacity",
+                    message=f"Hole {pt} has {len(occs)} mechanical occupants (capacity {board.hole_capacity_default})",
+                    coords=[pt],
+                )
+            )
+
+    # 6. Bare conductor crossing & capsule clearance
+    bare_segs = [s for s in state.segments if s.layer in ("bottom_bare", "bottom_bent_lead")]
+    for i in range(len(bare_segs)):
+        for j in range(i + 1, len(bare_segs)):
+            sa = bare_segs[i]
+            sb = bare_segs[j]
+            if sa.net_id == sb.net_id:
+                continue
+            ra = sa.width_or_diameter_mm / 2.0
+            rb = sb.width_or_diameter_mm / 2.0
+            req = max(
+                sa.required_clearance_mm,
+                sb.required_clearance_mm,
+                net_clearance.get(sa.net_id, 0.0),
+                net_clearance.get(sb.net_id, 0.0),
+            )
+            subs_a = _sub_segments_mm(sa, board)
+            subs_b = _sub_segments_mm(sb, board)
+            min_dist = min(
+                gk.segment_to_segment_distance_mm(a1, a2, b1, b2)
+                for a1, a2 in subs_a
+                for b1, b2 in subs_b
+            )
+            # Check if the only contact is an exempted single_pad_bridge anchor_pad
+            if min_dist <= ra + rb + 1e-6:
+                shared_pts = set(sa.waypoints) & set(sb.waypoints)
+                if len(shared_pts) == 1 and _is_exempt_single_pad_contact(
+                    sa.net_id, sb.net_id, next(iter(shared_pts)), single_pad_ties
+                ):
+                    continue
+                violations.append(
+                    vf.make(
+                        code="bare_conductor_crossing",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="bare_clearance",
+                        message=f"Bare conductor contact/crossing between {sa.source_routing_id} ({sa.net_id}) and {sb.source_routing_id} ({sb.net_id})",
+                        coords=list(shared_pts) or [sa.waypoints[0], sb.waypoints[0]],
+                        involved_nets=[sa.net_id, sb.net_id],
+                    )
+                )
+            elif min_dist < ra + rb + req - 1e-6:
+                # Ignore legitimate single_pad_bridge approach near anchor_pad
+                shared_pts = set(sa.waypoints) & set(sb.waypoints)
+                if shared_pts and all(
+                    _is_exempt_single_pad_contact(sa.net_id, sb.net_id, p, single_pad_ties) for p in shared_pts
+                ):
+                    continue
+                violations.append(
+                    vf.make(
+                        code="bare_conductor_clearance",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="routing_introduced",
+                        category="bare_clearance",
+                        message=(
+                            f"Bare conductor clearance {min_dist - ra - rb:.2f}mm < required {req:.2f}mm "
+                            f"between {sa.source_routing_id} ({sa.net_id}) and {sb.source_routing_id} ({sb.net_id})"
+                        ),
+                        coords=[sa.waypoints[0], sb.waypoints[0]],
+                        involved_nets=[sa.net_id, sb.net_id],
+                    )
+                )
+
+    # 7. Insulated wire stacking count & total height limits
+    craft = constraints.craft_preferences
+    for layer_name, max_h in (
+        ("top_insulated", craft.max_top_wire_stack_height_mm),
+        ("bottom_insulated", craft.max_bottom_wire_stack_height_mm),
+    ):
+        layer_segs = [s for s in state.segments if s.layer == layer_name]
+        if len(layer_segs) < 2:
+            continue
+        crossing_points: dict[GridPoint, set[int]] = {}
+        for i in range(len(layer_segs)):
+            for j in range(i + 1, len(layer_segs)):
+                cross_pt = _segments_cross_at_non_shared_terminal(layer_segs[i], layer_segs[j], board)
+                if cross_pt is not None:
+                    crossing_points.setdefault(cross_pt, set()).update((i, j))
+
+        for sample_pt, seg_indices in crossing_points.items():
+            if len(seg_indices) < 2:
+                continue
+            clique_segs = [layer_segs[k] for k in seg_indices]
+            total_h = sum(s.height_mm for s in clique_segs)
+            if len(clique_segs) > craft.max_stacked_insulated_wires:
+                violations.append(
+                    vf.make(
+                        code="insulated_stack_overload",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="process_congestion",
+                        category="wire_stacking",
+                        message=(
+                            f"{layer_name} has {len(clique_segs)} stacked wires at {sample_pt}, "
+                            f"exceeding limit {craft.max_stacked_insulated_wires}"
+                        ),
+                        coords=[sample_pt],
+                        involved_nets=sorted({s.net_id for s in clique_segs}),
+                    )
+                )
+            elif total_h > max_h + 1e-6:
+                violations.append(
+                    vf.make(
+                        code="insulated_stack_height_exceeded",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="process_congestion",
+                        category="wire_stacking",
+                        message=(
+                            f"{layer_name} total stack height {total_h:.2f}mm at {sample_pt} "
+                            f"exceeds limit {max_h:.2f}mm"
+                        ),
+                        coords=[sample_pt],
+                        involved_nets=sorted({s.net_id for s in clique_segs}),
+                    )
+                )
+
+    return violations
+
+
+def run_electrical_drc(
+    board: BoardSpec,
+    netlist: CanonicalNetlist,
+    parts: Mapping[str, PartDefinition],
+    placements: Sequence[PlacementItem],
+    routing: RoutingSolution,
+    state: ProjectedBoardState,
+) -> list[DrcViolation]:
+    """Layer 2: Electrical DRC with strict dual-graph NetTie & short/open checks."""
+    vf = _ViolationFactory()
+    violations: list[DrcViolation] = []
+
+    conductive_graph = nx.Graph()
+    for grp in board.preconnected_groups:
+        for i in range(len(grp) - 1):
+            conductive_graph.add_edge(grp[i], grp[i + 1])
+
+    for pt in state.pad_nets:
+        conductive_graph.add_node(pt)
+
+    for tr in routing.bottom_bare_traces:
+        for i in range(len(tr.path_points) - 1):
+            a, b = tr.path_points[i], tr.path_points[i + 1]
+            dx = 0 if b.x == a.x else (1 if b.x > a.x else -1)
+            dy = 0 if b.y == a.y else (1 if b.y > a.y else -1)
+            if dx == 0 or dy == 0:
+                cx, cy = a.x, a.y
+                while (cx, cy) != (b.x, b.y):
+                    nx_, ny_ = cx + dx, cy + dy
+                    conductive_graph.add_edge(GridPoint(x=cx, y=cy), GridPoint(x=nx_, y=ny_))
+                    cx, cy = nx_, ny_
+            else:
+                conductive_graph.add_edge(a, b)
+    for br in routing.bent_lead_bridges:
+        for i in range(len(br.path_points) - 1):
+            a, b = br.path_points[i], br.path_points[i + 1]
+            dx = 0 if b.x == a.x else (1 if b.x > a.x else -1)
+            dy = 0 if b.y == a.y else (1 if b.y > a.y else -1)
+            if dx == 0 or dy == 0:
+                cx, cy = a.x, a.y
+                while (cx, cy) != (b.x, b.y):
+                    nx_, ny_ = cx + dx, cy + dy
+                    conductive_graph.add_edge(GridPoint(x=cx, y=cy), GridPoint(x=nx_, y=ny_))
+                    cx, cy = nx_, ny_
+            else:
+                conductive_graph.add_edge(a, b)
+    for jp in routing.top_insulated_jumpers:
+        conductive_graph.add_edge(jp.start_hole, jp.end_hole)
+    for wire in routing.bottom_insulated_wires:
+        conductive_graph.add_edge(wire.start_pad, wire.end_pad)
+
+    component_terminal_graph = conductive_graph.copy()
+    for tie in netlist.net_ties:
+        if tie.confirmed_by_user and tie.implementation == "zero_ohm_resistor" and tie.bound_resistor_refdes:
+            pl = state.placement_by_refdes.get(tie.bound_resistor_refdes)
+            if pl is not None and len(pl.pin_grid_map) >= 2:
+                pts = list(pl.pin_grid_map.values())
+                component_terminal_graph.add_edge(pts[0], pts[1], tie_id=tie.tie_id)
+
+    # Precompute pad sets per net
+    pads_by_net: dict[str, set[GridPoint]] = {n.net_id: set() for n in netlist.nets}
+    for pt, nets in state.pad_nets.items():
+        for nid in nets:
+            pads_by_net.setdefault(nid, set()).add(pt)
+
+    single_pad_ties = _confirmed_single_pad_ties(netlist, routing)
+
+    # Validate confirmed single_pad_bridge ties
+    for net_set, anchor_pad, tie in single_pad_ties:
+        for nid in tie.connected_nets:
+            if nid not in state.pad_nets.get(anchor_pad, set()):
+                violations.append(
+                    vf.make(
+                        code="net_tie_open",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="electrical",
+                        risk_origin="actual_contact",
+                        category="net_tie",
+                        message=f"single_pad_bridge {tie.tie_id} anchor {anchor_pad} is not connected to {nid}",
+                        coords=[anchor_pad],
+                        involved_nets=list(tie.connected_nets),
+                    )
+                )
+
+    # Validate confirmed zero_ohm_resistor ties
+    for tie in netlist.net_ties:
+        if tie.confirmed_by_user and tie.implementation == "zero_ohm_resistor":
+            pl = state.placement_by_refdes.get(tie.bound_resistor_refdes or "")
+            if pl is None:
+                violations.append(
+                    vf.make(
+                        code="net_tie_invalid",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="electrical",
+                        risk_origin="actual_contact",
+                        category="net_tie",
+                        message=f"zero_ohm_resistor {tie.bound_resistor_refdes} for {tie.tie_id} is not placed",
+                        involved_nets=list(tie.connected_nets),
+                    )
+                )
+            else:
+                r_nets = set()
+                for pt in pl.pin_grid_map.values():
+                    r_nets.update(state.pad_nets.get(pt, set()))
+                if not set(tie.connected_nets).issubset(r_nets):
+                    violations.append(
+                        vf.make(
+                            code="net_tie_open",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="electrical",
+                            risk_origin="actual_contact",
+                            category="net_tie",
+                            message=f"0-ohm resistor {pl.refdes} does not bridge all nets of {tie.tie_id}",
+                            coords=list(pl.pin_grid_map.values()),
+                            involved_refdes=[pl.refdes],
+                            involved_nets=list(tie.connected_nets),
+                        )
+                    )
+
+    # Short-circuit check between every pair of distinct nets
+    net_ids = [n.net_id for n in netlist.nets]
+    for i in range(len(net_ids)):
+        for j in range(i + 1, len(net_ids)):
+            na, nb = net_ids[i], net_ids[j]
+            pads_a = pads_by_net.get(na, set())
+            pads_b = pads_by_net.get(nb, set())
+            if not pads_a or not pads_b:
+                continue
+
+            matching_ties = [
+                anchor for net_set, anchor, _ in single_pad_ties if na in net_set and nb in net_set
+            ]
+            if matching_ties:
+                anchor = matching_ties[0]
+                g_wo_anchor = conductive_graph.copy()
+                if anchor in g_wo_anchor:
+                    g_wo_anchor.remove_node(anchor)
+                other_a = pads_a - {anchor}
+                other_b = pads_b - {anchor}
+                short_pads = other_a & other_b
+                if not short_pads:
+                    for comp_nodes in nx.connected_components(g_wo_anchor):
+                        if (comp_nodes & other_a) and (comp_nodes & other_b):
+                            short_pads = (comp_nodes & other_a) | (comp_nodes & other_b)
+                            break
+                if short_pads:
+                    violations.append(
+                        vf.make(
+                            code="short_circuit",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="electrical",
+                            risk_origin="actual_contact",
+                            category="short",
+                            message=f"Short circuit between {na} and {nb} outside single_pad_bridge anchor {anchor}",
+                            coords=sorted(short_pads, key=lambda p: (p.x, p.y))[:4],
+                            involved_nets=[na, nb],
+                        )
+                    )
+            else:
+                # Zero copper exemption (including zero_ohm_resistor mode)
+                short_pads = pads_a & pads_b
+                if not short_pads:
+                    for comp_nodes in nx.connected_components(conductive_graph):
+                        if (comp_nodes & pads_a) and (comp_nodes & pads_b):
+                            short_pads = (comp_nodes & pads_a) | (comp_nodes & pads_b)
+                            break
+                if short_pads:
+                    violations.append(
+                        vf.make(
+                            code="short_circuit",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="electrical",
+                            risk_origin="actual_contact",
+                            category="short",
+                            message=f"Electrical short circuit between {na} and {nb}",
+                            coords=sorted(short_pads, key=lambda p: (p.x, p.y))[:4],
+                            involved_nets=[na, nb],
+                        )
+                    )
+
+    # Open-circuit check for all normal nets + unrouted_nets
+    open_nets_reported: set[str] = set()
+    for net in netlist.nets:
+        if net.net_status == "single_pin_floating":
+            pin_pts = [
+                state.placement_by_refdes[node.refdes].pin_grid_map[node.logical_pin]
+                for node in net.nodes
+                if node.refdes in state.placement_by_refdes
+                and node.logical_pin in state.placement_by_refdes[node.refdes].pin_grid_map
+            ]
+            violations.append(
+                vf.make(
+                    code="single_pin_floating_net",
+                    severity="info",
+                    action_level="advisory",
+                    drc_layer="electrical",
+                    risk_origin="package_inherent",
+                    category="floating_net",
+                    message=f"Net {net.net_id} is a single-pin floating/test net",
+                    coords=pin_pts,
+                    involved_nets=[net.net_id],
+                )
+            )
+            continue
+
+        pin_pts: list[GridPoint] = []
+        missing = False
+        for node in net.nodes:
+            pl = state.placement_by_refdes.get(node.refdes)
+            if pl is None or node.logical_pin not in pl.pin_grid_map:
+                missing = True
+            else:
+                pin_pts.append(pl.pin_grid_map[node.logical_pin])
+
+        if missing or len(pin_pts) < len(net.nodes):
+            open_nets_reported.add(net.net_id)
+            violations.append(
+                vf.make(
+                    code="open_circuit",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="electrical",
+                    risk_origin="actual_contact",
+                    category="open",
+                    message=f"Net {net.net_id} has unplaced component pins",
+                    coords=pin_pts,
+                    involved_nets=[net.net_id],
+                )
+            )
+            continue
+
+        anchor = pin_pts[0]
+        if anchor not in conductive_graph:
+            disconnected = True
+        else:
+            comp_nodes = nx.node_connected_component(conductive_graph, anchor)
+            disconnected = any(pt not in comp_nodes for pt in pin_pts[1:])
+
+        if disconnected:
+            open_nets_reported.add(net.net_id)
+            violations.append(
+                vf.make(
+                    code="open_circuit",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="electrical",
+                    risk_origin="actual_contact",
+                    category="open",
+                    message=f"Net {net.net_id} is not fully connected in conductive_graph",
+                    coords=pin_pts,
+                    involved_nets=[net.net_id],
+                )
+            )
+
+    for unrouted in routing.unrouted_nets:
+        if unrouted.net_id not in open_nets_reported:
+            open_nets_reported.add(unrouted.net_id)
+            violations.append(
+                vf.make(
+                    code="open_circuit",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="electrical",
+                    risk_origin="actual_contact",
+                    category="open",
+                    message=f"Unrouted net {unrouted.net_id}: {unrouted.reason}",
+                    involved_nets=[unrouted.net_id],
+                )
+            )
+
+    return violations
+
+
+def run_soldering_drc(
+    board: BoardSpec,
+    netlist: CanonicalNetlist,
+    parts: Mapping[str, PartDefinition],
+    footprints: Mapping[str, FootprintDef],
+    placements: Sequence[PlacementItem],
+    routing: RoutingSolution,
+    state: ProjectedBoardState,
+    scoring_config: ScoringConfig,
+) -> tuple[list[DrcViolation], int, int]:
+    """Layer 3: Soldering DRC (3-tier solder-bridge risk, joint load, OK-wire count)."""
+    vf = _ViolationFactory()
+    violations: list[DrcViolation] = []
+    single_pad_ties = _confirmed_single_pad_ties(netlist, routing)
+    net_by_id = {n.net_id: n for n in netlist.nets}
+
+    # 1. Package-inherent adjacent pins (info / advisory only)
+    package_high_risk_pairs = 0
+    for pl in placements:
+        pin_items = list(pl.pin_grid_map.items())
+        for i in range(len(pin_items)):
+            for j in range(i + 1, len(pin_items)):
+                lpin_a, pt_a = pin_items[i]
+                lpin_b, pt_b = pin_items[j]
+                if gk.manhattan_distance(pt_a, pt_b) != 1:
+                    continue
+                na = state.pin_net_by_refdes_pin.get((pl.refdes, lpin_a))
+                nb = state.pin_net_by_refdes_pin.get((pl.refdes, lpin_b))
+                if not na or not nb or na == nb:
+                    continue
+                high_risk = any(
+                    net_by_id[nid].net_class in ("power", "ground", "analog_sensitive")
+                    for nid in (na, nb)
+                    if nid in net_by_id
+                )
+                if high_risk:
+                    package_high_risk_pairs += 1
+                violations.append(
+                    vf.make(
+                        code="package_inherent_adjacent_pins",
+                        severity="info",
+                        action_level="advisory",
+                        drc_layer="soldering",
+                        risk_origin="package_inherent",
+                        category="adjacent_pins",
+                        message=(
+                            f"Package-inherent adjacent pins {pl.refdes}.{lpin_a} ({na}) and "
+                            f"{pl.refdes}.{lpin_b} ({nb}); verify no solder bridge with multimeter"
+                        ),
+                        coords=[pt_a, pt_b],
+                        involved_refdes=[pl.refdes],
+                        involved_nets=[na, nb],
+                    )
+                )
+
+    # 2. Routing-introduced solder-bridge risk (warning / confirm_required)
+    bare_points_by_net: dict[str, set[GridPoint]] = {}
+    for tr in routing.bottom_bare_traces:
+        bare_points_by_net.setdefault(tr.net_id, set()).update(tr.path_points)
+    for br in routing.bent_lead_bridges:
+        bare_points_by_net.setdefault(br.net_id, set()).update(br.path_points)
+
+    # Exclude pure pin-to-pin inherent adjacency (both pads are pins on the same component)
+    same_comp_pin_pairs: set[frozenset[GridPoint]] = set()
+    for pl in placements:
+        pts = list(pl.pin_grid_map.values())
+        for i in range(len(pts)):
+            for j in range(i + 1, len(pts)):
+                if gk.manhattan_distance(pts[i], pts[j]) == 1:
+                    same_comp_pin_pairs.add(frozenset((pts[i], pts[j])))
+
+    risk_pairs: set[tuple[str, str, frozenset[GridPoint]]] = set()
+    bare_nets = sorted(bare_points_by_net)
+    for i in range(len(bare_nets)):
+        for j in range(i + 1, len(bare_nets)):
+            na, nb = bare_nets[i], bare_nets[j]
+            for pa in bare_points_by_net[na]:
+                for pb in bare_points_by_net[nb]:
+                    if gk.manhattan_distance(pa, pb) == 1:
+                        pair = frozenset((pa, pb))
+                        if pair in same_comp_pin_pairs:
+                            continue
+                        if _is_exempt_single_pad_contact(na, nb, pa, single_pad_ties) or _is_exempt_single_pad_contact(
+                            na, nb, pb, single_pad_ties
+                        ):
+                            continue
+                        risk_pairs.add((na, nb, pair))
+
+    for na, nb, pair in sorted(risk_pairs, key=lambda x: (x[0], x[1])):
+        pts = sorted(pair, key=lambda p: (p.x, p.y))
+        violations.append(
+            vf.make(
+                code="routing_solder_bridge_risk",
+                severity="warning",
+                action_level="confirm_required",
+                drc_layer="soldering",
+                risk_origin="routing_introduced",
+                category="solder_bridge_risk",
+                message=f"Parallel/adjacent bare traces {na} and {nb} at {pts[0]}~{pts[1]} introduce solder-bridge risk",
+                coords=pts,
+                involved_nets=[na, nb],
+                fix_hint="Reroute one trace with >=1 grid gap or switch to bottom OK wire",
+            )
+        )
+
+    # 3. Solder joint attachment load
+    for pt, atts in state.solder_attachments.items():
+        n_att = len(atts)
+        if n_att > board.solder_joint_max_attachments:
+            violations.append(
+                vf.make(
+                    code="solder_joint_overload",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="soldering",
+                    risk_origin="process_congestion",
+                    category="solder_joint_load",
+                    message=f"SolderJoint at {pt} has {n_att} attachments, exceeding hard limit {board.solder_joint_max_attachments}",
+                    coords=[pt],
+                )
+            )
+        elif n_att >= scoring_config.critical_solder_attachments:
+            violations.append(
+                vf.make(
+                    code="solder_joint_at_limit",
+                    severity="warning",
+                    action_level="confirm_required",
+                    drc_layer="soldering",
+                    risk_origin="process_congestion",
+                    category="solder_joint_load",
+                    message=f"SolderJoint at {pt} has {n_att} attachments (at critical limit {scoring_config.critical_solder_attachments})",
+                    coords=[pt],
+                )
+            )
+
+    # 4. Excessive bottom OK wires
+    if len(routing.bottom_insulated_wires) > scoring_config.max_recommended_ok_wires:
+        violations.append(
+            vf.make(
+                code="excessive_bottom_ok_wires",
+                severity="warning",
+                action_level="confirm_required",
+                drc_layer="soldering",
+                risk_origin="process_congestion",
+                category="ok_wire_count",
+                message=(
+                    f"{len(routing.bottom_insulated_wires)} bottom OK wires exceed recommended "
+                    f"limit {scoring_config.max_recommended_ok_wires}"
+                ),
+            )
+        )
+
+    return violations, len(risk_pairs), package_high_risk_pairs
+
+
+def run_craft_sequence_drc(
+    board: BoardSpec,
+    netlist: CanonicalNetlist,
+    parts: Mapping[str, PartDefinition],
+    footprints: Mapping[str, FootprintDef],
+    placements: Sequence[PlacementItem],
+    routing: RoutingSolution,
+    state: ProjectedBoardState,
+    soldering_guide: SolderingGuide | None = None,
+) -> list[DrcViolation]:
+    """Layer 4: Craft & sequence DRC (flush/adjustable jumper conflicts, bent-lead rules, DAG order)."""
+    vf = _ViolationFactory()
+    violations: list[DrcViolation] = []
+    comp_by_refdes = {c.refdes: c for c in netlist.components}
+
+    # 1. Top jumper vs flush-mounted / adjustable components
+    for jp in routing.top_insulated_jumpers:
+        pts_mm = [gk.grid_to_mm(wp, board) for wp in jp.waypoints]
+        for pl in placements:
+            comp = comp_by_refdes.get(pl.refdes)
+            if comp is None or comp.footprint_id not in footprints:
+                continue
+            fp = footprints[comp.footprint_id]
+            if not (fp.is_flush_mounted or fp.is_adjustable):
+                continue
+            hit = False
+            for i in range(len(pts_mm) - 1):
+                for rect in pl.occupied_body_rects_mm:
+                    if _segment_intersects_rect_mm(pts_mm[i], pts_mm[i + 1], rect):
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
+                code = "jumper_flush_conflict" if fp.is_flush_mounted else "jumper_adjustable_conflict"
+                violations.append(
+                    vf.make(
+                        code=code,
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="actual_contact",
+                        category="jumper_clearance",
+                        message=f"Top jumper {jp.jumper_id} passes under/over flush/adjustable component {pl.refdes}",
+                        coords=[jp.start_hole, jp.end_hole],
+                        involved_refdes=[pl.refdes],
+                        involved_nets=[jp.net_id],
+                    )
+                )
+
+    # 2. Bare trace & bent lead orthogonality and bent-lead constraints
+    for tr in routing.bottom_bare_traces:
+        for i in range(len(tr.path_points) - 1):
+            p1, p2 = tr.path_points[i], tr.path_points[i + 1]
+            if p1.x != p2.x and p1.y != p2.y:
+                violations.append(
+                    vf.make(
+                        code="bare_non_orthogonal",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="routing_introduced",
+                        category="bend_geometry",
+                        message=f"Bare trace {tr.trace_id} has diagonal segment {p1}->{p2}",
+                        coords=[p1, p2],
+                        involved_nets=[tr.net_id],
+                    )
+                )
+
+    seen_bent_sources: set[tuple[str, str]] = set()
+    for br in routing.bent_lead_bridges:
+        key = (br.source_refdes, br.source_physical_pin)
+        if key in seen_bent_sources:
+            violations.append(
+                vf.make(
+                    code="bent_lead_branching",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="craft_sequence",
+                    risk_origin="routing_introduced",
+                    category="bent_lead",
+                    message=f"Bent lead {br.source_refdes}.{br.source_physical_pin} cannot branch",
+                    coords=[br.target_pad],
+                    involved_refdes=[br.source_refdes],
+                    involved_nets=[br.net_id],
+                )
+            )
+        seen_bent_sources.add(key)
+
+        comp = comp_by_refdes.get(br.source_refdes)
+        if comp and comp.footprint_id in footprints:
+            fp = footprints[comp.footprint_id]
+            if not fp.allow_bent_lead:
+                violations.append(
+                    vf.make(
+                        code="bent_lead_illegal",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="actual_contact",
+                        category="bent_lead",
+                        message=f"Component {br.source_refdes} ({fp.footprint_id}) does not allow bent leads",
+                        coords=[br.target_pad],
+                        involved_refdes=[br.source_refdes],
+                        involved_nets=[br.net_id],
+                    )
+                )
+            max_b = fp.max_bent_lead_grids if fp.max_bent_lead_grids is not None else 2
+            if br.bend_length_grids > max_b:
+                violations.append(
+                    vf.make(
+                        code="bent_lead_too_long",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="actual_contact",
+                        category="bent_lead",
+                        message=f"Bent lead {br.bridge_id} length {br.bend_length_grids} > max {max_b}",
+                        coords=[br.target_pad],
+                        involved_refdes=[br.source_refdes],
+                        involved_nets=[br.net_id],
+                    )
+                )
+
+        # Intermediate waypoint blocking another component's pin hole
+        for wp in br.path_points[1:-1]:
+            if wp in state.hole_occupants:
+                violations.append(
+                    vf.make(
+                        code="sequence_conflict",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="actual_contact",
+                        category="sequence",
+                        message=f"BentLeadBridge {br.bridge_id} crosses occupied hole {wp}",
+                        coords=[wp],
+                        involved_refdes=[br.source_refdes],
+                        involved_nets=[br.net_id],
+                    )
+                )
+
+    # 3. SolderingGuide DAG sequence validation for bent-lead folding
+    if soldering_guide is not None and routing.bent_lead_bridges:
+        dag = nx.DiGraph()
+        step_by_idx = {s.step_index: s for s in soldering_guide.steps}
+        for s in soldering_guide.steps:
+            dag.add_node(s.step_index)
+            for dep in s.depends_on_steps:
+                dag.add_edge(dep, s.step_index)
+
+        # Find which component owns target_pad
+        pad_to_refdes: dict[GridPoint, set[str]] = {}
+        for pl in placements:
+            for pt in pl.pin_grid_map.values():
+                pad_to_refdes.setdefault(pt, set()).add(pl.refdes)
+
+        for br in routing.bent_lead_bridges:
+            target_refs = set(pad_to_refdes.get(br.target_pad, set()))
+            if br.target_refdes_pin and "." in br.target_refdes_pin:
+                target_refs.add(br.target_refdes_pin.split(".", 1)[0])
+            target_refs.discard(br.source_refdes)
+            if not target_refs:
+                continue
+
+            fold_steps = [
+                s
+                for s in soldering_guide.steps
+                if s.phase == "bent_lead_fold_and_solder"
+                and (br.bridge_id in s.highlight_ids or any(kp.target_pad == br.target_pad for kp in s.keep_lead_pins))
+            ]
+            for fs in fold_steps:
+                ancestors = nx.ancestors(dag, fs.step_index)
+                for tref in target_refs:
+                    install_steps = [
+                        s.step_index
+                        for s in soldering_guide.steps
+                        if s.phase in ("low_component", "ic_socket_header", "tall_module")
+                        and tref in s.highlight_ids
+                    ]
+                    if install_steps and not any(ist in ancestors for ist in install_steps):
+                        violations.append(
+                            vf.make(
+                                code="sequence_conflict",
+                                severity="error",
+                                action_level="blocking_error",
+                                drc_layer="craft_sequence",
+                                risk_origin="actual_contact",
+                                category="sequence",
+                                message=(
+                                    f"Step {fs.step_index} folds bent lead {br.bridge_id} onto {tref} pad "
+                                    f"{br.target_pad} before {tref} is installed (steps {install_steps})"
+                                ),
+                                coords=[br.target_pad],
+                                involved_refdes=[br.source_refdes, tref],
+                                involved_nets=[br.net_id],
+                            )
+                        )
+
+    return violations

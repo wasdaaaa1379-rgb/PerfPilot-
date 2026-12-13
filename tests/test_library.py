@@ -1,0 +1,65 @@
+"""Automated tests for perfpilot.library (boards, footprints, and parts)."""
+
+from __future__ import annotations
+
+import pytest
+
+from perfpilot.library import (
+    BOARD_PRESETS,
+    FOOTPRINT_LIBRARY,
+    PART_LIBRARY,
+    get_board_preset,
+    get_footprint,
+    get_part,
+)
+from perfpilot.models import validate_pin_swap_map
+
+
+def test_board_presets_valid_and_independent() -> None:
+    assert {"perf_2x8cm", "perf_5x7cm", "perf_7x9cm", "perf_9x15cm"}.issubset(BOARD_PRESETS)
+    b1 = get_board_preset("perf_5x7cm")
+    b2 = get_board_preset("perf_5x7cm")
+    assert b1 == b2
+    b1.cols = 99
+    assert b2.cols == 18
+
+    with pytest.raises(KeyError):
+        get_board_preset("unknown_board")
+
+
+def test_footprints_pure_geometry_and_multi_rect() -> None:
+    assert len(FOOTPRINT_LIBRARY) >= 15
+    for fp_id, fp in FOOTPRINT_LIBRARY.items():
+        assert fp.footprint_id == fp_id
+        dumped = fp.model_dump()
+        assert "is_polarized" not in dumped
+        assert "swappable_pin_groups" not in dumped
+        assert len(fp.mounting_variants) >= 1
+
+    # Multi-rect footprints
+    for multi_id in ("mod_stm32_bluepill", "mod_oled_096_4p", "sma_edge_th"):
+        fp = get_footprint(multi_id)
+        assert len(fp.mounting_variants[0].body_rects_mm) >= 2
+
+
+def test_parts_compatible_footprints_and_ne5532_vs_ne555() -> None:
+    for part_id, part in PART_LIBRARY.items():
+        assert part.part_def_id == part_id
+        for compat_fp in part.compatible_footprint_ids:
+            assert compat_fp in FOOTPRINT_LIBRARY
+
+    ne5532 = get_part("ic_ne5532")
+    ne555 = get_part("ic_ne555")
+    dip8_variant = get_footprint("dip_8_socket").mounting_variants[0]
+
+    # Both share the same physical footprint
+    assert "dip_8_socket" in ne5532.compatible_footprint_ids
+    assert "dip_8_socket" in ne555.compatible_footprint_ids
+
+    # NE5532 allows A <-> B subunit swap
+    swap_ab = {"1": "7", "2": "6", "3": "5", "7": "1", "6": "2", "5": "3"}
+    validate_pin_swap_map(ne5532, dip8_variant, swap_ab)
+
+    # NE555 strictly forbids swapping pins on the exact same DIP-8 footprint
+    with pytest.raises(ValueError, match="Illegal pin swap"):
+        validate_pin_swap_map(ne555, dip8_variant, swap_ab)
