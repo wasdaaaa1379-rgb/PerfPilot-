@@ -4,11 +4,11 @@
 - [x] **阶段 2**：电赛元件库、网表导入与 5 个测试电路
 - [x] **阶段 3**：物理 DRC 裁判与评分
 - [x] **阶段 4**：自动布局布线核心算法
-- [ ] **阶段 5**：导出 1:1 纸模 / 镜像背视图 / 焊接清单与命令行运行
+- [x] **阶段 5**：导出 1:1 纸模 / 镜像背视图 / 焊接清单与命令行运行
 
 ---
 
-## 已完成功能与关键文件（阶段 1 ~ 4）
+## 已完成功能与关键文件（阶段 1 ~ 5）
 
 - **工程配置**：`pyproject.toml`（`uv` 管理依赖：`pydantic>=2`、`numpy`、`networkx`、`typer`、`pytest`；已设 `package = false` + `pythonpath = ["."]` 规避 Windows 中文路径 `.pth` 编码问题）。
 - **唯一几何与镜像内核**：`perfpilot/geometry_kernel.py`
@@ -26,6 +26,14 @@
 - **自动布局布线求解器**：`perfpilot/solver/`
   - `placement.py`, `router.py`, `engine.py`
   - 支持锁件预检、合法换脚/运放子单元互换、多源 A* 背面裸线/弯脚/背面 30AWG OK 线（控叠层≤2与总高≤1.5mm）/正面绝缘跳线、双模式 NetTie，以及拥挤斥力反馈闭环。
+- **1:1 纸模、镜像背视图与焊接指南导出**：`perfpilot/export/`
+  - `guide_builder.py`, `svg_renderer.py`, `exporter.py`
+  - 依赖 DAG 焊接指南（两段式留脚防堵孔、换脚强制 `format_pin_label` 物理引脚标注、NetTie 显式指引、万用表 `must_be_connected`/`must_not_short` 检查表、`candidate_content_hash` 防过期、硬门控 DRC 拦截 `blocked_invalid` 导出）。
+  - 1:1 毫米级正面装配图与翻书式镜像背视图 SVG（严格经 `geometry_kernel` 变换，内置 X/Y 50mm 标尺、10 孔间隔 25.40mm 校验标尺、`TOP-L` 角标、极性镜像符号及“严禁适应页面”警告），支持 `<workspace>/exports/<project_id>/` 沙箱与覆盖策略。
+- **本地工程存储、快照回滚与 Schema 迁移**：`perfpilot/storage.py`
+  - `.perfproj.json` 原子写盘、乐观版本检查（`RevisionConflictError`）、`.snapshots/` 写前备份与字节级哈希一致回滚、`2.0.0 → 2.1.0 → 2.2.0` 链式迁移（含写前备份、未映射字段保留与异常原子回滚）以及实焊验收记录 `record_prototype_verification`。
+- **Typer 命令行工具**：`perfpilot/cli.py`, `perfpilot/__main__.py`
+  - 支持 `uv run python -m perfpilot <import|benchmark|solve|drc|export|migrate|rollback|verify>` 全流程操作。
 
 ## 测试运行方式
 
@@ -35,10 +43,4 @@
 uv run pytest -v
 ```
 
-当前 `tests/` 下共 7 个测试文件（`test_geometry_kernel.py`、`test_models.py`、`test_library.py`、`test_ingestion.py`、`test_benchmarks.py`、`test_drc.py`、`test_solver.py`），**36 项测试 100% 全部通过**（T1~T4 均求解为 `success` 且 `software_solderable=True`，T5 诚实拦截为 `failed`）。
-
-## 下一阶段计划（阶段 5）
-
-1. **1:1 打印校准与正/镜像背 SVG 导出（`manufacturing_export`）**：输出正面装配图与翻书式镜像背视图 SVG，内置 X/Y 双向 50mm 标尺、10 孔间隔（11 孔中心距 = 25.40mm）校验标尺及防“适应页面”缩放警告。
-2. **依赖 DAG 焊接指南与万用表检查表**：按两段式留脚不堵孔、换脚强制标出物理引脚号（`format_pin_label`）、NetTie 显式步骤与 `must_not_short` 必检表生成 `SolderingGuide`，并绑定 `candidate_content_hash` 防过期。
-3. **本地工程存储、Schema 迁移与 `typer` CLI**：实现 `.perfproj.json` 读写/写前备份与命令行工具（导入、求解、导出），跑通阶段 5 端到端测试。
+当前 `tests/` 下共 10 个测试文件（新增 `test_export.py`、`test_storage.py`、`test_cli.py`），**48 项测试 100% 全部通过**（T1~T4 均求解为 `success` 且完成 1:1 SVG 与焊接指南导出，T5 诚实拦截为 `failed` 并阻断导出）。

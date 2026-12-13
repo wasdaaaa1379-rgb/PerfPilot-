@@ -21,6 +21,7 @@ dist/
 *.jpeg
 *.webp
 tmp/
+tmp_before/
 temp/
 outputs/
 
