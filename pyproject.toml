@@ -24,3 +24,7 @@ package = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "slow: long-running high-density (30x40) and 50-seed random stability stress tests",
+]
+addopts = "-m 'not slow'"

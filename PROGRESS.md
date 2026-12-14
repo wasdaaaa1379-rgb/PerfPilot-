@@ -7,7 +7,7 @@
 - [x] **阶段 5**：导出 1:1 纸模 / 镜像背视图 / 焊接清单与命令行运行
 - [ ] **阶段 6（V1.0 收口）**：专项测试矩阵、DRC 闭环与实物实焊验收
   - [x] **阶段 6.1**：DRC 裁判闭环补齐（`isolation_rules`、`grounding_rules`、`NetRule.max_length_grids / forbid_top_jumper / forbid_bottom_ok_wire` 接入与 `courtyard_overlap` 口径核查）
-  - [ ] **阶段 6.2**：落地 `DESIGN.md` §6.2 十类自动化专项测试矩阵（边界尺寸、`30×40` 高密度压测、物理/绝缘/NetTie/连锡专项、50 组随机稳定性、故障注入）
+  - [x] **阶段 6.2**：落地 `DESIGN.md` §6.2 十类自动化专项测试矩阵（边界尺寸、`30×40` 高密度压测、物理/绝缘/NetTie/连锡专项、50 组随机稳定性、故障注入）
   - [ ] **阶段 6.3**：导出 T2 完整 1:1 SVG 纸模与焊接指南，完成 50mm/25.40mm 打印标尺校验与手工实焊验收（回写 `prototype_verified = true`）
 
 ---
@@ -48,7 +48,15 @@
 在 `PerfPilot/` 目录下运行：
 
 ```powershell
+# 日常默认回归（自动跳过 slow 压测）
 uv run pytest -v
+
+# 专项压测（30x40 高密度 + 50 组随机网表稳定性）
+uv run pytest -m slow -v -s
 ```
 
-当前 `tests/` 下共 10 个测试文件，已新增阶段 6.1 DRC 闭环回归测试（`isolation_rules`、`grounding_rules`、`NetRule`），全量 `pytest` 100% 通过。
+当前 `tests/` 下共 12 个测试文件（总计 63 项测试）：
+- 默认回归 `uv run pytest -v`：**61 项全部通过**（`61 passed, 2 deselected in 203.28s`）。
+- 专项压测 `uv run pytest -m slow -v -s`：**2 项全部通过**（`2 passed, 61 deselected in 148.70s`；本机环境 AMD64 16 cores / 13.9 GB RAM）：
+  - `30×40` 高密度压测（42 器件、85 条真实多端网）：`status=partial`、`time=16.703s`、`unrouted=13`、`software_solderable=False`（无崩溃、诚实返回）。
+  - 50 组随机网表稳定性（10～30 器件、全多端网 + CLI 抽检）：`success_rate=100.0% (50/50)`、`partial_rate=0.0%`、`crash_rate=0.0%`、`p50=2.527s`、`p95=2.659s`、`drc_consistency=100.0%`。
