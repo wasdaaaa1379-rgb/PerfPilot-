@@ -716,3 +716,90 @@ def compute_placement_geometry(
     ]
     occupied_courtyard_mm = transform_local_rect_to_board_mm(variant.courtyard_mm, origin, rotation, board)
     return pin_grid_map, occupied_body_rects_mm, occupied_courtyard_mm
+
+
+def build_rect_grid_mask(
+    rects_mm: Sequence[RectMM],
+    board: BoardSpec,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Build a (rows, cols) bool NumPy mask where hole centers intersect any RectMM in rects_mm."""
+    mask = np.zeros((board.rows, board.cols), dtype=bool)
+    if not rects_mm:
+        return mask
+    x_mm, y_mm = grid_axes_mm(board)
+    for r in rects_mm:
+        x_hit = (x_mm >= r.x_min - eps) & (x_mm <= r.x_max + eps)
+        if not np.any(x_hit):
+            continue
+        y_hit = (y_mm >= r.y_min - eps) & (y_mm <= r.y_max + eps)
+        if not np.any(y_hit):
+            continue
+        mask[np.ix_(y_hit, x_hit)] = True
+    return mask
+
+
+def build_ortho_edge_block_masks(
+    rects_mm: Sequence[RectMM],
+    board: BoardSpec,
+    eps: float = 1e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build (h_blocked, v_blocked) bool NumPy masks for unit orthogonal segments vs RectMM obstacles.
+
+    - ``h_blocked`` has shape ``(rows, max(0, cols - 1))``: ``h_blocked[y, x]`` is True iff
+      the horizontal segment ``(x, y) <-> (x + 1, y)`` intersects any rect in ``rects_mm``.
+    - ``v_blocked`` has shape ``(max(0, rows - 1), cols)``: ``v_blocked[y, x]`` is True iff
+      the vertical segment ``(x, y) <-> (x, y + 1)`` intersects any rect in ``rects_mm``.
+    """
+    h_cols = max(0, board.cols - 1)
+    v_rows = max(0, board.rows - 1)
+    h_blocked = np.zeros((board.rows, h_cols), dtype=bool)
+    v_blocked = np.zeros((v_rows, board.cols), dtype=bool)
+    if not rects_mm:
+        return h_blocked, v_blocked
+
+    x_mm, y_mm = grid_axes_mm(board)
+    hx0 = x_mm[:-1]
+    hx1 = x_mm[1:]
+    vy0 = y_mm[:-1]
+    vy1 = y_mm[1:]
+
+    for r in rects_mm:
+        if h_cols > 0:
+            y_hit = (y_mm >= r.y_min - eps) & (y_mm <= r.y_max + eps)
+            x_hit = (hx1 >= r.x_min - eps) & (hx0 <= r.x_max + eps)
+            if np.any(y_hit) and np.any(x_hit):
+                h_blocked[np.ix_(y_hit, x_hit)] = True
+        if v_rows > 0:
+            x_hit = (x_mm >= r.x_min - eps) & (x_mm <= r.x_max + eps)
+            y_hit = (vy1 >= r.y_min - eps) & (vy0 <= r.y_max + eps)
+            if np.any(y_hit) and np.any(x_hit):
+                v_blocked[np.ix_(y_hit, x_hit)] = True
+
+    return h_blocked, v_blocked
+
+
+def build_solder_access_mask(
+    zones: Sequence[tuple[GridPoint, ApproachConeSide, float]],
+    board: BoardSpec,
+    eps: float = 1e-6,
+) -> np.ndarray:
+    """Build a (rows, cols) bool NumPy mask of grid pads encroaching on any SolderAccessZone."""
+    mask = np.zeros((board.rows, board.cols), dtype=bool)
+    if not zones:
+        return mask
+    x_mm, y_mm = grid_axes_mm(board)
+    for pad_pt, rot_side, radius_mm in zones:
+        pad_mm = grid_to_mm(pad_pt, board)
+        if rot_side == "any":
+            r_lim = max(0.0, radius_mm - eps)
+            dx = x_mm[None, :] - pad_mm.x_mm
+            dy = y_mm[:, None] - pad_mm.y_mm
+            mask |= (dx * dx + dy * dy) < (r_lim * r_lim)
+        else:
+            zr = solder_access_zone_rect_mm(pad_mm, rot_side, radius_mm)
+            x_hit = (x_mm >= zr.x_min - eps) & (x_mm <= zr.x_max + eps)
+            y_hit = (y_mm >= zr.y_min - eps) & (y_mm <= zr.y_max + eps)
+            if np.any(x_hit) and np.any(y_hit):
+                mask[np.ix_(y_hit, x_hit)] = True
+    return mask
