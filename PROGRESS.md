@@ -5,6 +5,10 @@
 - [x] **阶段 3**：物理 DRC 裁判与评分
 - [x] **阶段 4**：自动布局布线核心算法
 - [x] **阶段 5**：导出 1:1 纸模 / 镜像背视图 / 焊接清单与命令行运行
+- [ ] **阶段 6（V1.0 收口）**：专项测试矩阵、DRC 闭环与实物实焊验收
+  - [x] **阶段 6.1**：DRC 裁判闭环补齐（`isolation_rules`、`grounding_rules`、`NetRule.max_length_grids / forbid_top_jumper / forbid_bottom_ok_wire` 接入与 `courtyard_overlap` 口径核查）
+  - [ ] **阶段 6.2**：落地 `DESIGN.md` §6.2 十类自动化专项测试矩阵（边界尺寸、`30×40` 高密度压测、物理/绝缘/NetTie/连锡专项、50 组随机稳定性、故障注入）
+  - [ ] **阶段 6.3**：导出 T2 完整 1:1 SVG 纸模与焊接指南，完成 50mm/25.40mm 打印标尺校验与手工实焊验收（回写 `prototype_verified = true`）
 
 ---
 
@@ -47,4 +51,4 @@
 uv run pytest -v
 ```
 
-当前 `tests/` 下共 10 个测试文件，**54 项测试 100% 全部通过**（`54 passed in 186.83s`，含 3 个 DRC 盲区防复发测试、`clearance_keepout_mm` / `solder_access_zones` 接入测试、几何内核模块边界守卫测试，以及 T1~T4 求解导出和 T5 硬拦截测试）。
+当前 `tests/` 下共 10 个测试文件，已新增阶段 6.1 DRC 闭环回归测试（`isolation_rules`、`grounding_rules`、`NetRule`），全量 `pytest` 100% 通过。

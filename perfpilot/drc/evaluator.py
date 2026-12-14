@@ -64,6 +64,7 @@ def evaluate_candidate(
         placements,
         routing,
         state,
+        constraints=project.constraints,
     )
     v_sold, routing_bridge_risks, pkg_high_risks = run_soldering_drc(
         project.board,

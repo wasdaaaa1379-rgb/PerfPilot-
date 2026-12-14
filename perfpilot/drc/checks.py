@@ -433,6 +433,134 @@ def run_geometry_drc(
                     )
                 )
 
+    # 8. Confirmed functional group isolation rules (pin-grid Manhattan distance)
+    group_by_id = {g.group_id: g for g in constraints.functional_groups}
+    for ir in constraints.isolation_rules:
+        if not ir.confirmed_by_user:
+            continue
+        ga = group_by_id.get(ir.group_a_id)
+        gb = group_by_id.get(ir.group_b_id)
+        if ga is None or gb is None:
+            continue
+        pts_a = [
+            pt
+            for ref in ga.member_refdes
+            if ref in state.placement_by_refdes
+            for pt in state.placement_by_refdes[ref].pin_grid_map.values()
+        ]
+        pts_b = [
+            pt
+            for ref in gb.member_refdes
+            if ref in state.placement_by_refdes
+            for pt in state.placement_by_refdes[ref].pin_grid_map.values()
+        ]
+        if not pts_a or not pts_b:
+            continue
+        best_dist: int | None = None
+        best_pair: list[GridPoint] = []
+        for pa in pts_a:
+            for pb in pts_b:
+                d = gk.manhattan_distance(pa, pb)
+                if best_dist is None or d < best_dist:
+                    best_dist = d
+                    best_pair = [pa, pb]
+        if best_dist is not None and best_dist < ir.min_gap_grids:
+            violations.append(
+                vf.make(
+                    code="isolation_gap_violation",
+                    severity="warning",
+                    action_level="confirm_required",
+                    drc_layer="geometry",
+                    risk_origin="process_congestion",
+                    category="isolation",
+                    message=(
+                        f"Isolation gap between {ir.group_a_id} and {ir.group_b_id} is "
+                        f"{best_dist} grids (< required {ir.min_gap_grids})"
+                    ),
+                    coords=best_pair,
+                    involved_refdes=sorted(set(ga.member_refdes) | set(gb.member_refdes)),
+                )
+            )
+
+    # 9. Net routing rules: forbid_top_jumper, forbid_bottom_ok_wire, max_length_grids
+    for nr in constraints.net_routing_rules:
+        if nr.forbid_top_jumper:
+            top_jps = [jp for jp in routing.top_insulated_jumpers if jp.net_id == nr.net_id]
+            if top_jps:
+                violations.append(
+                    vf.make(
+                        code="net_forbid_top_jumper",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="process_congestion",
+                        category="net_rule",
+                        message=f"Net {nr.net_id} forbids top insulated jumpers (found {len(top_jps)})",
+                        coords=[jp.start_hole for jp in top_jps[:4]],
+                        involved_nets=[nr.net_id],
+                    )
+                )
+
+        if nr.forbid_bottom_ok_wire:
+            bot_oks = [w for w in routing.bottom_insulated_wires if w.net_id == nr.net_id]
+            if bot_oks:
+                violations.append(
+                    vf.make(
+                        code="net_forbid_bottom_ok_wire",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="process_congestion",
+                        category="net_rule",
+                        message=f"Net {nr.net_id} forbids bottom insulated OK wires (found {len(bot_oks)})",
+                        coords=[w.start_pad for w in bot_oks[:4]],
+                        involved_nets=[nr.net_id],
+                    )
+                )
+
+        if nr.max_length_grids is not None:
+            total_grids = 0.0
+            for tr in routing.bottom_bare_traces:
+                if tr.net_id == nr.net_id:
+                    for k in range(len(tr.path_points) - 1):
+                        total_grids += gk.manhattan_distance(tr.path_points[k], tr.path_points[k + 1])
+            for br in routing.bent_lead_bridges:
+                if br.net_id == nr.net_id:
+                    for k in range(len(br.path_points) - 1):
+                        total_grids += gk.manhattan_distance(br.path_points[k], br.path_points[k + 1])
+            for jp in routing.top_insulated_jumpers:
+                if jp.net_id == nr.net_id:
+                    pts = jp.waypoints if len(jp.waypoints) >= 2 else [jp.start_hole, jp.end_hole]
+                    for k in range(len(pts) - 1):
+                        total_grids += (
+                            gk.euclidean_distance_mm(gk.grid_to_mm(pts[k], board), gk.grid_to_mm(pts[k + 1], board))
+                            / board.pitch_mm
+                        )
+            for w in routing.bottom_insulated_wires:
+                if w.net_id == nr.net_id:
+                    pts = w.waypoints if len(w.waypoints) >= 2 else [w.start_pad, w.end_pad]
+                    for k in range(len(pts) - 1):
+                        total_grids += (
+                            gk.euclidean_distance_mm(gk.grid_to_mm(pts[k], board), gk.grid_to_mm(pts[k + 1], board))
+                            / board.pitch_mm
+                        )
+            if total_grids > nr.max_length_grids + 1e-6:
+                violations.append(
+                    vf.make(
+                        code="net_max_length_exceeded",
+                        severity="warning",
+                        action_level="confirm_required",
+                        drc_layer="geometry",
+                        risk_origin="process_congestion",
+                        category="net_rule",
+                        message=(
+                            f"Net {nr.net_id} routed length {total_grids:.2f} grids "
+                            f"exceeds max_length_grids {nr.max_length_grids}"
+                        ),
+                        involved_nets=[nr.net_id],
+                    )
+                )
+
     return violations
 
 
@@ -443,6 +571,7 @@ def run_electrical_drc(
     placements: Sequence[PlacementItem],
     routing: RoutingSolution,
     state: ProjectedBoardState,
+    constraints: DesignConstraints | None = None,
 ) -> list[DrcViolation]:
     """Layer 2: Electrical DRC with strict dual-graph NetTie & short/open checks."""
     vf = _ViolationFactory()
@@ -692,6 +821,62 @@ def run_electrical_drc(
                     involved_nets=[unrouted.net_id],
                 )
             )
+
+    # Confirmed grounding rules (forbidden connections & single_point_connection topology)
+    if constraints is not None:
+        for gr in constraints.grounding_rules:
+            if not gr.confirmed_by_user:
+                continue
+
+            for na, nb in gr.forbidden_connections:
+                pads_a = pads_by_net.get(na, set())
+                pads_b = pads_by_net.get(nb, set())
+                if not pads_a or not pads_b:
+                    continue
+                hit_pads = pads_a & pads_b
+                if not hit_pads:
+                    for comp_nodes in nx.connected_components(conductive_graph):
+                        if (comp_nodes & pads_a) and (comp_nodes & pads_b):
+                            hit_pads = (comp_nodes & pads_a) | (comp_nodes & pads_b)
+                            break
+                if hit_pads:
+                    violations.append(
+                        vf.make(
+                            code="grounding_forbidden_connection",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="electrical",
+                            risk_origin="actual_contact",
+                            category="grounding",
+                            message=f"Grounding rule forbids direct connection between {na} and {nb}",
+                            coords=sorted(hit_pads, key=lambda p: (p.x, p.y))[:4],
+                            involved_nets=[na, nb],
+                        )
+                    )
+
+            if gr.topology == "single_point_connection" and len(gr.ground_nets) >= 2:
+                gset = set(gr.ground_nets)
+                matching_ties = [
+                    tie
+                    for tie in netlist.net_ties
+                    if tie.confirmed_by_user and len(set(tie.connected_nets) & gset) >= 2
+                ]
+                if len(matching_ties) != 1:
+                    violations.append(
+                        vf.make(
+                            code="grounding_topology_violation",
+                            severity="warning",
+                            action_level="confirm_required",
+                            drc_layer="electrical",
+                            risk_origin="process_congestion",
+                            category="grounding",
+                            message=(
+                                f"single_point_connection grounding rule for {gr.ground_nets} expects "
+                                f"exactly 1 confirmed NetTie bridge, found {len(matching_ties)}"
+                            ),
+                            involved_nets=list(gr.ground_nets),
+                        )
+                    )
 
     return violations
 

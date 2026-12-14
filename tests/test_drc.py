@@ -15,11 +15,15 @@ from perfpilot.models import (
     ComponentInstance,
     DesignConstraints,
     DrcAndScoreReport,
+    FunctionalGroup,
     GridPoint,
+    GroundingRule,
+    IsolationRule,
     KeepLeadPin,
     LayoutCandidate,
     NetDef,
     NetNode,
+    NetRule,
     NetTieDef,
     NetTieRealization,
     PlacementItem,
@@ -903,3 +907,235 @@ def test_clearance_keepout_and_solder_access_zones_wired() -> None:
         v.code == "solder_access_blocked" and "R1" in v.involved_refdes
         for v in rep_access.violations
     )
+
+
+def test_isolation_rule_violation_and_unconfirmed_skip() -> None:
+    """Stage 6.1: confirmed isolation_rules check pin-grid gap; unconfirmed rules are skipped."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # In _clean_t1_placements_and_routing: R1 is at (3,2)-(3,5), R2 is at (6,2)-(6,5) -> min distance = 3 grids
+    groups = [
+        FunctionalGroup(group_id="g_a", name="Group A", domain="analog", member_refdes=["R1"]),
+        FunctionalGroup(group_id="g_b", name="Group B", domain="digital", member_refdes=["R2"]),
+    ]
+
+    # 1. min_gap_grids=3 -> passes cleanly
+    proj_ok = proj.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                functional_groups=groups,
+                isolation_rules=[IsolationRule(group_a_id="g_a", group_b_id="g_b", min_gap_grids=3, confirmed_by_user=True)],
+            )
+        }
+    )
+    rep_ok = evaluate_candidate(proj_ok, pls, routing)
+    assert not any(v.code == "isolation_gap_violation" for v in rep_ok.violations)
+
+    # 2. min_gap_grids=5 -> triggers confirm_required warning
+    proj_bad = proj.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                functional_groups=groups,
+                isolation_rules=[IsolationRule(group_a_id="g_a", group_b_id="g_b", min_gap_grids=5, confirmed_by_user=True)],
+            )
+        }
+    )
+    rep_bad = evaluate_candidate(proj_bad, pls, routing)
+    hits = [v for v in rep_bad.violations if v.code == "isolation_gap_violation"]
+    assert len(hits) == 1
+    assert hits[0].severity == "warning"
+    assert hits[0].action_level == "confirm_required"
+    assert rep_bad.solderability_status == "pass_with_risk_confirmation"
+
+    # 3. Unconfirmed rule (confirmed_by_user=False) must be skipped
+    proj_unconf = proj.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                functional_groups=groups,
+                isolation_rules=[IsolationRule(group_a_id="g_a", group_b_id="g_b", min_gap_grids=10, confirmed_by_user=False)],
+            )
+        }
+    )
+    rep_unconf = evaluate_candidate(proj_unconf, pls, routing)
+    assert not any(v.code == "isolation_gap_violation" for v in rep_unconf.violations)
+
+
+def test_grounding_rule_forbidden_single_point_and_unconfirmed_skip() -> None:
+    """Stage 6.1: grounding_rules check forbidden_connections (error) and single_point_connection (warning)."""
+    # 1. Valid single_point_connection with 1 confirmed NetTie (0R) passes without grounding violations
+    proj_0r = _nettie_project("zero_ohm_resistor")
+    proj_0r_rule = proj_0r.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                grounding_rules=[
+                    GroundingRule(
+                        topology="single_point_connection",
+                        ground_nets=["AGND", "DGND"],
+                        confirmed_by_user=True,
+                    )
+                ]
+            )
+        }
+    )
+    pls_0r = [
+        _place(proj_0r_rule, "R1", GridPoint(x=1, y=2)),
+        _place(proj_0r_rule, "R0", GridPoint(x=6, y=2)),
+        _place(proj_0r_rule, "R2", GridPoint(x=12, y=2)),
+    ]
+    rt_0r = RoutingSolution(
+        bottom_bare_traces=[
+            BottomBareTrace(
+                trace_id="t1", net_id="AGND", start_pad=GridPoint(x=1, y=2), end_pad=GridPoint(x=6, y=2),
+                path_points=[GridPoint(x=1, y=2), GridPoint(x=6, y=2)],
+                routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6,
+            ),
+            BottomBareTrace(
+                trace_id="t2", net_id="DGND", start_pad=GridPoint(x=9, y=2), end_pad=GridPoint(x=12, y=2),
+                path_points=[GridPoint(x=9, y=2), GridPoint(x=12, y=2)],
+                routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6,
+            ),
+        ],
+        net_tie_realizations=[
+            NetTieRealization(tie_id="tie1", implementation="zero_ohm_resistor", bound_resistor_refdes="R0")
+        ],
+    )
+    rep_ok = evaluate_candidate(proj_0r_rule, pls_0r, rt_0r)
+    assert rep_ok.drc_passed is True
+    assert not any(v.code.startswith("grounding_") for v in rep_ok.violations)
+
+    # 2. Missing NetTie bridge under single_point_connection -> grounding_topology_violation (warning/confirm_required), NOT open_circuit
+    proj_no_tie = proj_0r_rule.model_copy(
+        update={
+            "netlist": proj_0r_rule.netlist.model_copy(update={"net_ties": []}),
+        }
+    )
+    rt_no_tie = rt_0r.model_copy(update={"net_tie_realizations": []})
+    rep_topo = evaluate_candidate(proj_no_tie, pls_0r, rt_no_tie)
+    topo_hits = [v for v in rep_topo.violations if v.code == "grounding_topology_violation"]
+    assert len(topo_hits) == 1
+    assert topo_hits[0].severity == "warning"
+    assert topo_hits[0].action_level == "confirm_required"
+    assert not any(v.code == "open_circuit" for v in rep_topo.violations)
+
+    # 3. forbidden_connections directly connected in conductive_graph -> grounding_forbidden_connection (error)
+    proj_forbid = proj_no_tie.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                grounding_rules=[
+                    GroundingRule(
+                        topology="split_ground",
+                        ground_nets=["AGND", "DGND"],
+                        forbidden_connections=[("AGND", "DGND")],
+                        confirmed_by_user=True,
+                    )
+                ]
+            )
+        }
+    )
+    rt_short = rt_no_tie.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *rt_no_tie.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="t_short", net_id="AGND", start_pad=GridPoint(x=6, y=2), end_pad=GridPoint(x=9, y=2),
+                    path_points=[GridPoint(x=6, y=2), GridPoint(x=9, y=2)],
+                    routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6,
+                ),
+            ]
+        }
+    )
+    rep_forbid = evaluate_candidate(proj_forbid, pls_0r, rt_short)
+    forbid_hits = [v for v in rep_forbid.violations if v.code == "grounding_forbidden_connection"]
+    assert len(forbid_hits) == 1
+    assert forbid_hits[0].severity == "error"
+    assert forbid_hits[0].action_level == "blocking_error"
+    assert rep_forbid.software_solderable is False
+
+    # 4. Unconfirmed grounding rule (confirmed_by_user=False) must be skipped
+    proj_unconf = proj_no_tie.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                grounding_rules=[
+                    GroundingRule(
+                        topology="single_point_connection",
+                        ground_nets=["AGND", "DGND"],
+                        forbidden_connections=[("AGND", "DGND")],
+                        confirmed_by_user=False,
+                    )
+                ]
+            )
+        }
+    )
+    rep_unconf = evaluate_candidate(proj_unconf, pls_0r, rt_short)
+    assert not any(v.code.startswith("grounding_") for v in rep_unconf.violations)
+
+
+def test_net_routing_rules_max_length_and_forbid_wires() -> None:
+    """Stage 6.1: NetRule.max_length_grids (warning), forbid_top_jumper (error), forbid_bottom_ok_wire (error)."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # In clean T1, VCC_5V bare trace total length is 15 grids.
+    # 1. max_length_grids=15 -> passes
+    proj_len_ok = proj.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                net_routing_rules=[NetRule(net_id="VCC_5V", max_length_grids=15)]
+            )
+        }
+    )
+    rep_len_ok = evaluate_candidate(proj_len_ok, pls, routing)
+    assert not any(v.code == "net_max_length_exceeded" for v in rep_len_ok.violations)
+
+    # 2. max_length_grids=10 -> triggers net_max_length_exceeded (warning / confirm_required)
+    proj_len_bad = proj.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                net_routing_rules=[NetRule(net_id="VCC_5V", max_length_grids=10)]
+            )
+        }
+    )
+    rep_len_bad = evaluate_candidate(proj_len_bad, pls, routing)
+    len_hits = [v for v in rep_len_bad.violations if v.code == "net_max_length_exceeded"]
+    assert len(len_hits) == 1
+    assert len_hits[0].severity == "warning"
+    assert len_hits[0].action_level == "confirm_required"
+
+    # 3. forbid_top_jumper & forbid_bottom_ok_wire -> error / blocking_error
+    routing_with_wires = routing.model_copy(
+        update={
+            "top_insulated_jumpers": [
+                TopInsulatedJumper(
+                    jumper_id="jp_forbid",
+                    net_id="VCC_5V",
+                    start_hole=GridPoint(x=12, y=12),
+                    end_hole=GridPoint(x=14, y=14),
+                    waypoints=[GridPoint(x=12, y=12), GridPoint(x=14, y=14)],
+                    height_mm=1.0,
+                    length_mm=7.18,
+                )
+            ],
+            "bottom_insulated_wires": [
+                BottomInsulatedWire(
+                    wire_id="ok_forbid",
+                    net_id="GND",
+                    start_pad=GridPoint(x=12, y=15),
+                    end_pad=GridPoint(x=14, y=15),
+                    waypoints=[GridPoint(x=12, y=15), GridPoint(x=14, y=15)],
+                    height_mm=0.55,
+                    length_mm=5.08,
+                )
+            ],
+        }
+    )
+    proj_forbid = proj.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                net_routing_rules=[
+                    NetRule(net_id="VCC_5V", forbid_top_jumper=True),
+                    NetRule(net_id="GND", forbid_bottom_ok_wire=True),
+                ]
+            )
+        }
+    )
+    rep_forbid = evaluate_candidate(proj_forbid, pls, routing_with_wires)
+    assert rep_forbid.software_solderable is False
+    assert any(v.code == "net_forbid_top_jumper" and v.severity == "error" for v in rep_forbid.violations)
+    assert any(v.code == "net_forbid_bottom_ok_wire" and v.severity == "error" for v in rep_forbid.violations)
