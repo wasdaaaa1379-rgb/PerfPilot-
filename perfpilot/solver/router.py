@@ -140,6 +140,98 @@ def _make_dummy_top_segment(
     )
 
 
+def _build_bare_astar_tables(
+    net_idx: int,
+    rows: int,
+    cols: int,
+    bare_net_grid: np.ndarray,
+    pin_net_grid: np.ndarray,
+    pin_comp_grid: np.ndarray,
+    exempt_anchors: dict[tuple[int, int], set[int]],
+) -> tuple[list[list[bool]], list[list[int]]]:
+    """Vectorized exact precomputation of allowed_bare and foreign_adj_count grids."""
+    allowed = (bare_net_grid == -1) | (bare_net_grid == net_idx)
+    if exempt_anchors:
+        for (ex_x, ex_y), ex_set in exempt_anchors.items():
+            if 0 <= ex_x < cols and 0 <= ex_y < rows:
+                allowed[ex_y, ex_x] = net_idx in ex_set
+
+    eff_net = np.where(bare_net_grid >= 0, bare_net_grid, pin_net_grid)
+    is_foreign = (eff_net >= 0) & (eff_net != net_idx)
+    adj = np.zeros((rows, cols), dtype=np.int16)
+
+    if cols > 1:
+        same_h = (pin_comp_grid[:, :-1] >= 0) & (pin_comp_grid[:, :-1] == pin_comp_grid[:, 1:])
+        adj[:, :-1] += is_foreign[:, 1:] & (~same_h)
+        adj[:, 1:] += is_foreign[:, :-1] & (~same_h)
+    if rows > 1:
+        same_v = (pin_comp_grid[:-1, :] >= 0) & (pin_comp_grid[:-1, :] == pin_comp_grid[1:, :])
+        adj[:-1, :] += is_foreign[1:, :] & (~same_v)
+        adj[1:, :] += is_foreign[:-1, :] & (~same_v)
+
+    if exempt_anchors:
+        recompute_cells: set[tuple[int, int]] = set()
+        for ex_x, ex_y in exempt_anchors:
+            if 0 <= ex_x < cols and 0 <= ex_y < rows:
+                recompute_cells.add((ex_x, ex_y))
+                for dx, dy in _DIRS:
+                    ax, ay = ex_x + dx, ex_y + dy
+                    if 0 <= ax < cols and 0 <= ay < rows:
+                        recompute_cells.add((ax, ay))
+        for cx, cy in recompute_cells:
+            my_comp = int(pin_comp_grid[cy, cx])
+            ex_here = exempt_anchors.get((cx, cy))
+            cnt = 0
+            for dx, dy in _DIRS:
+                ax, ay = cx + dx, cy + dy
+                if not (0 <= ax < cols and 0 <= ay < rows):
+                    continue
+                onet = int(bare_net_grid[ay, ax])
+                if onet == -1:
+                    onet = int(pin_net_grid[ay, ax])
+                if onet == -1:
+                    ex_there = exempt_anchors.get((ax, ay))
+                    if ex_there is not None and net_idx not in ex_there:
+                        cnt += len(ex_there)
+                    continue
+                if onet == net_idx:
+                    continue
+                if my_comp >= 0 and int(pin_comp_grid[ay, ax]) == my_comp:
+                    continue
+                if ex_here is not None and net_idx in ex_here and onet in ex_here:
+                    continue
+                ex_there = exempt_anchors.get((ax, ay))
+                if ex_there is not None and net_idx in ex_there and onet in ex_there:
+                    continue
+                cnt += 1
+            adj[cy, cx] = cnt
+
+    return allowed.tolist(), adj.tolist()
+
+
+def _build_manhattan_h_table(
+    target_list: Sequence[tuple[int, int]],
+    rows: int,
+    cols: int,
+) -> list[list[int]]:
+    """Vectorized exact Manhattan distance grid to target_list."""
+    row_idx = np.arange(rows, dtype=np.int32)
+    col_idx = np.arange(cols, dtype=np.int32)
+    if len(target_list) == 1:
+        tx, ty = target_list[0]
+        h_mat = np.abs(col_idx - tx)[None, :] + np.abs(row_idx - ty)[:, None]
+        return h_mat.tolist()
+    txs = np.asarray([t[0] for t in target_list], dtype=np.int32)
+    tys = np.asarray([t[1] for t in target_list], dtype=np.int32)
+    h_mat = np.full((rows, cols), 10**6, dtype=np.int32)
+    for i in range(0, len(txs), 16):
+        tx_c = txs[i : i + 16, None, None]
+        ty_c = tys[i : i + 16, None, None]
+        d_c = np.abs(col_idx[None, None, :] - tx_c) + np.abs(row_idx[None, :, None] - ty_c)
+        np.minimum(h_mat, d_c.min(axis=0), out=h_mat)
+    return h_mat.tolist()
+
+
 def _astar_unified_2layer(
     sources: Sequence[tuple[int, int]],
     targets: set[tuple[int, int]],
@@ -194,70 +286,47 @@ def _astar_unified_2layer(
     if not sources or not targets:
         return None
 
-    def _allowed_bare(x: int, y: int) -> bool:
-        if not (0 <= x < cols and 0 <= y < rows):
-            return False
-        ex = exempt_anchors.get((x, y))
-        if ex is not None:
-            return net_idx in ex
-        owner = int(bare_net_grid[y, x])
-        return owner == -1 or owner == net_idx
-
-    def _foreign_adj_count(x: int, y: int) -> int:
-        my_comp = int(pin_comp_grid[y, x])
-        ex_here = exempt_anchors.get((x, y))
-        cnt = 0
-        for dx, dy in _DIRS:
-            ax, ay = x + dx, y + dy
-            if not (0 <= ax < cols and 0 <= ay < rows):
-                continue
-            onet = int(bare_net_grid[ay, ax])
-            if onet == -1:
-                onet = int(pin_net_grid[ay, ax])
-            if onet == -1:
-                ex_there = exempt_anchors.get((ax, ay))
-                if ex_there is not None and net_idx not in ex_there:
-                    cnt += len(ex_there)
-                continue
-            if onet == net_idx:
-                continue
-            if my_comp >= 0 and int(pin_comp_grid[ay, ax]) == my_comp:
-                continue
-            if ex_here is not None and net_idx in ex_here and onet in ex_here:
-                continue
-            ex_there = exempt_anchors.get((ax, ay))
-            if ex_there is not None and net_idx in ex_there and onet in ex_there:
-                continue
-            cnt += 1
-        return cnt
+    allowed_list, adj_list = _build_bare_astar_tables(
+        net_idx, rows, cols, bare_net_grid, pin_net_grid, pin_comp_grid, exempt_anchors
+    )
+    bare_list = bare_net_grid.tolist()
+    att_list = solder_att_grid.tolist()
+    hole_list = hole_occ_grid.tolist()
+    top_blk_list = top_hole_blocked_grid.tolist()
+    anchor_list = anchor_grid.tolist()
+    cong_list = congestion_hist.tolist()
+    top_h_list = top_h_blocked.tolist()
+    top_v_list = top_v_blocked.tolist()
+    top_cnt_list = top_cell_count.tolist()
+    side_guard_list = pin_side_guard.tolist() if pin_side_guard is not None else None
+    diag_guard_list = pin_diag_guard.tolist() if pin_diag_guard is not None else None
+    halo_list = unrouted_halo.tolist() if unrouted_halo is not None else None
 
     def _can_reach_zero_risk(px: int, py: int) -> bool:
         if (
-            not hole_occ_grid[py, px]
-            and not top_hole_blocked_grid[py, px]
-            and not anchor_grid[py, px]
-            and int(solder_att_grid[py, px]) + 1 <= max_att
+            not hole_list[py][px]
+            and not top_blk_list[py][px]
+            and not anchor_list[py][px]
+            and att_list[py][px] + 1 <= max_att
         ):
             return True
-        if _foreign_adj_count(px, py) > 0:
+        if adj_list[py][px] > 0:
             return False
         for dx, dy in _DIRS:
             nx_, ny_ = px + dx, py + dy
-            if _allowed_bare(nx_, ny_) and (
-                int(bare_net_grid[ny_, nx_]) == net_idx or _foreign_adj_count(nx_, ny_) == 0
+            if 0 <= nx_ < cols and 0 <= ny_ < rows and allowed_list[ny_][nx_] and (
+                bare_list[ny_][nx_] == net_idx or adj_list[ny_][nx_] == 0
             ):
                 return True
         return False
 
-    target_list = [t for t in targets if _allowed_bare(t[0], t[1])]
+    target_list = [t for t in targets if 0 <= t[0] < cols and 0 <= t[1] < rows and allowed_list[t[1]][t[0]]]
     if not allow_bridge_risk:
         target_list = [t for t in target_list if _can_reach_zero_risk(t[0], t[1])]
     if not target_list:
         return None
     target_set = set(target_list)
-
-    def _h(x: int, y: int) -> int:
-        return min(abs(x - tx) + abs(y - ty) for tx, ty in target_list)
+    h_list = _build_manhattan_h_table(target_list, rows, cols)
 
     # State: (x, y, layer, d_prev, hops)
     StateKey = tuple[int, int, int, int, int]
@@ -268,13 +337,13 @@ def _astar_unified_2layer(
     risk_cnt_map: dict[StateKey, int] = {}
 
     for sx, sy in sources:
-        if not _allowed_bare(sx, sy):
+        if not (0 <= sx < cols and 0 <= sy < rows and allowed_list[sy][sx]):
             continue
         if not allow_bridge_risk and not _can_reach_zero_risk(sx, sy):
             continue
         if (sx, sy) in target_set:
             return (sx, sy), (sx, sy), [(sx, sy), (sx, sy)], None, None, 0
-        att = int(solder_att_grid[sy, sx])
+        att = att_list[sy][sx]
         g0 = 0.0 if att == 0 else (2.0 if att == 1 else att2_pen)
         if (sx, sy) in exempt_anchors and att >= 2:
             g0 += 12.0
@@ -284,14 +353,14 @@ def _astar_unified_2layer(
             parent[k0] = None
             origin_src[k0] = (sx, sy)
             risk_cnt_map[k0] = 0
-            heapq.heappush(heap, (g0 + 1.25 * _h(sx, sy), g0, sx, sy, 0, -1, 0, 0, 0))
+            heapq.heappush(heap, (g0 + 1.25 * h_list[sy][sx], g0, sx, sy, 0, -1, 0, 0, 0))
 
         # 0-grid direct jumper entry from an empty unblocked source pad
         if (
             allow_top
-            and not hole_occ_grid[sy, sx]
-            and not top_hole_blocked_grid[sy, sx]
-            and not anchor_grid[sy, sx]
+            and not hole_list[sy][sx]
+            and not top_blk_list[sy][sx]
+            and not anchor_list[sy][sx]
             and att + 1 <= max_att
         ):
             k1: StateKey = (sx, sy, 1, -1, 1)
@@ -301,7 +370,7 @@ def _astar_unified_2layer(
                 parent[k1] = None
                 origin_src[k1] = (sx, sy)
                 risk_cnt_map[k1] = 0
-                heapq.heappush(heap, (g1 + 1.25 * _h(sx, sy), g1, sx, sy, 1, -1, 1, 0, 0))
+                heapq.heappush(heap, (g1 + 1.25 * h_list[sy][sx], g1, sx, sy, 1, -1, 1, 0, 0))
 
     pops = 0
     while heap and pops < max_pops:
@@ -369,20 +438,20 @@ def _astar_unified_2layer(
         if layer == 0:
             for d_idx, (dx, dy) in enumerate(_DIRS):
                 nx_, ny_ = x + dx, y + dy
-                if not _allowed_bare(nx_, ny_):
+                if not (0 <= nx_ < cols and 0 <= ny_ < rows and allowed_list[ny_][nx_]):
                     continue
-                step_cost = 1.0 + float(congestion_hist[ny_, nx_])
+                step_cost = 1.0 + cong_list[ny_][nx_]
                 if d_prev != -1 and d_prev != d_idx:
                     step_cost += bend_penalty
 
                 adj_risk = 0
                 if (nx_, ny_) not in target_set:
-                    if int(bare_net_grid[ny_, nx_]) != net_idx:
+                    if bare_list[ny_][nx_] != net_idx:
                         if d_prev == -1:
-                            if pin_side_guard is not None:
-                                step_cost += float(pin_side_guard[ny_, nx_])
+                            if side_guard_list is not None:
+                                step_cost += side_guard_list[ny_][nx_]
                             if pin_parity_guard is not None and (nx_, ny_) in pin_parity_guard.get((x, y), ()):
-                                step_cost += 6.0
+                                step_cost += 8.0
                         if d2_threat_at is not None and cur_esc_mask is not None:
                             for p_id, p_net, kill_bits in d2_threat_at[ny_][nx_]:
                                 if p_net == net_idx:
@@ -392,31 +461,36 @@ def _astar_unified_2layer(
                                     continue
                                 rem_m = cur_m & ~kill_bits
                                 if rem_m == 0:
-                                    step_cost += 12.0
+                                    step_cost += 14.0
                                 elif rem_m != cur_m:
                                     if (rem_m & (rem_m - 1)) == 0:
-                                        step_cost += 2.5
+                                        step_cost += 3.0
                                     else:
                                         step_cost += 0.2
-                        elif unrouted_halo is not None:
-                            hv = min(3.5, float(unrouted_halo[ny_, nx_]))
-                            if hv > 0.0 and (abs(nx_ - src_xy[0]) + abs(ny_ - src_xy[1]) > 2) and _h(nx_, ny_) > 2:
-                                step_cost += hv
-                        if pin_diag_guard is not None:
-                            step_cost += float(pin_diag_guard[ny_, nx_])
+                        if halo_list is not None:
+                            hv = min(3.5, halo_list[ny_][nx_])
+                            if hv > 0.0 and (abs(nx_ - src_xy[0]) + abs(ny_ - src_xy[1]) > 2) and h_list[ny_][nx_] > 2:
+                                step_cost += 0.25 * hv
+                        if diag_guard_list is not None:
+                            step_cost += diag_guard_list[ny_][nx_]
                         if corner_esc_cells is not None:
                             ce = corner_esc_cells.get((nx_, ny_))
                             if ce is not None and any(cn != net_idx and (routed_nets is None or cn not in routed_nets) for cn in ce):
                                 step_cost += 14.0
-                    adj_risk = _foreign_adj_count(nx_, ny_)
+                    adj_risk = adj_list[ny_][nx_]
                     if adj_risk > 0:
-                        if not allow_bridge_risk and int(bare_net_grid[ny_, nx_]) != net_idx:
+                        if not allow_bridge_risk and bare_list[ny_][nx_] != net_idx:
                             continue
                         step_cost += bridge_penalty * adj_risk
                 else:
-                    if not allow_bridge_risk and _foreign_adj_count(nx_, ny_) > 0:
+                    if not allow_bridge_risk and adj_list[ny_][nx_] > 0:
                         continue
-                    if int(solder_att_grid[ny_, nx_]) >= 2:
+                    if bare_list[y][x] != net_idx:
+                        if side_guard_list is not None:
+                            step_cost += side_guard_list[y][x]
+                        if pin_parity_guard is not None and (x, y) in pin_parity_guard.get((nx_, ny_), ()):
+                            step_cost += 8.0
+                    if att_list[ny_][nx_] >= 2:
                         step_cost += att2_pen
 
                 ng = g + step_cost
@@ -426,22 +500,22 @@ def _astar_unified_2layer(
                     parent[nkey] = state_here
                     origin_src[nkey] = src_xy
                     risk_cnt_map[nkey] = here_risk + adj_risk
-                    heapq.heappush(heap, (ng + 1.25 * _h(nx_, ny_), ng, nx_, ny_, 0, d_idx, hops, top_steps, steps + 1))
+                    heapq.heappush(heap, (ng + 1.25 * h_list[ny_][nx_], ng, nx_, ny_, 0, d_idx, hops, top_steps, steps + 1))
 
             if (
                 allow_top
                 and hops == 0
-                and not hole_occ_grid[y, x]
-                and not top_hole_blocked_grid[y, x]
-                and not anchor_grid[y, x]
-                and int(solder_att_grid[y, x]) + (2 if (x, y) != src_xy else 1) <= max_att
+                and not hole_list[y][x]
+                and not top_blk_list[y][x]
+                and not anchor_list[y][x]
+                and att_list[y][x] + (2 if (x, y) != src_xy else 1) <= max_att
             ):
-                if allow_bridge_risk or int(bare_net_grid[y, x]) == net_idx or _foreign_adj_count(x, y) == 0:
+                if allow_bridge_risk or bare_list[y][x] == net_idx or adj_list[y][x] == 0:
                     ce_pen = 0.0
                     if corner_esc_cells is not None:
                         ce = corner_esc_cells.get((x, y))
                         if ce is not None and any(cn != net_idx and (routed_nets is None or cn not in routed_nets) for cn in ce):
-                            ce_pen = 14.0
+                            ce_pen = 18.0
                     ng = g + top_entry_cost + ce_pen
                     nkey = (x, y, 1, -1, 1)
                     if ng < best_g.get(nkey, float("inf")) - 1e-9:
@@ -449,18 +523,18 @@ def _astar_unified_2layer(
                         parent[nkey] = state_here
                         origin_src[nkey] = src_xy
                         risk_cnt_map[nkey] = here_risk
-                        heapq.heappush(heap, (ng + 1.25 * _h(x, y), ng, x, y, 1, -1, 1, 0, steps))
+                        heapq.heappush(heap, (ng + 1.25 * h_list[y][x], ng, x, y, 1, -1, 1, 0, steps))
         else:
             if top_steps < max_top_steps:
                 for d_idx, (dx, dy) in enumerate(_DIRS):
                     nx_, ny_ = x + dx, y + dy
                     if not (0 <= nx_ < cols and 0 <= ny_ < rows):
                         continue
-                    if dx != 0 and top_h_blocked[y, min(x, nx_)]:
+                    if dx != 0 and top_h_list[y][min(x, nx_)]:
                         continue
-                    if dy != 0 and top_v_blocked[min(y, ny_), x]:
+                    if dy != 0 and top_v_list[min(y, ny_)][x]:
                         continue
-                    cnt = int(top_cell_count[ny_, nx_])
+                    cnt = top_cnt_list[ny_][nx_]
                     if cnt >= max_stack:
                         continue
                     step_cost = 1.1 + (0.8 if (d_prev != -1 and d_prev != d_idx) else 0.0) + 28.0 * cnt
@@ -471,28 +545,28 @@ def _astar_unified_2layer(
                         parent[nkey] = state_here
                         origin_src[nkey] = src_xy
                         risk_cnt_map[nkey] = here_risk
-                        heapq.heappush(heap, (ng + 1.25 * _h(nx_, ny_), ng, nx_, ny_, 1, d_idx, 1, top_steps + 1, steps + 1))
+                        heapq.heappush(heap, (ng + 1.25 * h_list[ny_][nx_], ng, nx_, ny_, 1, d_idx, 1, top_steps + 1, steps + 1))
 
             if (
                 d_prev != -1
-                and _allowed_bare(x, y)
-                and not hole_occ_grid[y, x]
-                and not top_hole_blocked_grid[y, x]
-                and not anchor_grid[y, x]
+                and allowed_list[y][x]
+                and not hole_list[y][x]
+                and not top_blk_list[y][x]
+                and not anchor_list[y][x]
             ):
                 needed_att = 1 if (x, y) in target_set else 2
-                if int(solder_att_grid[y, x]) + needed_att <= max_att:
+                if att_list[y][x] + needed_att <= max_att:
                     if (
                         allow_bridge_risk
                         or (x, y) in target_set
-                        or int(bare_net_grid[y, x]) == net_idx
-                        or _foreign_adj_count(x, y) == 0
+                        or bare_list[y][x] == net_idx
+                        or adj_list[y][x] == 0
                     ):
                         ce_pen = 0.0
                         if corner_esc_cells is not None:
                             ce = corner_esc_cells.get((x, y))
                             if ce is not None and any(cn != net_idx and (routed_nets is None or cn not in routed_nets) for cn in ce):
-                                ce_pen = 12.0
+                                ce_pen = 16.0
                         ng = g + 2.0 + ce_pen
                         nkey = (x, y, 0, -1, 1)
                         if ng < best_g.get(nkey, float("inf")) - 1e-9:
@@ -500,7 +574,7 @@ def _astar_unified_2layer(
                             parent[nkey] = state_here
                             origin_src[nkey] = src_xy
                             risk_cnt_map[nkey] = here_risk
-                            heapq.heappush(heap, (ng + 1.25 * _h(x, y), ng, x, y, 0, -1, 1, top_steps, steps))
+                            heapq.heappush(heap, (ng + 1.25 * h_list[y][x], ng, x, y, 0, -1, 1, top_steps, steps))
 
     return None
 
@@ -536,61 +610,34 @@ def _astar_bottom_bare_multi(
     if not sources or not targets:
         return None
 
-    def _allowed(x: int, y: int) -> bool:
-        if not (0 <= x < cols and 0 <= y < rows):
-            return False
-        ex = exempt_anchors.get((x, y))
-        if ex is not None:
-            return net_idx in ex
-        owner = int(bare_net_grid[y, x])
-        return owner == -1 or owner == net_idx
-
-    def _foreign_adj_count(x: int, y: int) -> int:
-        my_comp = int(pin_comp_grid[y, x])
-        ex_here = exempt_anchors.get((x, y))
-        cnt = 0
-        for dx, dy in _DIRS:
-            ax, ay = x + dx, y + dy
-            if not (0 <= ax < cols and 0 <= ay < rows):
-                continue
-            onet = int(bare_net_grid[ay, ax])
-            if onet == -1:
-                onet = int(pin_net_grid[ay, ax])
-            if onet == -1:
-                ex_there = exempt_anchors.get((ax, ay))
-                if ex_there is not None and net_idx not in ex_there:
-                    cnt += len(ex_there)
-                continue
-            if onet == net_idx:
-                continue
-            if my_comp >= 0 and int(pin_comp_grid[ay, ax]) == my_comp:
-                continue
-            if ex_here is not None and net_idx in ex_here and onet in ex_here:
-                continue
-            ex_there = exempt_anchors.get((ax, ay))
-            if ex_there is not None and net_idx in ex_there and onet in ex_there:
-                continue
-            cnt += 1
-        return cnt
+    allowed_list, adj_list = _build_bare_astar_tables(
+        net_idx, rows, cols, bare_net_grid, pin_net_grid, pin_comp_grid, exempt_anchors
+    )
+    bare_list = bare_net_grid.tolist()
+    att_list = solder_att_grid.tolist()
+    cong_list = congestion_hist.tolist()
+    side_guard_list = pin_side_guard.tolist() if pin_side_guard is not None else None
+    diag_guard_list = pin_diag_guard.tolist() if pin_diag_guard is not None else None
+    halo_list = unrouted_halo.tolist() if unrouted_halo is not None else None
 
     def _has_clean_bare_exit(tx: int, ty: int) -> bool:
-        if _foreign_adj_count(tx, ty) > 0:
+        if adj_list[ty][tx] > 0:
             return False
         for dx, dy in _DIRS:
             nx_, ny_ = tx + dx, ty + dy
-            if _allowed(nx_, ny_) and (int(bare_net_grid[ny_, nx_]) == net_idx or _foreign_adj_count(nx_, ny_) == 0):
+            if 0 <= nx_ < cols and 0 <= ny_ < rows and allowed_list[ny_][nx_] and (
+                bare_list[ny_][nx_] == net_idx or adj_list[ny_][nx_] == 0
+            ):
                 return True
         return False
 
-    target_list = [t for t in targets if _allowed(t[0], t[1])]
+    target_list = [t for t in targets if 0 <= t[0] < cols and 0 <= t[1] < rows and allowed_list[t[1]][t[0]]]
     if not allow_bridge_risk:
         target_list = [t for t in target_list if _has_clean_bare_exit(t[0], t[1])]
     if not target_list:
         return None
     target_set = set(target_list)
-
-    def _h(x: int, y: int) -> int:
-        return min(abs(x - tx) + abs(y - ty) for tx, ty in target_list)
+    h_list = _build_manhattan_h_table(target_list, rows, cols)
 
     heap: list[tuple[float, float, int, int, int, int]] = []
     best_g: dict[tuple[int, int, int], float] = {}
@@ -599,13 +646,13 @@ def _astar_bottom_bare_multi(
     risk_cnt_map: dict[tuple[int, int, int], int] = {}
 
     for sx, sy in sources:
-        if not _allowed(sx, sy):
+        if not (0 <= sx < cols and 0 <= sy < rows and allowed_list[sy][sx]):
             continue
-        if not allow_bridge_risk and _foreign_adj_count(sx, sy) > 0:
+        if not allow_bridge_risk and adj_list[sy][sx] > 0:
             continue
         if (sx, sy) in target_set:
             return (sx, sy), (sx, sy), [(sx, sy), (sx, sy)], 0
-        att = int(solder_att_grid[sy, sx])
+        att = att_list[sy][sx]
         g0 = 0.0 if att == 0 else (2.0 if att == 1 else att2_pen)
         if (sx, sy) in exempt_anchors and att >= 2:
             g0 += 12.0
@@ -615,7 +662,7 @@ def _astar_bottom_bare_multi(
             parent[key] = None
             origin_src[key] = (sx, sy)
             risk_cnt_map[key] = 0
-            heapq.heappush(heap, (g0 + _h(sx, sy), g0, 0, sx, sy, -1))
+            heapq.heappush(heap, (g0 + h_list[sy][sx], g0, 0, sx, sy, -1))
 
     pops = 0
     while heap:
@@ -646,21 +693,21 @@ def _astar_bottom_bare_multi(
         here_risk = risk_cnt_map[state_here]
         for d_idx, (dx, dy) in enumerate(_DIRS):
             nx_, ny_ = x + dx, y + dy
-            if not _allowed(nx_, ny_):
+            if not (0 <= nx_ < cols and 0 <= ny_ < rows and allowed_list[ny_][nx_]):
                 continue
 
-            step_cost = 1.0 + float(congestion_hist[ny_, nx_])
+            step_cost = 1.0 + cong_list[ny_][nx_]
             if d_prev != -1 and d_prev != d_idx:
                 step_cost += bend_penalty
 
             adj_risk = 0
             if (nx_, ny_) not in target_set:
-                if int(bare_net_grid[ny_, nx_]) != net_idx:
+                if bare_list[ny_][nx_] != net_idx:
                     if d_prev == -1:
-                        if pin_side_guard is not None:
-                            step_cost += float(pin_side_guard[ny_, nx_])
+                        if side_guard_list is not None:
+                            step_cost += side_guard_list[ny_][nx_]
                         if pin_parity_guard is not None and (nx_, ny_) in pin_parity_guard.get((x, y), ()):
-                            step_cost += 6.0
+                            step_cost += 8.0
                     if d2_threat_at is not None and cur_esc_mask is not None:
                         for p_id, p_net, kill_bits in d2_threat_at[ny_][nx_]:
                             if p_net == net_idx:
@@ -670,31 +717,36 @@ def _astar_bottom_bare_multi(
                                 continue
                             rem_m = cur_m & ~kill_bits
                             if rem_m == 0:
-                                step_cost += 12.0
+                                step_cost += 14.0
                             elif rem_m != cur_m:
                                 if (rem_m & (rem_m - 1)) == 0:
-                                    step_cost += 2.5
+                                    step_cost += 3.0
                                 else:
                                     step_cost += 0.2
-                    elif unrouted_halo is not None:
-                        hv = min(3.5, float(unrouted_halo[ny_, nx_]))
-                        if hv > 0.0 and (abs(nx_ - src_xy[0]) + abs(ny_ - src_xy[1]) > 2) and _h(nx_, ny_) > 2:
-                            step_cost += hv
-                    if steps <= 2 and pin_diag_guard is not None:
-                        step_cost += float(pin_diag_guard[ny_, nx_])
+                    if halo_list is not None:
+                        hv = min(3.5, halo_list[ny_][nx_])
+                        if hv > 0.0 and (abs(nx_ - src_xy[0]) + abs(ny_ - src_xy[1]) > 2) and h_list[ny_][nx_] > 2:
+                            step_cost += 0.25 * hv
+                    if steps <= 2 and diag_guard_list is not None:
+                        step_cost += diag_guard_list[ny_][nx_]
                     if corner_esc_cells is not None:
                         ce = corner_esc_cells.get((nx_, ny_))
                         if ce is not None and any(cn != net_idx and (routed_nets is None or cn not in routed_nets) for cn in ce):
                             step_cost += 14.0
-                adj_risk = _foreign_adj_count(nx_, ny_)
+                adj_risk = adj_list[ny_][nx_]
                 if adj_risk > 0:
-                    if not allow_bridge_risk and int(bare_net_grid[ny_, nx_]) != net_idx:
+                    if not allow_bridge_risk and bare_list[ny_][nx_] != net_idx:
                         continue
                     step_cost += bridge_penalty * adj_risk
             else:
-                if not allow_bridge_risk and _foreign_adj_count(nx_, ny_) > 0:
+                if not allow_bridge_risk and adj_list[ny_][nx_] > 0:
                     continue
-                tgt_att = int(solder_att_grid[ny_, nx_])
+                if bare_list[y][x] != net_idx:
+                    if side_guard_list is not None:
+                        step_cost += side_guard_list[y][x]
+                    if pin_parity_guard is not None and (x, y) in pin_parity_guard.get((nx_, ny_), ()):
+                        step_cost += 8.0
+                tgt_att = att_list[ny_][nx_]
                 if tgt_att >= 2:
                     step_cost += att2_pen
 
@@ -705,7 +757,7 @@ def _astar_bottom_bare_multi(
                 parent[nkey] = state_here
                 origin_src[nkey] = src_xy
                 risk_cnt_map[nkey] = here_risk + adj_risk
-                heapq.heappush(heap, (ng + _h(nx_, ny_), ng, steps + 1, nx_, ny_, d_idx))
+                heapq.heappush(heap, (ng + h_list[ny_][nx_], ng, steps + 1, nx_, ny_, d_idx))
 
     return None
 
@@ -1375,11 +1427,11 @@ def route_board(
                         if dx == 0:
                             for sx_g in (px - 1, px + 1):
                                 if 0 <= sx_g < cols and not base_hole_occ[py, sx_g]:
-                                    pin_side_guard[py, sx_g] = max(float(pin_side_guard[py, sx_g]), 22.0)
+                                    pin_side_guard[py, sx_g] = max(float(pin_side_guard[py, sx_g]), 10.0)
                         else:
                             for sy_g in (py - 1, py + 1):
                                 if 0 <= sy_g < rows and not base_hole_occ[sy_g, px]:
-                                    pin_side_guard[sy_g, px] = max(float(pin_side_guard[sy_g, px]), 22.0)
+                                    pin_side_guard[sy_g, px] = max(float(pin_side_guard[sy_g, px]), 10.0)
         if len(p_set) >= 4:
             cx_p = sum(px for px, _ in p_set) / len(p_set)
             cy_p = sum(py for _, py in p_set) / len(p_set)
@@ -1484,7 +1536,7 @@ def route_board(
     bend_penalty = 0.8 if strategy_profile == "easy_solder" else 0.5
     att2_pen = 40.0 if len(base_routable_nets) <= 8 else 3.0
     is_small_netlist = len(base_routable_nets) <= 14
-    top_entry_cost = 24.0 if is_small_netlist else 14.0
+    top_entry_cost = 24.0 if is_small_netlist else 18.0
     _dist2_halo_offsets = ((2, 0), (-2, 0), (0, 2), (0, -2), (1, 1), (1, -1), (-1, 1), (-1, -1))
     bendable_pin_set = {
         xy
@@ -1997,20 +2049,22 @@ def route_board(
                 min_h = min(abs(sx - tx) + abs(sy - ty) for sx, sy in elig_sources for tx, ty in elig_targets)
                 if rows * cols > 600:
                     if net.net_class == "analog_sensitive":
-                        step1a_cap = min_h + 14
+                        step1a_cap = min_h + 10
                     elif net.net_class == "high_freq":
-                        step1a_cap = min_h + 14 if len(terminals) == 2 else min_h + 22
+                        step1a_cap = min_h + 10 if len(terminals) == 2 else min_h + 16
+                    elif net.net_class in ("power", "ground"):
+                        step1a_cap = min_h + 70
                     else:
-                        step1a_cap = min_h + 26
+                        step1a_cap = min_h + 32
                 else:
                     if net.net_class in ("analog_sensitive", "high_freq"):
-                        step1a_cap = min_h + 18
+                        step1a_cap = min_h + 10
                     elif net.net_class in ("digital", "signal"):
-                        step1a_cap = min_h + 16
+                        step1a_cap = min_h + (24 if rows * cols >= 500 else 14)
                     elif len(terminals) <= 4:
-                        step1a_cap = min_h + 18
+                        step1a_cap = min_h + 16
                     else:
-                        step1a_cap = min_h + 26
+                        step1a_cap = min_h + 24
 
                 bare_res = _astar_bottom_bare_multi(
                     elig_sources,
@@ -2097,7 +2151,7 @@ def route_board(
 
                 min_h = min(abs(sx - tx) + abs(sy - ty) for sx, sy in elig_sources for tx, ty in elig_targets)
                 u_res = None
-                hop_pops = 5000
+                hop_pops = 8000 if rows * cols > 600 else 5000
                 src_can_hop = any(
                     (
                         not hole_occ[p[1], p[0]]
@@ -2121,11 +2175,13 @@ def route_board(
                 if merged_in_phase2 and src_can_hop and tgt_can_hop:
                     if rows * cols > 600:
                         if net.net_class == "analog_sensitive":
-                            p2_cap = min_h + 14
+                            p2_cap = min_h + 12
                         elif net.net_class == "high_freq":
-                            p2_cap = min_h + 14 if len(terminals) == 2 else min_h + 22
+                            p2_cap = min_h + 12 if len(terminals) == 2 else min_h + 18
+                        elif net.net_class in ("power", "ground"):
+                            p2_cap = min_h + 70
                         else:
-                            p2_cap = min_h + 26
+                            p2_cap = min_h + 32
                     else:
                         if net.net_class in ("analog_sensitive", "high_freq"):
                             p2_cap = min_h + 18
@@ -2163,8 +2219,9 @@ def route_board(
                     if bare_p2 is not None:
                         u_res = (bare_p2[0], bare_p2[1], bare_p2[2], None, None, bare_p2[3])
 
-                # Step 1b: Bounded 2-layer zero-risk hop A* (bare + <=18/22 grid top_insulated bridge)
+                # Step 1b: Bounded 2-layer zero-risk hop A* (bare + <=18/26 grid top_insulated bridge)
                 if u_res is None and allow_top and src_can_hop and tgt_can_hop:
+                    pg_top_cost = 26.0 if (rows * cols > 600 and net.net_class in ("power", "ground")) else top_entry_cost
                     u_res = _astar_unified_2layer(
                         elig_sources,
                         elig_targets,
@@ -2194,12 +2251,12 @@ def route_board(
                         allow_top=True,
                         allow_bridge_risk=False,
                         max_pops=hop_pops,
-                        max_top_steps=22 if (rows * cols > 600) else 18,
+                        max_top_steps=26 if (rows * cols > 600) else 18,
                         pin_side_guard=pin_side_guard,
                         pin_diag_guard=pin_diag_guard,
                         unrouted_halo=unrouted_halo,
                         pin_parity_guard=pin_parity_guard,
-                        top_entry_cost=top_entry_cost,
+                        top_entry_cost=pg_top_cost,
                         att2_pen=att2_pen,
                         deadline=deadline,
                         corner_esc_cells=corner_esc_cells, routed_nets=routed_net_idxs,
@@ -2540,7 +2597,7 @@ def route_board(
         # PathFinder congestion escalation
         # For <=22 nets (T2/T3), skip on rr==0 so rr==1 is a clean power-first baseline.
         # For >22 nets (T4), start escalating on rr==0 so rr==1 tackles troubled signals.
-        if rr >= 1 or len(base_routable_nets) > 22:
+        if rr >= 1:
             ok_end_pts = [
                 p
                 for okw in bottom_ok_wires
@@ -2613,13 +2670,25 @@ def route_board(
                 cur_nets = sorted(base_routable_nets, key=_span_key)
         else:
             if rr == 0:
-                cur_nets = _troubled_sig_first_order()
+                short_sig = [
+                    n for n in base_routable_nets
+                    if n.net_class not in ("power", "ground") and len(net_terminals.get(n.net_id, [])) <= 2
+                ]
+                long_sig = [
+                    n for n in base_routable_nets
+                    if n.net_class not in ("power", "ground") and len(net_terminals.get(n.net_id, [])) > 2
+                ]
+                pwr_ord = sorted(
+                    [n for n in base_routable_nets if n.net_class in ("power", "ground")],
+                    key=lambda n: (0 if n.net_class == "ground" else 1, -len(net_terminals.get(n.net_id, [])), n.net_id),
+                )
+                cur_nets = short_sig + pwr_ord + long_sig
             elif rr == 1:
                 cur_nets = _pwr_first_order(troubled_front=False)
             elif rr == 2:
-                cur_nets = sorted(base_routable_nets, key=_span_key)
+                cur_nets = _troubled_sig_first_order()
             else:
-                cur_nets = _pwr_first_order(troubled_front=True)
+                cur_nets = sorted(base_routable_nets, key=_span_key)
 
     assert best_result is not None
     bare_traces, top_jumpers, bottom_ok_wires, unrouted_nets, hole_occ, _, _, _, _ = best_result
@@ -2876,7 +2945,8 @@ def route_board(
             bare_up = None
             if elig_a and elig_b:
                 min_h = min(abs(ax - bx) + abs(ay - by) for ax, ay in elig_a for bx, by in elig_b)
-                b_cap = min_h + (14 if rows * cols > 600 else 10)
+                is_pg_b = p_net_by_id[nid].net_class in ("power", "ground")
+                b_cap = min_h + (55 if (rows * cols > 600 and is_pg_b) else (18 if rows * cols > 600 else 12))
                 bare_up = _astar_bottom_bare_multi(
                     elig_a,
                     elig_b,
@@ -2941,6 +3011,7 @@ def route_board(
                             break
                         _p_rem_bare(tr_b)
                         min_h_b = min(abs(ax - bx) + abs(ay - by) for ax, ay in elig_a for bx, by in elig_b)
+                        is_pg_b2 = p_net_by_id[nid].net_class in ("power", "ground")
                         bare_j2 = _astar_bottom_bare_multi(
                             elig_a,
                             elig_b,
@@ -2956,7 +3027,7 @@ def route_board(
                             bridge_penalty=24.0,
                             bend_penalty=1.5,
                             allow_bridge_risk=False,
-                            max_path_steps=min_h_b + 16,
+                            max_path_steps=min_h_b + (55 if (rows * cols > 600 and is_pg_b2) else 16),
                             att2_pen=att2_pen,
                             deadline=deadline,
                         )
@@ -3135,6 +3206,7 @@ def route_board(
                 return None
             ni = net_idx_by_id[nid]
             min_h = min(abs(ax - bx) + abs(ay - by) for ax, ay in elig_a for bx, by in elig_b)
+            is_pg_c = p_net_by_id[nid].net_class in ("power", "ground")
             b_res = _astar_bottom_bare_multi(
                 elig_a,
                 elig_b,
@@ -3150,7 +3222,7 @@ def route_board(
                 bridge_penalty=24.0,
                 bend_penalty=1.4,
                 allow_bridge_risk=False,
-                max_path_steps=min_h + (22 if rows * cols > 600 else 12),
+                max_path_steps=min_h + (55 if (rows * cols > 600 and is_pg_c) else (24 if rows * cols > 600 else 14)),
                 att2_pen=att2_pen,
                 deadline=deadline,
             )
@@ -3342,6 +3414,50 @@ def route_board(
                         return new_trs, new_jp
             return None
 
+        def _has_static_pin_escape(pts: Sequence[tuple[int, int]], ni_chk: int) -> bool:
+            for px, py in pts:
+                if not base_hole_occ[py, px] and not top_hole_blocked_grid[py, px] and not anchor_grid[py, px]:
+                    return True
+                my_c = int(pin_comp_grid[py, px])
+                ex_h = exempt_anchors.get((px, py))
+                pin_blocked = False
+                for dx, dy in _DIRS:
+                    ax, ay = px + dx, py + dy
+                    if 0 <= ax < cols and 0 <= ay < rows:
+                        on = int(pin_net_grid[ay, ax])
+                        if on >= 0 and on != ni_chk:
+                            if not (my_c >= 0 and int(pin_comp_grid[ay, ax]) == my_c) and not (
+                                ex_h is not None and ni_chk in ex_h and on in ex_h
+                            ):
+                                pin_blocked = True
+                                break
+                if pin_blocked:
+                    continue
+                for dx, dy in _DIRS:
+                    nx_, ny_ = px + dx, py + dy
+                    if not (0 <= nx_ < cols and 0 <= ny_ < rows):
+                        continue
+                    ex_n = exempt_anchors.get((nx_, ny_))
+                    if ex_n is not None:
+                        if ni_chk in ex_n:
+                            return True
+                        continue
+                    on = int(pin_net_grid[ny_, nx_])
+                    if on == ni_chk:
+                        return True
+                    if on == -1:
+                        ok_n = True
+                        for adx, ady in _DIRS:
+                            ax, ay = nx_ + adx, ny_ + ady
+                            if 0 <= ax < cols and 0 <= ay < rows:
+                                aon = int(pin_net_grid[ay, ax])
+                                if aon >= 0 and aon != ni_chk:
+                                    ok_n = False
+                                    break
+                        if ok_n:
+                            return True
+            return False
+
         for _pc_round in range(3):
             if not bottom_ok_wires or (deadline is not None and time.monotonic() >= deadline):
                 break
@@ -3350,6 +3466,7 @@ def route_board(
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 nid = okw.net_id
+                ni_ok = net_idx_by_id[nid]
                 rule_ok = net_rules.get(nid)
                 allow_top_ok = not (rule_ok and rule_ok.forbid_top_jumper)
                 comp_sets = _split_net_components(nid, set(), set(), {okw.wire_id})
@@ -3358,6 +3475,10 @@ def route_board(
                 _p_rem_ok(okw)
                 elig_a = [p for p in comp_sets[0] if int(p_att[p[1], p[0]]) < max_att]
                 elig_b = {p for p in comp_sets[1] if int(p_att[p[1], p[0]]) < max_att}
+
+                if not _has_static_pin_escape(elig_a, ni_ok) or not _has_static_pin_escape(list(elig_b), ni_ok):
+                    _p_add_ok(okw)
+                    continue
 
                 up_res = _try_route_pair_clean(nid, elig_a, elig_b, allow_top_ok)
                 if up_res is not None:
@@ -3735,8 +3856,8 @@ def route_board(
                     _p_add_bare(s_tr)
                 _p_add_jp(jp_o)
 
-        # Pass D: Single-Net Full Rip-Up & Clean Re-Tree (<=22 routable nets)
-        if full_polish and len(base_routable_nets) <= 22:
+        # Pass D: Single-Net Full Rip-Up & Clean Re-Tree (<=30 routable nets)
+        if full_polish and len(base_routable_nets) <= 30 and (deadline is None or deadline - time.monotonic() >= 0.4):
             def _net_cost_fn(nid_c: str) -> tuple[float, int, int]:
                 ok_l = [w for w in bottom_ok_wires if w.net_id == nid_c]
                 jp_l = [j for j in top_jumpers if j.net_id == nid_c]
