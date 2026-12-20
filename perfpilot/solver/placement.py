@@ -477,6 +477,7 @@ def place_components(
     initial_placements: Sequence[PlacementItem] | None = None,
     sa_budget_sec: float | None = None,
     anchor_rot_hint: int | None = None,
+    sa_max_steps: int | None = None,
 ) -> PlacementResult:
     """Place all components onto the perfboard using fast vectorized init + Simulated Annealing."""
     board = project.board
@@ -635,9 +636,9 @@ def place_components(
         elif net.net_class in ("digital", "signal"):
             w = 4.5 if len(metas) <= 22 else 5.0
         elif net.net_class in ("power", "ground") and len(net.nodes) >= 6:
-            w = 3.8 if len(metas) <= 18 else (1.8 if len(metas) <= 22 else 1.4)
+            w = 5.5 if 10 <= len(metas) <= 18 else (3.8 if len(metas) <= 18 else (1.8 if len(metas) <= 22 else 1.4))
         elif net.net_class in ("power", "ground"):
-            w = 3.8 if len(metas) <= 18 else (3.0 if len(metas) <= 22 else 3.2)
+            w = 5.5 if 10 <= len(metas) <= 18 else (3.8 if len(metas) <= 18 else (3.0 if len(metas) <= 22 else 3.2))
         else:
             w = 3.0 if len(metas) <= 22 else 2.2
         if rule is not None:
@@ -718,7 +719,7 @@ def place_components(
     has_left_ep = any(ep.preferred_edge == "left" for ep in edge_pref_by_idx.values())
     has_right_ep = any(ep.preferred_edge == "right" for ep in edge_pref_by_idx.values())
     edge_cy = (
-        min(board.rows / 2.0, 6.0)
+        min(board.rows / 2.0, 5.0 if len(metas) <= 18 else 6.0)
         if (has_top_ep and not has_bot_ep)
         else (max(board.rows / 2.0, board.rows - 7.0) if (has_bot_ep and not has_top_ep) else board.rows / 2.0)
     )
@@ -962,6 +963,26 @@ def place_components(
                         if u in g_spring and v in g_spring:
                             w_prev = g_spring[u][v]["weight"] if g_spring.has_edge(u, v) else 0.0
                             g_spring.add_edge(u, v, weight=w_prev + 1.5)
+            # Soft virtual bridge across single_pad_bridge tied net domains so spring_layout stays cohesive
+            for tnets, _ in single_pad_anchors:
+                dom_reps: list[list[int]] = []
+                for nid_t in sorted(tnets):
+                    ni_t = net_idx_by_id.get(nid_t)
+                    if ni_t is not None:
+                        reps_t = [
+                            m_i
+                            for m_i, _ in net_members_by_idx.get(ni_t, [])
+                            if m_i in g_spring and len(metas[m_i].part.pins) >= 4
+                        ]
+                        if reps_t:
+                            dom_reps.append(list(dict.fromkeys(reps_t))[:3])
+                for ia in range(len(dom_reps)):
+                    for ib in range(ia + 1, len(dom_reps)):
+                        for u in dom_reps[ia]:
+                            for v in dom_reps[ib]:
+                                if u != v:
+                                    w_prev = g_spring[u][v]["weight"] if g_spring.has_edge(u, v) else 0.0
+                                    g_spring.add_edge(u, v, weight=w_prev + 0.6)
             # Multi-hop signal-graph balance between edge connectors and non-edge >=6-pin ICs
             sig_g_only = nx.Graph()
             for n_idx, _, _, _, members in routable_nets:
@@ -1090,7 +1111,7 @@ def place_components(
             elif has_top:
                 by0 = 2.0
                 if len(metas) <= 18 and has_lr:
-                    by1 = float(min(board.rows - 4, 9.5))
+                    by1 = float(min(board.rows - 4, 7.5))
                 else:
                     by1 = float(min(board.rows - 4, max(9.0, target_side * 0.90)))
             elif has_bot:
@@ -1139,17 +1160,18 @@ def place_components(
         hole_occ_list_g = hole_occ_grid.tolist()
 
         while unplaced:
-            def _pick_key(mi: int) -> tuple[int, int, int, int, int, int, int, float]:
+            def _pick_key(mi: int) -> tuple[int, int, int, int, int, int, int, int, float]:
                 m = metas[mi]
                 has_routable = 0 if len(comp_nets[mi]) > 0 else 1
                 is_module = 0 if m.fp.category == "module" else 1
                 is_anchor = 0 if (m.fp.category == "module" or len(m.part.pins) >= 8 or mi in edge_pref_by_idx) else 1
                 is_edge = 0 if mi in edge_pref_by_idx else 1
+                is_prox_ready = 0 if (mi in prox_by_src and any(pr[1] in placed_set for pr in prox_by_src[mi])) else 1
                 sig_conn = -sum(1 for nb in sig_neighbors[mi] if nb in placed_set)
                 prio_sig = 0 if (has_sensitive[mi] and sig_conn < 0) else (1 if sig_conn < 0 else 2)
                 deg = -len(comp_nets[mi])
                 jit = rng.random() * order_jitter
-                return (has_routable, is_module, is_anchor, is_edge, prio_sig, sig_conn, deg, jit)
+                return (has_routable, is_module, is_anchor, is_edge, is_prox_ready, prio_sig, sig_conn, deg, jit)
 
             comp_idx = min(unplaced, key=_pick_key)
             unplaced.remove(comp_idx)
@@ -1239,7 +1261,7 @@ def place_components(
                         dx_b = max(0, ax0 - px, px - ax1)
                         dy_b = max(0, ay0 - py, py - ay1)
                         base_cost += 1.2 * (dx_b + dy_b)
-                if meta.variants[v_idx].variant_id == "axial_flat_4" and not large_board:
+                if meta.variants[v_idx].variant_id == "axial_flat_4" and not large_board and len(metas) > 18:
                     base_cost += 2.0
                 elif meta.fp.footprint_id == "radial_cap_ceramic" and meta.variants[v_idx].variant_id == "standard":
                     base_cost += 2.0
@@ -1307,7 +1329,7 @@ def place_components(
                                     for a in pin_coords.values()
                                     for b in tpts
                                 )
-                                cost += (80.0 * prio * (d - max_d)) if d > max_d else (6.0 * prio * d)
+                                cost += (80.0 * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
 
                     # Edge preference (small connectors may float to dist<=2; modules stay at dist==0)
                     if ep is not None and ep.preferred_edge != "any":
@@ -1316,7 +1338,7 @@ def place_components(
                         c_w = (
                             1.8
                             if (ep.preferred_edge == "top" and has_left_ep and has_right_ep and len(metas) <= 18)
-                            else (0.3 if len(meta.part.pins) >= 8 else 0.5)
+                            else (1.5 if (len(metas) <= 18 and ep.preferred_edge in ("left", "right")) else (0.3 if len(meta.part.pins) >= 8 else 0.5))
                         )
                         if ep.preferred_edge == "left":
                             d_edge = min(xs)
@@ -1400,18 +1422,36 @@ def place_components(
                     # Enforce >= mp_min_cheb Chebyshev separation between active >=3-pin components
                     if comp_idx in multipin3_set:
                         my_p_list = list(pin_coords.values())
-                        for om in multipin3_list:
-                            if om == comp_idx or slots[om] is None:
-                                continue
-                            o_p_list = list(slots[om].pin_coords.values())  # type: ignore[union-attr]
-                            if my_p_list and o_p_list:
-                                min_cheb = min(
-                                    max(abs(px - ox_), abs(py - oy_))
-                                    for px, py in my_p_list
-                                    for ox_, oy_ in o_p_list
-                                )
-                                if min_cheb < mp_min_cheb:
-                                    cost += mp_cheb_pen * (mp_min_cheb - min_cheb)
+                        if my_p_list:
+                            my_x0 = min(p[0] for p in my_p_list)
+                            my_x1 = max(p[0] for p in my_p_list)
+                            my_y0 = min(p[1] for p in my_p_list)
+                            my_y1 = max(p[1] for p in my_p_list)
+                            for om in multipin3_list:
+                                if om == comp_idx or slots[om] is None:
+                                    continue
+                                o_p_list = list(slots[om].pin_coords.values())  # type: ignore[union-attr]
+                                if o_p_list:
+                                    ox0 = min(p[0] for p in o_p_list)
+                                    ox1 = max(p[0] for p in o_p_list)
+                                    oy0 = min(p[1] for p in o_p_list)
+                                    oy1 = max(p[1] for p in o_p_list)
+                                    bbox_cheb = max(
+                                        0,
+                                        ox0 - my_x1,
+                                        my_x0 - ox1,
+                                        oy0 - my_y1,
+                                        my_y0 - oy1,
+                                    )
+                                    if bbox_cheb >= mp_min_cheb:
+                                        continue
+                                    min_cheb = min(
+                                        max(abs(px - ox_), abs(py - oy_))
+                                        for px, py in my_p_list
+                                        for ox_, oy_ in o_p_list
+                                    )
+                                    if min_cheb < mp_min_cheb:
+                                        cost += mp_cheb_pen * (mp_min_cheb - min_cheb)
 
                     # Group cohesion & isolation rules
                     my_grp = group_by_comp.get(comp_idx)
@@ -1430,9 +1470,20 @@ def place_components(
                                 for xy in slots[om].pin_coords.values()  # type: ignore[union-attr]
                             ]
                             if other_pts:
+                                my_pts_iso = list(pin_coords.values())
+                                ax0 = min(p[0] for p in my_pts_iso)
+                                ax1 = max(p[0] for p in my_pts_iso)
+                                ay0 = min(p[1] for p in my_pts_iso)
+                                ay1 = max(p[1] for p in my_pts_iso)
+                                bx0 = min(p[0] for p in other_pts)
+                                bx1 = max(p[0] for p in other_pts)
+                                by0 = min(p[1] for p in other_pts)
+                                by1 = max(p[1] for p in other_pts)
+                                if max(0, bx0 - ax1, ax0 - bx1) + max(0, by0 - ay1, ay0 - by1) >= min_gap:
+                                    continue
                                 gap = min(
                                     abs(px - opx) + abs(py - opy)
-                                    for px, py in pin_coords.values()
+                                    for px, py in my_pts_iso
                                     for opx, opy in other_pts
                                 )
                                 if gap < min_gap:
@@ -1791,7 +1842,7 @@ def place_components(
                         energy += channel_weight * rep * court_w * hc
             for sl in sl_list:
                 vid = metas[sl.comp_idx].variants[sl.var_idx].variant_id
-                if vid == "axial_flat_4" and not large_board:
+                if vid == "axial_flat_4" and not large_board and len(metas) > 18:
                     energy += 2.0
                 elif metas[sl.comp_idx].fp.footprint_id == "radial_cap_ceramic" and vid == "standard":
                     energy += 2.0
@@ -1819,7 +1870,7 @@ def place_components(
                 )
                 if tpts:
                     d = min(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a in src_pts for b in tpts)
-                    energy += (80.0 * prio * (d - max_d)) if d > max_d else (6.0 * prio * d)
+                    energy += (80.0 * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
 
             # 3.6 Edge preferences
             for m_idx, ep in edge_pref_by_idx.items():
@@ -1831,7 +1882,7 @@ def place_components(
                 c_w = (
                     1.8
                     if (ep.preferred_edge == "top" and has_left_ep and has_right_ep and len(metas) <= 18)
-                    else (0.3 if len(metas[m_idx].part.pins) >= 8 else 0.4)
+                    else (1.5 if (len(metas) <= 18 and ep.preferred_edge in ("left", "right")) else (0.3 if len(metas[m_idx].part.pins) >= 8 else 0.4))
                 )
                 if ep.preferred_edge == "left":
                     dist = min(xs)
@@ -1987,7 +2038,7 @@ def place_components(
                 all_y1 = max(sl.court_tuple[3] for sl in sl_list)
                 board_area = max(1.0, board.board_size_mm.width_mm * board.board_size_mm.height_mm)
                 bbox_ratio = max(0.0, (all_x1 - all_x0) * (all_y1 - all_y0)) / board_area
-                comp_w = 45.0 if strategy_profile == "compact" else (32.0 if (len(metas) <= 18 and strategy_profile != "signal_layout_first") else 28.0)
+                comp_w = 45.0 if strategy_profile == "compact" else (50.0 if 10 <= len(metas) <= 18 else (38.0 if len(metas) <= 18 else 28.0))
                 energy += comp_w * bbox_ratio
 
             return energy
@@ -2068,11 +2119,17 @@ def place_components(
         best_energy = cur_energy
 
         n_mov = len(movable_indices)
-        max_steps = min(1400, max(900, 65 * n_mov)) if n_mov < 18 else (min(1500, 75 * n_mov) if n_mov < 25 else 1100)
-        t_start = 24.0 if n_mov < 18 else (32.0 if n_mov < 25 else 30.0)
+        max_steps = (
+            min(3600, max(2200, 180 * n_mov))
+            if 10 <= n_mov <= 18
+            else (min(1400, max(900, 65 * n_mov)) if n_mov < 18 else (min(1500, 75 * n_mov) if n_mov < 25 else 1100))
+        )
+        t_start = 45.0 if 10 <= n_mov <= 18 else (24.0 if n_mov < 18 else (32.0 if n_mov < 25 else 30.0))
         t_end = 0.25
         cooling = (t_end / t_start) ** (1.0 / max(1, max_steps))
         temp = t_start
+        if sa_max_steps is not None:
+            max_steps = min(max_steps, sa_max_steps)
 
         sa_start = time.monotonic()
         sa_deadline = deadline
@@ -2080,7 +2137,7 @@ def place_components(
             budget_dl = sa_start + sa_budget_sec
             sa_deadline = min(sa_deadline, budget_dl) if sa_deadline is not None else budget_dl
         sa_total_span = max(0.05, (sa_deadline - sa_start)) if sa_deadline is not None else 1.5
-        sa_loop_dl = sa_start + 0.84 * sa_total_span if sa_deadline is not None else None
+        sa_loop_dl = None if sa_max_steps is not None else (sa_start + 0.84 * sa_total_span if sa_deadline is not None else None)
 
         def _best_swap_for_slot(
             ci: int,
@@ -2411,12 +2468,12 @@ def place_components(
         court_arr_cache = gk.rect_tuples_to_array([sl.court_tuple for sl in cur_slots])
         cur_energy = _compute_energy(cur_slots)
 
-        for _ in range(2):
-            if sa_deadline is not None and time.monotonic() >= sa_deadline:
+        for _ in range(1 if sa_max_steps is not None else 2):
+            if sa_max_steps is None and sa_deadline is not None and time.monotonic() >= sa_deadline:
                 break
             improved = False
             for ci in movable_indices:
-                if sa_deadline is not None and time.monotonic() >= sa_deadline:
+                if sa_max_steps is None and sa_deadline is not None and time.monotonic() >= sa_deadline:
                     break
                 meta = metas[ci]
                 old_sl = cur_slots[ci]

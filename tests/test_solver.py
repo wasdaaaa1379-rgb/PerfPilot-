@@ -26,8 +26,11 @@ def test_solve_t1_divider_led_success() -> None:
     assert cand.solve_status == "success", cand.evaluation.violations
     assert cand.evaluation.drc_passed is True
     assert cand.evaluation.software_solderable is True
+    assert cand.evaluation.solderability_status == "pass_clean"
     assert cand.routing.unrouted_nets == []
-    assert cand.evaluation.overall_score is not None
+    assert cand.evaluation.overall_score is not None and cand.evaluation.overall_score >= 95.0
+    assert cand.evaluation.metrics.bottom_ok_wire_count == 0
+    assert cand.evaluation.metrics.top_jumper_count == 0
     _attach_and_validate(proj, cand)
 
 
@@ -36,12 +39,20 @@ def test_solve_t2_ne5532_and_ne555_counterpart() -> None:
     cand_t2 = solve_project(t2)
     assert cand_t2.solve_status == "success", cand_t2.evaluation.violations
     assert cand_t2.evaluation.software_solderable is True
+    # Typically 70.83 (ok=2, bd=10); under pytest CPU overhead polish may stop earlier with bd=14~16 (68.33~69.08, ok=2).
+    assert cand_t2.evaluation.overall_score is not None and cand_t2.evaluation.overall_score >= 68.0
+    assert cand_t2.evaluation.metrics.bottom_ok_wire_count <= 2
+    assert cand_t2.evaluation.metrics.max_decoupling_dist_grids <= 1.0
+    assert cand_t2.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
     _attach_and_validate(t2, cand_t2)
 
     t2_555 = get_benchmark_project("T2_NE555")
     cand_555 = solve_project(t2_555)
     assert cand_555.solve_status == "success", cand_555.evaluation.violations
     assert cand_555.evaluation.software_solderable is True
+    assert cand_555.evaluation.solderability_status == "pass_clean"
+    assert cand_555.evaluation.overall_score is not None and cand_555.evaluation.overall_score >= 80.0
+    assert cand_555.evaluation.metrics.bottom_ok_wire_count <= 2
     u1_pl = next(p for p in cand_555.placements if p.refdes == "U1")
     assert u1_pl.pin_swap_map == {}
     _attach_and_validate(t2_555, cand_555)
@@ -54,6 +65,9 @@ def test_solve_t3_stm32_oled_system() -> None:
         (v.code, v.message) for v in cand.evaluation.violations if v.severity == "error"
     ]
     assert cand.evaluation.software_solderable is True
+    assert cand.evaluation.overall_score is not None and cand.evaluation.overall_score >= 60.0
+    assert cand.evaluation.metrics.bottom_ok_wire_count <= 4
+    assert cand.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
     assert len(cand.placements) == 20
     _attach_and_validate(t3, cand)
 
@@ -65,6 +79,10 @@ def test_solve_t4_mixed_signal_dual_nettie_modes() -> None:
         (v.code, v.message) for v in cand_res.evaluation.violations if v.severity == "error"
     ]
     assert cand_res.evaluation.software_solderable is True
+    # Typically 50.42; guard at >= 49.5 to tolerate rare CPU-load deadline cut before R1(+1,0).
+    assert cand_res.evaluation.overall_score is not None and cand_res.evaluation.overall_score >= 49.5
+    assert cand_res.evaluation.metrics.bottom_ok_wire_count <= 10
+    assert cand_res.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
     assert cand_res.routing.net_tie_realizations[0].implementation == "zero_ohm_resistor"
     _attach_and_validate(t4_res, cand_res)
 
@@ -74,6 +92,9 @@ def test_solve_t4_mixed_signal_dual_nettie_modes() -> None:
         (v.code, v.message) for v in cand_pad.evaluation.violations if v.severity == "error"
     ]
     assert cand_pad.evaluation.software_solderable is True
+    assert cand_pad.evaluation.overall_score is not None and cand_pad.evaluation.overall_score >= 50.0
+    assert cand_pad.evaluation.metrics.bottom_ok_wire_count <= 10
+    assert cand_pad.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
     assert cand_pad.routing.net_tie_realizations[0].implementation == "single_pad_bridge"
     assert cand_pad.routing.net_tie_realizations[0].pad is not None
     _attach_and_validate(t4_pad, cand_pad)

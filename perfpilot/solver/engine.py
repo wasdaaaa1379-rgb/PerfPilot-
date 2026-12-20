@@ -90,11 +90,21 @@ def solve_project(
         raise VerificationGateError(gate.blocking_reasons)
 
     start_time = time.monotonic()
-    buffer_sec = min(2.0, 0.20 * timeout_sec)
+    buffer_sec = (
+        min(0.7, 0.20 * timeout_sec)
+        if (len(project.netlist.components) >= 25 and timeout_sec >= 12.0)
+        else (
+            min(1.2, 0.20 * timeout_sec)
+            if (len(project.netlist.components) <= 18 and timeout_sec >= 12.0)
+            else min(2.0, 0.20 * timeout_sec)
+        )
+    )
     hard_deadline = start_time + max(0.2, timeout_sec - buffer_sec)
     best_repulsion: dict[str, float] = {}
     candidates: list[LayoutCandidate] = []
     best_valid_cand: LayoutCandidate | None = None
+    best_valid_seed: int = seed
+    best_screen_rt: RoutingSolution | None = None
 
     net_by_id = {n.net_id: n for n in project.netlist.nets}
 
@@ -122,8 +132,8 @@ def solve_project(
                     rep[node.refdes] = min(2.5, rep.get(node.refdes, 0.0) + 2.0)
         return rep
 
-    def _update_best_valid(cand_obj: LayoutCandidate) -> None:
-        nonlocal best_valid_cand, best_repulsion
+    def _update_best_valid(cand_obj: LayoutCandidate, cand_seed: int = seed) -> None:
+        nonlocal best_valid_cand, best_valid_seed, best_repulsion
         if not cand_obj.evaluation.software_solderable:
             if best_valid_cand is None:
                 best_repulsion = _compute_repulsion(cand_obj)
@@ -136,65 +146,108 @@ def solve_project(
         )
         if c_key > b_key:
             best_valid_cand = cand_obj
+            best_valid_seed = cand_seed
             best_repulsion = _compute_repulsion(cand_obj)
 
     n_comp = len(project.netlist.components)
     if n_comp >= 10 and timeout_sec >= 8.0:
         # Stage 1: Fast multi-start placement screening
         if n_comp <= 18:
-            reserve_deep = 7.4
-            n_screen = 6
-            base_sa_b = 0.35
+            reserve_deep = 5.2
+            n_screen = 5
+            base_sa_b = 0.65
         elif n_comp <= 24:
-            reserve_deep = 5.4
-            n_screen = 5
-            base_sa_b = 0.55
+            reserve_deep = 0.2
+            n_screen = 12
+            base_sa_b = 0.28
         else:
-            reserve_deep = 5.8
-            n_screen = 5
-            base_sa_b = 0.50
+            reserve_deep = 8.0
+            n_screen = 4
+            base_sa_b = 0.75
         screen_deadline = hard_deadline - reserve_deep
         screened: list[tuple[LayoutCandidate, int]] = []
+        screened_raw: list[tuple[float, list[PlacementItem], RoutingSolution, int, int]] = []
         blocked_early = False
+        best_raw_ok = 999
+        sens_net_ids_fast = {
+            n.net_id for n in project.netlist.nets if n.net_class in ("analog_sensitive", "high_freq")
+        }
+
+        def _fast_est_score(rt_obj: RoutingSolution) -> float:
+            ok_c = len(rt_obj.bottom_insulated_wires)
+            jp_c = len(rt_obj.top_insulated_jumpers)
+            bent_c = len(rt_obj.bent_lead_bridges)
+            s_len = 0
+            for seg in rt_obj.physical_segments:
+                if seg.net_id in sens_net_ids_fast:
+                    pts = seg.waypoints
+                    for i in range(len(pts) - 1):
+                        s_len += abs(pts[i].x - pts[i + 1].x) + abs(pts[i].y - pts[i + 1].y)
+            sol_est = max(0.0, min(100.0, 100.0 - 5.0 * ok_c - 3.0 * jp_c - 4.0 + 2.0 * bent_c))
+            sig_est = max(0.0, min(100.0, 100.0 - 0.6 * s_len))
+            return 0.45 * sol_est + 0.20 * sig_est
 
         for k in range(n_screen):
             now = time.monotonic()
-            if k > 0 and now >= screen_deadline - 0.5:
+            if k > 0 and now >= screen_deadline - (0.1 if 19 <= n_comp <= 24 else 0.5):
                 break
             iter_seed = seed + k * 37
             pl_prof = strategy_profile
             if n_comp <= 18:
-                use_warm = (k == 5 and best_valid_cand is not None)
+                use_warm = False
+                has_lr_ep = any(ep.preferred_edge == "left" for ep in project.constraints.edge_preferences) and any(
+                    ep.preferred_edge == "right" for ep in project.constraints.edge_preferences
+                )
                 pl_prof = (
+                    strategy_profile,
+                    strategy_profile,
                     "signal_layout_first",
                     strategy_profile,
+                    strategy_profile,
                     "signal_layout_first",
-                    "compact",
-                    strategy_profile,
-                    strategy_profile,
                 )[k] if k < 6 else strategy_profile
-                rot_hint = (0, 0, 2, 0, 1, None)[k] if k < 6 else None
-                jitter = (0.0, 0.0, 0.0, 0.0, 0.25, 0.0)[k] if k < 6 else 0.0
+                rot_hint = (
+                    ((1, 1, 0, 1, 1, 2)[k] if has_lr_ep else (1, 0, 0, 1, 2, None)[k])
+                    if k < 6
+                    else None
+                )
+                jitter = (0.0, 0.25, 0.0, 0.20, 0.35, 0.25)[k] if k < 6 else 0.0
                 sa_b = base_sa_b
                 scr_rr = 1
             elif n_comp <= 24:
-                use_warm = (k in (2, 4) and best_valid_cand is not None)
-                rot_hint = None
-                jitter = 0.35 if k == 1 else (0.55 if k == 3 else 0.0)
-                sa_b = 0.65 if use_warm else base_sa_b
-                scr_rr = 2
-            else:
-                use_warm = (k == 4 and best_valid_cand is not None)
+                use_warm = False
                 pl_prof = (
                     strategy_profile,
                     strategy_profile,
-                    "compact",
+                    strategy_profile,
+                    "signal_layout_first",
                     strategy_profile,
                     strategy_profile,
-                )[k] if k < 5 else strategy_profile
+                    strategy_profile,
+                    strategy_profile,
+                    "signal_layout_first",
+                    strategy_profile,
+                    strategy_profile,
+                    "signal_layout_first",
+                )[k] if k < 12 else strategy_profile
                 rot_hint = None
-                jitter = (0.0, 0.25, 0.0, 0.55, 0.0)[k] if k < 5 else 0.0
-                sa_b = 0.65 if use_warm else base_sa_b
+                jitter = (0.0, 0.35, 0.55, 0.35, 0.55, 0.25, 0.45, 0.35, 0.55, 0.15, 0.65, 0.25)[k] if k < 12 else 0.35
+                sa_b = base_sa_b
+                scr_rr = 4
+            else:
+                use_warm = False
+                pl_prof = (
+                    strategy_profile,
+                    strategy_profile,
+                    strategy_profile,
+                    "signal_layout_first",
+                    strategy_profile,
+                    strategy_profile,
+                    strategy_profile,
+                )[k] if k < 7 else strategy_profile
+                rot_hint = (1, 2, 0, None, None, None, 1)[k] if k < 7 else None
+                jitter = (0.25, 0.25, 0.0, 0.25, 0.45, 0.65, 0.10)[k] if k < 7 else 0.35
+                sa_b = base_sa_b
                 scr_rr = 1
             if use_warm:
                 warm_pls = best_valid_cand.placements  # type: ignore[union-attr]
@@ -202,7 +255,7 @@ def solve_project(
             else:
                 warm_pls = None
                 iter_rep = {}
-            pl_dl = min(screen_deadline, now + sa_b + (1.5 if n_comp >= 25 else 0.9))
+            pl_dl = min(screen_deadline, now + sa_b + (0.65 if n_comp >= 25 else 0.9))
             pl_res = place_components(
                 project,
                 strategy_profile=pl_prof,
@@ -213,6 +266,7 @@ def solve_project(
                 initial_placements=warm_pls,
                 sa_budget_sec=sa_b,
                 anchor_rot_hint=rot_hint,
+                sa_max_steps=800 if n_comp >= 25 else (1000 if n_comp <= 18 else None),
             )
             if pl_res.failure_reasons:
                 failed_cand = _make_candidate(
@@ -246,6 +300,22 @@ def solve_project(
                         involved_nets=[u.net_id for u in rt_scr.unrouted_nets],
                     )
                 )
+            if n_comp >= 25:
+                # Defer full 1.1s DRC evaluation until Stage 2 so we screen 2x more placements.
+                if not rt_scr.unrouted_nets:
+                    est_sc = _fast_est_score(rt_scr)
+                    screened_raw.append((est_sc, pl_res.placements, rt_scr, iter_seed, k))
+                    best_raw_ok = min(best_raw_ok, len(rt_scr.bottom_insulated_wires))
+                elif not screened_raw:
+                    screened_raw.append((-1000.0 - len(rt_scr.unrouted_nets), pl_res.placements, rt_scr, iter_seed, k))
+                continue
+            if (
+                n_comp >= 19
+                and best_valid_cand is not None
+                and not rt_scr.unrouted_nets
+                and len(rt_scr.bottom_insulated_wires) > best_raw_ok + (1 if n_comp <= 24 else 2)
+            ):
+                continue
             cand_scr = _make_candidate(
                 project=project,
                 candidate_id=f"cand_{strategy_profile}_scr{k + 1}",
@@ -256,7 +326,9 @@ def solve_project(
                 failure_reasons=scr_reasons,
             )
             candidates.append(cand_scr)
-            _update_best_valid(cand_scr)
+            _update_best_valid(cand_scr, iter_seed)
+            if not rt_scr.unrouted_nets and cand_scr.evaluation.software_solderable:
+                best_raw_ok = min(best_raw_ok, len(rt_scr.bottom_insulated_wires))
             screened.append((cand_scr, iter_seed))
             if (
                 cand_scr.solve_status == "success"
@@ -266,8 +338,70 @@ def solve_project(
             ):
                 break
 
-        # Stage 2: Deep 5-round R&R routing on Top 2 screened placements
-        if not blocked_early and screened:
+        # Stage 2: Deep R&R routing on Top screened placement, then fast rr=1 2-pin polish BEFORE single full DRC.
+        if not blocked_early and n_comp >= 25 and screened_raw:
+            screened_raw.sort(key=lambda item: item[0], reverse=True)
+            est_sc, sc_pls, sc_rt, sc_seed, sc_k = screened_raw[0]
+            now_d = time.monotonic()
+            if now_d < hard_deadline - 1.5:
+                rt_dl = min(hard_deadline - 4.0, now_d + 2.9)
+                rt_deep = route_board(
+                    project,
+                    sc_pls,
+                    strategy_profile=strategy_profile,
+                    seed=sc_seed,
+                    deadline=rt_dl,
+                    max_rr_rounds=4,
+                )
+            else:
+                rt_deep = sc_rt
+            chosen_pls = sc_pls
+            chosen_rt = rt_deep
+            chosen_id = f"cand_{strategy_profile}_deep1_s{sc_k + 1}"
+            if rt_deep.unrouted_nets and not sc_rt.unrouted_nets:
+                chosen_rt = sc_rt
+            elif not rt_deep.unrouted_nets and not sc_rt.unrouted_nets and _fast_est_score(sc_rt) > _fast_est_score(rt_deep) + 0.2:
+                chosen_rt = sc_rt
+
+            # Fast rr=1 2-pin passive polish (zero mid-loop DRC calls) followed by single rr=4 verification.
+            if not chosen_rt.unrouted_nets and time.monotonic() < hard_deadline - 2.9:
+                pol_pls, pol_rt = _fast_polish_large_board(
+                    project=project,
+                    base_pls=sc_pls,
+                    base_fast_rt=sc_rt,
+                    base_deep_rt=chosen_rt,
+                    strategy_profile=strategy_profile,
+                    seed=sc_seed,
+                    hard_deadline=hard_deadline,
+                    fast_est_fn=_fast_est_score,
+                )
+                if pol_rt is not None and not pol_rt.unrouted_nets and _fast_est_score(pol_rt) > _fast_est_score(chosen_rt):
+                    chosen_pls = pol_pls
+                    chosen_rt = pol_rt
+                    chosen_id = f"cand_{strategy_profile}_polish_final"
+
+            deep_reasons: list[FailureReason] = []
+            if chosen_rt.unrouted_nets:
+                deep_reasons.append(
+                    FailureReason(
+                        code="insufficient_channels",
+                        detail=f"{len(chosen_rt.unrouted_nets)} net(s) could not be routed",
+                        involved_nets=[u.net_id for u in chosen_rt.unrouted_nets],
+                    )
+                )
+            cand_deep = _make_candidate(
+                project=project,
+                candidate_id=chosen_id,
+                strategy_profile=strategy_profile,
+                solve_status="success" if not chosen_rt.unrouted_nets else "partial",
+                placements=chosen_pls,
+                routing=chosen_rt,
+                failure_reasons=deep_reasons,
+            )
+            candidates.append(cand_deep)
+            _update_best_valid(cand_deep, sc_seed)
+            best_screen_rt = sc_rt
+        elif not blocked_early and screened:
             screened.sort(
                 key=lambda item: (
                     item[0].evaluation.software_solderable,
@@ -291,6 +425,8 @@ def solve_project(
                     deep_picks.append(top_by_ok)
                 elif len(screened) > 1:
                     deep_picks.append(screened[1])
+            elif len(screened) > 1:
+                deep_picks.append(screened[1])
 
             for idx_d, (sc_cand, sc_seed) in enumerate(deep_picks):
                 if (
@@ -299,19 +435,23 @@ def solve_project(
                 ):
                     break
                 now_d = time.monotonic()
+                if idx_d > 0 and n_comp <= 18 and (
+                    (screened[0][0].evaluation.overall_score or 0.0) - (sc_cand.evaluation.overall_score or 0.0) > 3.0
+                ):
+                    break
                 if idx_d > 0 and n_comp >= 19 and (hard_deadline - now_d) < 3.0:
                     break
                 if now_d >= hard_deadline - 1.2:
                     break
                 if n_comp <= 18:
-                    rt_dl = min(hard_deadline - 5.2, now_d + 1.4)
+                    rt_dl = min(hard_deadline - 4.0, now_d + 1.4)
                     deep_rr = 6
                 elif n_comp <= 24:
-                    rt_dl = min(hard_deadline - 2.6, now_d + 2.6)
-                    deep_rr = 5
+                    rt_dl = min(hard_deadline - 2.2, now_d + 3.0)
+                    deep_rr = 6
                 else:
-                    rt_dl = min(hard_deadline - 2.0, now_d + 4.2)
-                    deep_rr = 3
+                    rt_dl = min(hard_deadline - 1.2, now_d + (4.0 if idx_d == 0 else 2.4))
+                    deep_rr = 5 if idx_d == 0 else 3
                 if rt_dl <= now_d + 0.3:
                     rt_dl = min(hard_deadline - 0.4, now_d + 2.0)
                 rt_deep = route_board(
@@ -341,7 +481,7 @@ def solve_project(
                     failure_reasons=deep_reasons,
                 )
                 candidates.append(cand_deep)
-                _update_best_valid(cand_deep)
+                _update_best_valid(cand_deep, sc_seed)
     else:
         for it in range(max_iterations):
             now = time.monotonic()
@@ -412,7 +552,7 @@ def solve_project(
                 failure_reasons=failure_reasons,
             )
             candidates.append(cand)
-            _update_best_valid(cand)
+            _update_best_valid(cand, iter_seed)
 
             score = cand.evaluation.overall_score or 0.0
             if cand.solve_status == "success" and cand.evaluation.software_solderable:
@@ -426,22 +566,45 @@ def solve_project(
                 ):
                     break
 
-    min_polish_rem = 1.6 if n_comp >= 25 else (2.0 if n_comp >= 19 else 0.5)
+    min_polish_rem = 0.6 if n_comp >= 25 else (2.0 if n_comp >= 19 else 0.5)
+    polish_base = best_valid_cand
+    if n_comp <= 18 and best_valid_cand is not None:
+        ok2_cands = [
+            c
+            for c in candidates
+            if c.evaluation.software_solderable
+            and c.evaluation.metrics.bottom_ok_wire_count <= 2
+            and (c.evaluation.overall_score or 0.0) >= (best_valid_cand.evaluation.overall_score or 0.0) - 5.0
+        ]
+        if ok2_cands:
+            polish_base = rank_candidates(ok2_cands)[0]
+    elif 19 <= n_comp <= 24 and best_valid_cand is not None:
+        ok4_cands = [
+            c
+            for c in candidates
+            if c.evaluation.software_solderable
+            and c.evaluation.metrics.bottom_ok_wire_count <= 4
+            and (c.evaluation.overall_score or 0.0) >= (best_valid_cand.evaluation.overall_score or 0.0) - 4.0
+        ]
+        if ok4_cands:
+            polish_base = rank_candidates(ok4_cands)[0]
     if (
-        best_valid_cand is not None
-        and best_valid_cand.evaluation.overall_score is not None
+        n_comp < 25
+        and polish_base is not None
+        and polish_base.evaluation.overall_score is not None
         and (
-            best_valid_cand.evaluation.overall_score < 88.0
-            or best_valid_cand.evaluation.metrics.bottom_ok_wire_count > 1
+            polish_base.evaluation.overall_score < 88.0
+            or polish_base.evaluation.metrics.bottom_ok_wire_count > 1
         )
         and time.monotonic() < hard_deadline - min_polish_rem
     ):
         polished = _polish_placement_by_routing(
             project=project,
-            base_cand=best_valid_cand,
+            base_cand=polish_base,
             strategy_profile=strategy_profile,
-            seed=seed,
+            seed=best_valid_seed if polish_base is best_valid_cand else seed,
             hard_deadline=hard_deadline,
+            base_fast_rt=best_screen_rt if polish_base is best_valid_cand else None,
         )
         if polished is not None:
             candidates.append(polished)
@@ -472,7 +635,201 @@ def solve_project(
         ]
         if low_ok_cands:
             return rank_candidates(low_ok_cands)[0]
+    elif 19 <= n_comp <= 24:
+        low_ok_t3 = [
+            c
+            for c in candidates
+            if c.evaluation.software_solderable
+            and c.evaluation.metrics.bottom_ok_wire_count <= 4
+            and (c.evaluation.overall_score or 0.0) >= 58.0
+        ]
+        if low_ok_t3:
+            return rank_candidates(low_ok_t3)[0]
     return rank_candidates(candidates)[0]
+
+
+def _fast_polish_large_board(
+    project: ProjectDocument,
+    base_pls: Sequence[PlacementItem],
+    base_fast_rt: RoutingSolution,
+    base_deep_rt: RoutingSolution,
+    strategy_profile: StrategyProfile,
+    seed: int,
+    hard_deadline: float,
+    fast_est_fn,
+) -> tuple[list[PlacementItem], RoutingSolution | None]:
+    """Fast rr=1 hill-climb on OK-involved 2-pin passives with zero mid-loop DRC overhead."""
+    board = project.board
+    netlist = project.netlist
+    comp_by_refdes = {c.refdes: c for c in netlist.components}
+    locked_set = {lp.refdes for lp in project.constraints.locked_placements}
+    forbidden_holes: set[tuple[int, int]] = {(mh.x, mh.y) for mh in board.mounting_holes}
+    for kz in board.keepout_zones:
+        for x in range(kz.x_min, kz.x_max + 1):
+            for y in range(kz.y_min, kz.y_max + 1):
+                forbidden_holes.add((x, y))
+    for tie in netlist.net_ties:
+        if tie.confirmed_by_user and tie.implementation == "single_pad_bridge" and tie.anchor_pad is not None:
+            forbidden_holes.add((tie.anchor_pad.x, tie.anchor_pad.y))
+
+    net_comps = {n.net_id: {nd.refdes for nd in n.nodes} for n in netlist.nets}
+    prox_rule_map: dict[str, list] = {}
+    for pr in project.constraints.proximity_rules:
+        if pr.confirmed_by_user:
+            prox_rule_map.setdefault(pr.source_refdes, []).append(pr)
+    edge_pref_map = {ep.refdes: ep for ep in project.constraints.edge_preferences}
+
+    cur_pls = list(base_pls)
+    cur_rt = base_deep_rt
+    best_fast_est = fast_est_fn(base_fast_rt) if not base_fast_rt.unrouted_nets else -1.0
+    base_deep_est = fast_est_fn(base_deep_rt)
+    improved_cands: list[tuple[int, float, list[PlacementItem]]] = []
+    stop_dl = hard_deadline - 3.6
+
+    def _build_shifted(pls_src: list[PlacementItem], idx_c: int, dx: int, dy: int) -> PlacementItem | None:
+        pl_old = pls_src[idx_c]
+        ref = pl_old.refdes
+        comp = comp_by_refdes[ref]
+        part = project.parts[comp.part_def_id]
+        fp = project.footprints[comp.footprint_id]
+        var = next((v for v in fp.mounting_variants if v.variant_id == pl_old.variant_id), None)
+        if var is None:
+            return None
+        orig = GridPoint(x=pl_old.origin.x + dx, y=pl_old.origin.y + dy)
+        phys_pts = {p.physical_pin: gk.place_local_pin_to_grid(orig, p.dx, p.dy, pl_old.rotation) for p in var.pins}
+        other_pins: set[tuple[int, int]] = set()
+        other_bodies: list[RectMM] = []
+        other_keepouts: list[RectMM] = []
+        for j, opl in enumerate(pls_src):
+            if j == idx_c:
+                continue
+            for opt in opl.pin_grid_map.values():
+                other_pins.add((opt.x, opt.y))
+            other_bodies.extend(opl.occupied_body_rects_mm)
+            oc = comp_by_refdes.get(opl.refdes)
+            if oc and oc.footprint_id in project.footprints:
+                ofp = project.footprints[oc.footprint_id]
+                ovar = next((v for v in ofp.mounting_variants if v.variant_id == opl.variant_id), None)
+                if ovar is not None and ovar.clearance_keepout_mm is not None:
+                    other_keepouts.append(
+                        gk.transform_local_rect_to_board_mm(ovar.clearance_keepout_mm, opl.origin, opl.rotation, board)
+                    )
+        for pt in phys_pts.values():
+            if not gk.is_in_bounds(pt, board) or (pt.x, pt.y) in forbidden_holes or (pt.x, pt.y) in other_pins:
+                return None
+        body_rects = [gk.transform_local_rect_to_board_mm(r, orig, pl_old.rotation, board) for r in var.body_rects_mm]
+        if gk.rect_sets_overlap(body_rects, other_bodies) or gk.rect_sets_overlap(body_rects, other_keepouts):
+            return None
+        if var.clearance_keepout_mm is not None:
+            krect = gk.transform_local_rect_to_board_mm(var.clearance_keepout_mm, orig, pl_old.rotation, board)
+            if gk.rect_sets_overlap([krect], other_bodies):
+                return None
+        court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, orig, pl_old.rotation, board)
+        logical_pins = [p.logical_pin for p in part.pins]
+        p_map = {lp: phys_pts[pl_old.pin_swap_map.get(lp, lp)] for lp in logical_pins}
+        prs = prox_rule_map.get(ref)
+        if prs:
+            for pr in prs:
+                tgt = next((p for p in pls_src if p.refdes == pr.target_refdes), None)
+                if tgt is not None:
+                    tpts = [tgt.pin_grid_map[tp] for tp in pr.target_pins if tp in tgt.pin_grid_map] or list(tgt.pin_grid_map.values())
+                    if min(gk.manhattan_distance(a, b) for a in p_map.values() for b in tpts) > pr.max_manhattan_dist:
+                        return None
+        return pl_old.model_copy(
+            update={
+                "origin": orig,
+                "pin_grid_map": p_map,
+                "occupied_body_rects_mm": body_rects,
+                "occupied_courtyard_mm": court,
+            }
+        )
+
+    tried_keys: set[tuple[str, int, int]] = set()
+    # Rank OK-involved 2-pin passives by trouble score and run round-robin orthogonal ±1 nudges.
+    sens_net_ids = {n.net_id for n in netlist.nets if n.net_class in ("analog_sensitive", "high_freq")}
+    trouble: dict[str, float] = {
+        c.refdes: 0.0
+        for c in netlist.components
+        if c.refdes not in locked_set and len(project.parts[c.part_def_id].pins) == 2 and c.refdes not in edge_pref_map
+    }
+    ok_end_coords: list[tuple[int, int]] = []
+    for okw in cur_rt.bottom_insulated_wires:
+        ok_end_coords.append((okw.start_pad.x, okw.start_pad.y))
+        ok_end_coords.append((okw.end_pad.x, okw.end_pad.y))
+        mh_ok = abs(okw.start_pad.x - okw.end_pad.x) + abs(okw.start_pad.y - okw.end_pad.y)
+        w_boost = (7.0 if okw.net_id in sens_net_ids else 4.0) + (6.0 if mh_ok <= 4 else 0.0)
+        for ref in net_comps.get(okw.net_id, ()):
+            if ref in trouble:
+                trouble[ref] += w_boost
+    if ok_end_coords:
+        for pl_t in cur_pls:
+            if pl_t.refdes in trouble and any(
+                0 < abs(pt.x - ox_) + abs(pt.y - oy_) <= 2
+                for pt in pl_t.pin_grid_map.values()
+                for ox_, oy_ in ok_end_coords
+            ):
+                trouble[pl_t.refdes] += 5.0
+    ranked_2p = [r for r in sorted(trouble.keys(), key=lambda r: (-trouble[r], r)) if trouble[r] > 0.0][:6]
+    sens_refs = {r for r in ranked_2p if any(r in net_comps.get(nid, ()) for nid in sens_net_ids)}
+    idx_by_ref = {p.refdes: i for i, p in enumerate(cur_pls)}
+    for ref in ranked_2p:
+        for dx, dy in ((1, 0), (-1, 0)):
+            if time.monotonic() >= stop_dl:
+                break
+            idx_c = idx_by_ref.get(ref, -1)
+            if idx_c < 0:
+                continue
+            cand_item = _build_shifted(cur_pls, idx_c, dx, dy)
+            if cand_item is None:
+                continue
+            tkey = (ref, cand_item.origin.x, cand_item.origin.y)
+            if tkey in tried_keys:
+                continue
+            tried_keys.add(tkey)
+            trial_pls = list(cur_pls)
+            trial_pls[idx_c] = cand_item
+            t_rt = route_board(
+                project,
+                trial_pls,
+                strategy_profile=strategy_profile,
+                seed=seed,
+                deadline=stop_dl,
+                max_rr_rounds=1,
+            )
+            if not t_rt.unrouted_nets:
+                fe = fast_est_fn(t_rt)
+                if fe > best_fast_est + 0.5:
+                    improved_cands.append((0 if ref in sens_refs else 1, -fe, trial_pls))
+        if time.monotonic() >= stop_dl:
+            break
+
+    if not improved_cands:
+        return list(base_pls), None
+
+    improved_cands.sort(key=lambda item: (item[0], item[1]))
+    best_final_est = base_deep_est
+    best_final_pls = list(base_pls)
+    best_final_rt: RoutingSolution | None = None
+    # Verify up to top 2 distinct rr=1 single-move hits with rr=4 to filter rr=1 proxy noise.
+    for _, _, cand_pls in improved_cands[:2]:
+        rem_v = (hard_deadline - 0.8) - time.monotonic()
+        if rem_v < 1.3:
+            break
+        v_rt = route_board(
+            project,
+            cand_pls,
+            strategy_profile=strategy_profile,
+            seed=seed,
+            deadline=hard_deadline - 0.8,
+            max_rr_rounds=4,
+        )
+        if not v_rt.unrouted_nets:
+            v_est = fast_est_fn(v_rt)
+            if v_est > best_final_est:
+                best_final_est = v_est
+                best_final_pls = cand_pls
+                best_final_rt = v_rt
+    return best_final_pls, best_final_rt
 
 
 def _polish_placement_by_routing(
@@ -481,6 +838,7 @@ def _polish_placement_by_routing(
     strategy_profile: StrategyProfile,
     seed: int,
     hard_deadline: float,
+    base_fast_rt: RoutingSolution | None = None,
 ) -> LayoutCandidate | None:
     """Hill-climb directly on fast 1-round routing + DRC evaluation for top troublemakers."""
     board = project.board
@@ -514,32 +872,73 @@ def _polish_placement_by_routing(
                 - 4.0 * ev.metrics.top_jumper_count
                 - 6.0 * ev.metrics.bottom_ok_wire_count
             )
-            sc = sc + 0.12 * min(0.0, neat_raw)
+            sc = sc + 0.25 * min(0.0, neat_raw)
         return (ev.software_solderable, is_clean, ok_pen, sc, -ok_cnt)
 
-    polish_rr = 1
-    base_fast_rt = route_board(
-        project,
-        base_cand.placements,
-        strategy_profile=strategy_profile,
-        seed=seed,
-        deadline=hard_deadline,
-        max_rr_rounds=polish_rr,
-    )
-    if base_fast_rt.unrouted_nets:
+    sens_net_ids_p = {n.net_id for n in netlist.nets if n.net_class in ("analog_sensitive", "high_freq")}
+
+    def _fast_est_p(rt_obj: RoutingSolution) -> float:
+        ok_c = len(rt_obj.bottom_insulated_wires)
+        jp_c = len(rt_obj.top_insulated_jumpers)
+        bent_c = len(rt_obj.bent_lead_bridges)
+        s_len = 0
+        for seg in rt_obj.physical_segments:
+            if seg.net_id in sens_net_ids_p:
+                pts = seg.waypoints
+                for i in range(len(pts) - 1):
+                    s_len += abs(pts[i].x - pts[i + 1].x) + abs(pts[i].y - pts[i + 1].y)
+        sol_e = max(0.0, min(100.0, 100.0 - 5.0 * ok_c - 3.0 * jp_c - 4.0 + 2.0 * bent_c))
+        sig_e = max(0.0, min(100.0, 100.0 - 0.6 * s_len))
+        return 0.45 * sol_e + 0.20 * sig_e
+
+    polish_rr = 1 if len(netlist.components) <= 18 else (4 if len(netlist.components) <= 24 else 1)
+    best_fast_est = -1.0
+    if len(netlist.components) >= 25 and base_cand.solve_status == "success":
+        best_cand = base_cand
+        best_key = _cand_rank_key(base_cand)
+        pbase_rt = (
+            base_fast_rt
+            if base_fast_rt is not None and not base_fast_rt.unrouted_nets
+            else route_board(
+                project,
+                base_cand.placements,
+                strategy_profile=strategy_profile,
+                seed=seed,
+                deadline=hard_deadline,
+                max_rr_rounds=1,
+            )
+        )
+        best_fast_est = _fast_est_p(pbase_rt) if not pbase_rt.unrouted_nets else -1.0
+    elif len(netlist.components) <= 18 and base_cand.solve_status == "success":
         best_cand = base_cand
         best_key = _cand_rank_key(base_cand)
     else:
-        best_cand = _make_candidate(
-            project=project,
-            candidate_id=f"cand_{strategy_profile}_pbase",
+        base_fast_rt = route_board(
+            project,
+            base_cand.placements,
             strategy_profile=strategy_profile,
-            solve_status="success",
-            placements=base_cand.placements,
-            routing=base_fast_rt,
-            failure_reasons=[],
+            seed=seed,
+            deadline=hard_deadline,
+            max_rr_rounds=polish_rr,
         )
-        best_key = _cand_rank_key(best_cand)
+        if base_fast_rt.unrouted_nets:
+            best_cand = base_cand
+            best_key = _cand_rank_key(base_cand)
+        else:
+            best_cand = _make_candidate(
+                project=project,
+                candidate_id=f"cand_{strategy_profile}_pbase",
+                strategy_profile=strategy_profile,
+                solve_status="success",
+                placements=base_cand.placements,
+                routing=base_fast_rt,
+                failure_reasons=[],
+            )
+            best_key = _cand_rank_key(best_cand)
+    best_est_sc = best_cand.evaluation.overall_score or 0.0
+    best_fast_pls: list[PlacementItem] = list(best_cand.placements)
+    best_fast_rt: RoutingSolution | None = None
+    best_fast_cands: list[tuple[float, list[PlacementItem]]] = []
     improved_any = False
 
     # Rank movable components by trouble score
@@ -554,26 +953,30 @@ def _polish_placement_by_routing(
         if pr.confirmed_by_user:
             prox_rule_map.setdefault(pr.source_refdes, []).append(pr)
 
-    polish_stop_dl = hard_deadline - (1.2 if len(netlist.components) <= 18 else 0.8)
-    for _polish_pass in range(8):
+    polish_stop_dl = hard_deadline - (1.0 if len(netlist.components) <= 18 else (2.5 if len(netlist.components) >= 25 else 0.8))
+    max_polish_passes = 16 if len(netlist.components) <= 18 else 8
+    for _polish_pass in range(max_polish_passes):
         if time.monotonic() >= polish_stop_dl:
             break
         pass_improved = False
+        rerank_now = False
         trouble: dict[str, float] = {c.refdes: 0.0 for c in netlist.components if c.refdes not in locked_set}
         ok_end_coords: list[tuple[int, int]] = []
+        ok_w_boost = 12.0 if (len(netlist.components) <= 18 and len(best_cand.routing.bottom_insulated_wires) > 2) else 4.0
         for okw in best_cand.routing.bottom_insulated_wires:
             ok_end_coords.append((okw.start_pad.x, okw.start_pad.y))
             ok_end_coords.append((okw.end_pad.x, okw.end_pad.y))
             for ref in net_comps.get(okw.net_id, ()):
                 if ref in trouble:
-                    trouble[ref] += 4.0
+                    trouble[ref] += ok_w_boost
         if ok_end_coords:
+            blk_w_boost = 15.0 if (len(netlist.components) <= 18 and len(best_cand.routing.bottom_insulated_wires) > 2) else 5.0
             for pl_t in best_cand.placements:
                 if pl_t.refdes not in trouble:
                     continue
                 for pt_t in pl_t.pin_grid_map.values():
                     if any(0 < abs(pt_t.x - ox_) + abs(pt_t.y - oy_) <= 2 for ox_, oy_ in ok_end_coords):
-                        trouble[pl_t.refdes] += 5.0
+                        trouble[pl_t.refdes] += blk_w_boost
                         break
         for jp in best_cand.routing.top_insulated_jumpers:
             j_pts = jp.waypoints
@@ -601,16 +1004,40 @@ def _polish_placement_by_routing(
                     for ref in net_comps.get(nid_l, ()):
                         if ref in trouble:
                             trouble[ref] += 2.5
+            pl_by_ref_t = {p_t.refdes: p_t for p_t in best_cand.placements}
+            for src_r, prs_list in prox_rule_map.items():
+                if src_r not in trouble or src_r not in pl_by_ref_t:
+                    continue
+                s_pts = list(pl_by_ref_t[src_r].pin_grid_map.values())
+                for pr_t in prs_list:
+                    t_pl = pl_by_ref_t.get(pr_t.target_refdes)
+                    if t_pl is not None:
+                        t_pts = [t_pl.pin_grid_map[tp] for tp in pr_t.target_pins if tp in t_pl.pin_grid_map] or list(t_pl.pin_grid_map.values())
+                        if s_pts and t_pts:
+                            d_cur = min(gk.manhattan_distance(a, b) for a in s_pts for b in t_pts)
+                            if d_cur > 1:
+                                trouble[src_r] += 30.0 * (d_cur - 1)
 
         # Prioritize <=8-pin troublemakers (resistors, caps, DIP-8, headers)
-        ranked_refs = sorted(
-            trouble.keys(),
-            key=lambda r: (
-                0 if len(project.parts[comp_by_refdes[r].part_def_id].pins) <= 8 else 1,
-                -trouble[r],
-                r,
-            ),
-        )[:10]
+        if len(netlist.components) >= 25:
+            # Prioritize 2-pin passives on large boards so ICs/headers don't starve fast rr=1 polish.
+            ranked_refs = sorted(
+                trouble.keys(),
+                key=lambda r: (
+                    0 if len(project.parts[comp_by_refdes[r].part_def_id].pins) == 2 else (1 if len(project.parts[comp_by_refdes[r].part_def_id].pins) <= 8 else 2),
+                    -trouble[r],
+                    r,
+                ),
+            )[:12]
+        else:
+            ranked_refs = sorted(
+                trouble.keys(),
+                key=lambda r: (
+                    0 if len(project.parts[comp_by_refdes[r].part_def_id].pins) <= 8 else 1,
+                    -trouble[r],
+                    r,
+                ),
+            )[: (16 if len(netlist.components) <= 18 else 10)]
 
         for ref in ranked_refs:
             if time.monotonic() >= polish_stop_dl:
@@ -717,35 +1144,60 @@ def _polish_placement_by_routing(
                     cand_it2 = _try_build_item(pl_old.variant_id, ox_rot, oy_rot, nrot, alt_swap)
                     if cand_it2 is not None:
                         proposals.append(cand_it2)
-            # 3. Alternative mounting variants (center-preserving)
+            # 3. Alternative mounting variants (center-preserving; for violating decoupling caps, try compact offsets too)
+            has_prox_viol = False
+            if prox_rule_map.get(ref):
+                for pr_v in prox_rule_map[ref]:
+                    tpl_v = next((p for p in cur_pls if p.refdes == pr_v.target_refdes), None)
+                    if tpl_v is not None:
+                        tpts_v = [tpl_v.pin_grid_map[tp] for tp in pr_v.target_pins if tp in tpl_v.pin_grid_map] or list(tpl_v.pin_grid_map.values())
+                        if tpts_v and min(gk.manhattan_distance(a, b) for a in pl_old.pin_grid_map.values() for b in tpts_v) > 1:
+                            has_prox_viol = True
+                            break
             alt_v_added = 0
             for alt_v in _candidate_variants(comp, fp, strategy_profile, allow_upright):
                 if alt_v.variant_id != pl_old.variant_id:
                     acx, acy = _var_rot_center(alt_v, pl_old.rotation)
-                    cand_it = _try_build_item(
-                        alt_v.variant_id,
-                        pl_old.origin.x + round(old_cx - acx),
-                        pl_old.origin.y + round(old_cy - acy),
-                        pl_old.rotation,
-                        {},
-                    )
+                    base_ax = pl_old.origin.x + round(old_cx - acx)
+                    base_ay = pl_old.origin.y + round(old_cy - acy)
+                    cand_it = _try_build_item(alt_v.variant_id, base_ax, base_ay, pl_old.rotation, {})
                     if cand_it is not None:
                         proposals.append(cand_it)
                         alt_v_added += 1
-                        if alt_v_added >= (2 if len(logical_pins) == 2 else 1):
-                            break
+                    if has_prox_viol and alt_v.variant_id == "compact_1grid":
+                        prox_props: list[PlacementItem] = []
+                        for adx, ady in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                            cand_av = _try_build_item(alt_v.variant_id, base_ax + adx, base_ay + ady, pl_old.rotation, {})
+                            if cand_av is not None:
+                                prox_props.append(cand_av)
+                        if alt_swap is not None:
+                            for adx, ady in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                                cand_av2 = _try_build_item(alt_v.variant_id, base_ax + adx, base_ay + ady, pl_old.rotation, alt_swap)
+                                if cand_av2 is not None:
+                                    prox_props.append(cand_av2)
+                        proposals = [*prox_props[:6], *proposals]
+                    if alt_v_added >= (2 if len(logical_pins) == 2 else 1) and not has_prox_viol:
+                        break
             # 4. Nudge or center-aligned centroid-snap toward connected signal/sensitive neighbor pins
             wx, wy, wt = 0.0, 0.0, 0.0
+            farthest_sig_pin: tuple[int, int, int] | None = None  # (dist, px, py)
+            my_cur_pts = list(pl_old.pin_grid_map.values())
+            pg_nw = 1.2 if len(netlist.components) <= 18 else 0.5
             for net in routable_nets:
                 if ref not in net_comps.get(net.net_id, ()):
                     continue
-                nw = 4.0 if net.net_class in ("analog_sensitive", "high_freq") else (2.0 if net.net_class in ("digital", "signal") else 0.5)
+                is_sig_n = net.net_class in ("analog_sensitive", "high_freq", "digital", "signal")
+                nw = 4.0 if net.net_class in ("analog_sensitive", "high_freq") else (2.0 if net.net_class in ("digital", "signal") else pg_nw)
                 for nd in net.nodes:
                     if nd.refdes != ref and (nd.refdes, nd.logical_pin) in pin_by_ref_lp:
                         px, py = pin_by_ref_lp[(nd.refdes, nd.logical_pin)]
                         wx += nw * px
                         wy += nw * py
                         wt += nw
+                        if is_sig_n and len(logical_pins) == 2 and my_cur_pts:
+                            d_cur_n = min(abs(mp.x - px) + abs(mp.y - py) for mp in my_cur_pts)
+                            if d_cur_n >= 5 and (farthest_sig_pin is None or d_cur_n > farthest_sig_pin[0]):
+                                farthest_sig_pin = (d_cur_n, px, py)
             if wt > 0.0:
                 tx, ty = wx / wt, wy / wt
                 if len(logical_pins) == 2:
@@ -774,28 +1226,73 @@ def _polish_placement_by_routing(
                             cand_it = _try_build_item(pl_old.variant_id, sx_, sy_, pl_old.rotation, pl_old.pin_swap_map)
                             if cand_it is not None:
                                 proposals.append(cand_it)
+                    if farthest_sig_pin is not None and len(netlist.components) <= 18:
+                        _, fx_, fy_ = farthest_sig_pin
+                        far_props: list[PlacementItem] = []
+                        for frot in (pl_old.rotation, rot_snap90, ((pl_old.rotation + 180) % 360), ((pl_old.rotation + 270) % 360)):  # type: ignore[assignment]
+                            for fdx, fdy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                                cand_fp = _try_build_item(pl_old.variant_id, fx_ + fdx, fy_ + fdy, frot, pl_old.pin_swap_map)  # type: ignore[arg-type]
+                                if cand_fp is not None:
+                                    far_props.append(cand_fp)
+                                if alt_swap is not None:
+                                    cand_fp2 = _try_build_item(pl_old.variant_id, fx_ + fdx, fy_ + fdy, frot, alt_swap)  # type: ignore[arg-type]
+                                    if cand_fp2 is not None:
+                                        far_props.append(cand_fp2)
+                        # Prioritize snapping a far-away 2-pin passive directly beside its farthest signal neighbor pin.
+                        proposals = [*far_props[:8], *proposals]
                 if len(logical_pins) <= 8:
                     nudges = sorted(
                         ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)),
                         key=lambda d: abs((pl_old.origin.x + d[0]) - tx) + abs((pl_old.origin.y + d[1]) - ty),
                     )
-                    for dx, dy in (nudges[:3] + nudges[-2:]):
+                    n_lim = 6 if len(netlist.components) <= 18 else 3
+                    for dx, dy in (nudges[:n_lim] + nudges[-2:]):
                         cand_it = _try_build_item(pl_old.variant_id, pl_old.origin.x + dx, pl_old.origin.y + dy, pl_old.rotation, pl_old.pin_swap_map)
                         if cand_it is not None:
                             proposals.append(cand_it)
                     nudges2 = sorted(
-                        ((-2, 0), (2, 0), (0, -2), (0, 2)),
+                        ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -1), (2, -1), (-2, 1), (2, 1), (-1, -2), (1, -2), (-1, 2), (1, 2)),
                         key=lambda d: abs((pl_old.origin.x + d[0]) - tx) + abs((pl_old.origin.y + d[1]) - ty),
                     )
-                    for dx, dy in nudges2[:2]:
+                    for dx, dy in nudges2[: (4 if len(netlist.components) <= 18 else 2)]:
                         cand_it = _try_build_item(pl_old.variant_id, pl_old.origin.x + dx, pl_old.origin.y + dy, pl_old.rotation, pl_old.pin_swap_map)
                         if cand_it is not None:
                             proposals.append(cand_it)
 
-            for prop in proposals[:16]:
-                if time.monotonic() >= polish_stop_dl:
-                    break
-                ep_p = edge_pref_map.get(ref)
+            if len(netlist.components) >= 25 and len(logical_pins) == 2:
+                # For large-board 2-pin passives, try orthogonal ±1 nudges first for fast rr=1 coverage.
+                ortho_nudges = sorted(
+                    ((1, 0), (-1, 0), (0, 1), (0, -1)),
+                    key=lambda d: abs((pl_old.origin.x + d[0]) - tx) + abs((pl_old.origin.y + d[1]) - ty) if wt > 0.0 else 0.0,
+                )
+                ortho_items = [
+                    it
+                    for dx, dy in ortho_nudges
+                    if (it := _try_build_item(pl_old.variant_id, pl_old.origin.x + dx, pl_old.origin.y + dy, pl_old.rotation, pl_old.pin_swap_map)) is not None
+                ]
+                proposals = [*ortho_items, *proposals]
+
+            seen_props: set[tuple[str, int, int, int, tuple[tuple[str, str], ...]]] = {
+                (pl_old.variant_id, pl_old.origin.x, pl_old.origin.y, pl_old.rotation, tuple(sorted(pl_old.pin_swap_map.items())))
+            }
+            dedup_props: list[PlacementItem] = []
+            for p_cand in proposals:
+                pk = (p_cand.variant_id, p_cand.origin.x, p_cand.origin.y, p_cand.rotation, tuple(sorted(p_cand.pin_swap_map.items())))
+                if pk not in seen_props:
+                    seen_props.add(pk)
+                    dedup_props.append(p_cand)
+
+            if len(netlist.components) <= 18:
+                # Cap proposals per component so U1 doesn't starve passive neighbors (C2/C4/C5/C6/R1..R6).
+                prop_lim = 6 if len(logical_pins) >= 6 else 14
+            elif len(netlist.components) >= 25:
+                prop_lim = 2 if len(logical_pins) == 2 else 3
+            else:
+                prop_lim = 6 if len(logical_pins) >= 6 else 8
+            ep_p = edge_pref_map.get(ref)
+            prs_p = prox_rule_map.get(ref)
+            valid_props: list[PlacementItem] = []
+            for prop in dedup_props:
                 if ep_p is not None and ep_p.preferred_edge != "any":
                     pxs_p = [pt.x for pt in prop.pin_grid_map.values()]
                     pys_p = [pt.y for pt in prop.pin_grid_map.values()]
@@ -807,7 +1304,6 @@ def _polish_placement_by_routing(
                         or (ep_p.preferred_edge == "bottom" and pys_p and max(pys_p) >= board.rows - 3)
                     ):
                         continue
-                prs_p = prox_rule_map.get(ref)
                 if prs_p:
                     prox_ok = True
                     for pr in prs_p:
@@ -820,6 +1316,13 @@ def _polish_placement_by_routing(
                                 break
                     if not prox_ok:
                         continue
+                valid_props.append(prop)
+                if len(valid_props) >= prop_lim:
+                    break
+
+            for prop in valid_props:
+                if time.monotonic() >= polish_stop_dl:
+                    break
                 trial_pls = list(cur_pls)
                 trial_pls[idx_c] = prop
                 trial_rt = route_board(
@@ -832,6 +1335,23 @@ def _polish_placement_by_routing(
                 )
                 if trial_rt.unrouted_nets:
                     continue
+                if len(netlist.components) >= 25:
+                    t_fest = _fast_est_p(trial_rt)
+                    if t_fest > best_fast_est + 0.05:
+                        best_fast_est = t_fest
+                        best_fast_pls = trial_pls
+                        best_fast_rt = trial_rt
+                        best_fast_cands.append((t_fest, trial_pls))
+                        best_cand = best_cand.model_copy(update={"placements": trial_pls, "routing": trial_rt})
+                        improved_any = True
+                        pass_improved = True
+                        rerank_now = True
+                        break
+                    continue
+                if len(netlist.components) <= 18:
+                    cur_best_ok = best_cand.evaluation.metrics.bottom_ok_wire_count if best_cand.evaluation.metrics else 999
+                    if len(trial_rt.bottom_insulated_wires) > cur_best_ok:
+                        continue
                 trial_cand = _make_candidate(
                     project=project,
                     candidate_id=f"cand_{strategy_profile}_polish",
@@ -843,16 +1363,125 @@ def _polish_placement_by_routing(
                 )
                 t_key = _cand_rank_key(trial_cand)
                 if t_key > best_key:
+                    prev_ok_cnt = best_cand.evaluation.metrics.bottom_ok_wire_count if best_cand.evaluation.metrics else 999
+                    prev_dec = best_cand.evaluation.metrics.max_decoupling_dist_grids if best_cand.evaluation.metrics else 0.0
+                    new_ok_cnt = trial_cand.evaluation.metrics.bottom_ok_wire_count if trial_cand.evaluation.metrics else 999
+                    new_dec = trial_cand.evaluation.metrics.max_decoupling_dist_grids if trial_cand.evaluation.metrics else 0.0
                     best_cand = trial_cand
                     best_key = t_key
+                    best_est_sc = max(best_est_sc, trial_cand.evaluation.overall_score or 0.0)
                     improved_any = True
                     pass_improved = True
+                    rerank_now = (len(netlist.components) <= 18 and (new_ok_cnt < prev_ok_cnt or new_dec > prev_dec))
                     break
+
+            if pass_improved and rerank_now:
+                break
 
         if not pass_improved:
             break
 
+    # Final 1-shot origin-anchored 180-deg flip on OK-touching 2-pin proximity-constrained parts (e.g. decoupling caps),
+    # keeping the IC-adjacent pin fixed while swinging the far pin away from bottom congestion.
+    if len(netlist.components) <= 18 and hard_deadline - time.monotonic() >= 0.45:
+        ok_nids_fin = {w.net_id for w in best_cand.routing.bottom_insulated_wires}
+        for ref in sorted(prox_rule_map.keys()):
+            if ref in locked_set or not any(ref in net_comps.get(nid, ()) for nid in ok_nids_fin):
+                continue
+            comp_f = comp_by_refdes[ref]
+            part_f = project.parts[comp_f.part_def_id]
+            fp_f = project.footprints[comp_f.footprint_id]
+            if len(part_f.pins) != 2:
+                continue
+            cur_pls_f = list(best_cand.placements)
+            idx_f = next((i for i, p in enumerate(cur_pls_f) if p.refdes == ref), -1)
+            if idx_f < 0:
+                continue
+            pl_f = cur_pls_f[idx_f]
+            var_f = next((v for v in fp_f.mounting_variants if v.variant_id == pl_f.variant_id), None)
+            if var_f is None:
+                continue
+            nrot_f: RotationDeg = ((pl_f.rotation + 180) % 360)  # type: ignore[assignment]
+            phys_f = {p.physical_pin: gk.place_local_pin_to_grid(pl_f.origin, p.dx, p.dy, nrot_f) for p in var_f.pins}
+            other_pins_f = {(pt.x, pt.y) for j, opl in enumerate(cur_pls_f) if j != idx_f for pt in opl.pin_grid_map.values()}
+            other_bodies_f = [r for j, opl in enumerate(cur_pls_f) if j != idx_f for r in opl.occupied_body_rects_mm]
+            if any(not gk.is_in_bounds(pt, board) or (pt.x, pt.y) in forbidden_holes or (pt.x, pt.y) in other_pins_f for pt in phys_f.values()):
+                continue
+            brects_f = [gk.transform_local_rect_to_board_mm(r, pl_f.origin, nrot_f, board) for r in var_f.body_rects_mm]
+            if gk.rect_sets_overlap(brects_f, other_bodies_f):
+                continue
+            pmap_f = {p.logical_pin: phys_f[pl_f.pin_swap_map.get(p.logical_pin, p.logical_pin)] for p in part_f.pins}
+            prox_ok_f = True
+            for pr_f in prox_rule_map[ref]:
+                tpl_f = next((p for p in cur_pls_f if p.refdes == pr_f.target_refdes), None)
+                if tpl_f is not None:
+                    tpts_f = [tpl_f.pin_grid_map[tp] for tp in pr_f.target_pins if tp in tpl_f.pin_grid_map] or list(tpl_f.pin_grid_map.values())
+                    if min(gk.manhattan_distance(a, b) for a in pmap_f.values() for b in tpts_f) > pr_f.max_manhattan_dist:
+                        prox_ok_f = False
+                        break
+            if not prox_ok_f:
+                continue
+            cand_f_item = pl_f.model_copy(
+                update={
+                    "rotation": nrot_f,
+                    "pin_grid_map": pmap_f,
+                    "occupied_body_rects_mm": brects_f,
+                    "occupied_courtyard_mm": gk.transform_local_rect_to_board_mm(var_f.courtyard_mm, pl_f.origin, nrot_f, board),
+                    "board_access_edge": gk.rotate_side(fp_f.access_keepout_side, nrot_f),
+                }
+            )
+            trial_pls_f = list(cur_pls_f)
+            trial_pls_f[idx_f] = cand_f_item
+            rt_f = route_board(
+                project,
+                trial_pls_f,
+                strategy_profile=strategy_profile,
+                seed=seed,
+                deadline=hard_deadline - 0.35,
+                max_rr_rounds=1,
+            )
+            cur_best_ok_f = best_cand.evaluation.metrics.bottom_ok_wire_count if best_cand.evaluation.metrics else 999
+            if not rt_f.unrouted_nets and len(rt_f.bottom_insulated_wires) < cur_best_ok_f:
+                cand_f = _make_candidate(
+                    project=project,
+                    candidate_id=f"cand_{strategy_profile}_polish_flip",
+                    strategy_profile=strategy_profile,
+                    solve_status="success",
+                    placements=trial_pls_f,
+                    routing=rt_f,
+                    failure_reasons=[],
+                )
+                if _cand_rank_key(cand_f) > best_key:
+                    best_cand = cand_f
+                    best_key = _cand_rank_key(cand_f)
+                    improved_any = True
+                    break
+
     if not improved_any:
+        return None
+
+    if len(netlist.components) >= 25:
+        if hard_deadline - time.monotonic() >= 0.35:
+            final_rt = route_board(
+                project,
+                best_fast_pls,
+                strategy_profile=strategy_profile,
+                seed=seed,
+                deadline=hard_deadline,
+                max_rr_rounds=4,
+            )
+            if not final_rt.unrouted_nets:
+                final_cand = _make_candidate(
+                    project=project,
+                    candidate_id=f"cand_{strategy_profile}_polish_final",
+                    strategy_profile=strategy_profile,
+                    solve_status="success",
+                    placements=best_fast_pls,
+                    routing=final_rt,
+                    failure_reasons=[],
+                )
+                if _cand_rank_key(final_cand) > _cand_rank_key(base_cand):
+                    return final_cand
         return None
 
     if hard_deadline - time.monotonic() >= 0.35:

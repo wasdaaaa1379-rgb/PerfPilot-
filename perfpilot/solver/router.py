@@ -372,6 +372,10 @@ def _astar_unified_2layer(
                 risk_cnt_map[k1] = 0
                 heapq.heappush(heap, (g1 + 1.25 * h_list[sy][sx], g1, sx, sy, 1, -1, 1, 0, 0))
 
+    parity_pen = 12.0 if rows * cols <= 500 else (15.0 if rows * cols > 1000 else 8.0)
+    last_esc_pen = 18.0 if rows * cols <= 500 else (22.0 if rows * cols > 1000 else 14.0)
+    one_esc_pen = 3.5 if rows * cols <= 500 else (4.0 if rows * cols > 1000 else 3.0)
+
     pops = 0
     while heap and pops < max_pops:
         pops += 1
@@ -451,7 +455,7 @@ def _astar_unified_2layer(
                             if side_guard_list is not None:
                                 step_cost += side_guard_list[ny_][nx_]
                             if pin_parity_guard is not None and (nx_, ny_) in pin_parity_guard.get((x, y), ()):
-                                step_cost += 8.0
+                                step_cost += parity_pen
                         if d2_threat_at is not None and cur_esc_mask is not None:
                             for p_id, p_net, kill_bits in d2_threat_at[ny_][nx_]:
                                 if p_net == net_idx:
@@ -461,10 +465,10 @@ def _astar_unified_2layer(
                                     continue
                                 rem_m = cur_m & ~kill_bits
                                 if rem_m == 0:
-                                    step_cost += 14.0
+                                    step_cost += last_esc_pen
                                 elif rem_m != cur_m:
                                     if (rem_m & (rem_m - 1)) == 0:
-                                        step_cost += 3.0
+                                        step_cost += one_esc_pen
                                     else:
                                         step_cost += 0.2
                         if halo_list is not None:
@@ -489,7 +493,7 @@ def _astar_unified_2layer(
                         if side_guard_list is not None:
                             step_cost += side_guard_list[y][x]
                         if pin_parity_guard is not None and (x, y) in pin_parity_guard.get((nx_, ny_), ()):
-                            step_cost += 8.0
+                            step_cost += parity_pen
                     if att_list[ny_][nx_] >= 2:
                         step_cost += att2_pen
 
@@ -664,6 +668,10 @@ def _astar_bottom_bare_multi(
             risk_cnt_map[key] = 0
             heapq.heappush(heap, (g0 + h_list[sy][sx], g0, 0, sx, sy, -1))
 
+    parity_pen = 12.0 if rows * cols <= 500 else (15.0 if rows * cols > 1000 else 8.0)
+    last_esc_pen = 18.0 if rows * cols <= 500 else (22.0 if rows * cols > 1000 else 14.0)
+    one_esc_pen = 3.5 if rows * cols <= 500 else (4.0 if rows * cols > 1000 else 3.0)
+
     pops = 0
     while heap:
         pops += 1
@@ -707,7 +715,7 @@ def _astar_bottom_bare_multi(
                         if side_guard_list is not None:
                             step_cost += side_guard_list[ny_][nx_]
                         if pin_parity_guard is not None and (nx_, ny_) in pin_parity_guard.get((x, y), ()):
-                            step_cost += 8.0
+                            step_cost += parity_pen
                     if d2_threat_at is not None and cur_esc_mask is not None:
                         for p_id, p_net, kill_bits in d2_threat_at[ny_][nx_]:
                             if p_net == net_idx:
@@ -717,10 +725,10 @@ def _astar_bottom_bare_multi(
                                 continue
                             rem_m = cur_m & ~kill_bits
                             if rem_m == 0:
-                                step_cost += 14.0
+                                step_cost += last_esc_pen
                             elif rem_m != cur_m:
                                 if (rem_m & (rem_m - 1)) == 0:
-                                    step_cost += 3.0
+                                    step_cost += one_esc_pen
                                 else:
                                     step_cost += 0.2
                     if halo_list is not None:
@@ -745,7 +753,7 @@ def _astar_bottom_bare_multi(
                     if side_guard_list is not None:
                         step_cost += side_guard_list[y][x]
                     if pin_parity_guard is not None and (x, y) in pin_parity_guard.get((nx_, ny_), ()):
-                        step_cost += 8.0
+                        step_cost += parity_pen
                 tgt_att = att_list[ny_][nx_]
                 if tgt_att >= 2:
                     step_cost += att2_pen
@@ -785,6 +793,7 @@ def _find_jumper_entry_holes(
     cur_esc_mask: list[int] | None = None,
     pin_side_guard: np.ndarray | None = None,
     pin_parity_guard: dict[tuple[int, int], set[tuple[int, int]]] | None = None,
+    max_blocked_depth: int = 10,
 ) -> list[tuple[tuple[int, int], list[tuple[int, int]], float]]:
     """Find candidate empty through-holes within 0~2 grids of elig_pads for TopInsulatedJumper."""
     best_by_hole: dict[tuple[int, int], tuple[list[tuple[int, int]], float]] = {}
@@ -848,7 +857,7 @@ def _find_jumper_entry_holes(
         while q:
             cx, cy, path, cur_c = q.popleft()
             depth = len(path) - 1
-            max_d_here = 10 if bool(top_hole_blocked_grid[cy, cx]) else 3
+            max_d_here = max_blocked_depth if bool(top_hole_blocked_grid[cy, cx]) else 3
             if depth >= max_d_here:
                 continue
             for dx, dy in _DIRS:
@@ -1109,7 +1118,7 @@ def _astar_ok_wire_multi(
             step_cost = 1.0 + (0.3 if (d_prev != -1 and d_prev != d_idx) else 0.0)
             if (nx_, ny_) not in targets:
                 if cnt > 0:
-                    step_cost += 45.0 * cnt
+                    step_cost += 4.0 * cnt
                 pnet = int(pin_net_grid[ny_, nx_])
                 if pnet >= 0 and pnet != net_idx:
                     step_cost += 20.0
@@ -1535,8 +1544,9 @@ def route_board(
     bridge_penalty = 24.0 if strategy_profile == "easy_solder" else 14.0
     bend_penalty = 0.8 if strategy_profile == "easy_solder" else 0.5
     att2_pen = 40.0 if len(base_routable_nets) <= 8 else 3.0
-    is_small_netlist = len(base_routable_nets) <= 14
-    top_entry_cost = 24.0 if is_small_netlist else 18.0
+    is_small_netlist = len(base_routable_nets) <= 14 and rows * cols <= 500
+    is_med_small_netlist = 9 <= len(base_routable_nets) <= 14 and rows * cols <= 500
+    top_entry_cost = 22.0 if is_med_small_netlist else (24.0 if is_small_netlist else 18.0)
     _dist2_halo_offsets = ((2, 0), (-2, 0), (0, 2), (0, -2), (1, 1), (1, -1), (-1, 1), (-1, -1))
     bendable_pin_set = {
         xy
@@ -2047,11 +2057,18 @@ def route_board(
                     continue
 
                 min_h = min(abs(sx - tx) + abs(sy - ty) for sx, sy in elig_sources for tx, ty in elig_targets)
-                if rows * cols > 600:
+                if rows * cols > 1000:
                     if net.net_class == "analog_sensitive":
-                        step1a_cap = min_h + 10
+                        step1a_cap = min_h + 8
                     elif net.net_class == "high_freq":
-                        step1a_cap = min_h + 10 if len(terminals) == 2 else min_h + 16
+                        step1a_cap = min_h + 8 if len(terminals) == 2 else min_h + 12
+                    elif net.net_class in ("power", "ground"):
+                        step1a_cap = min_h + 70
+                    else:
+                        step1a_cap = min_h + 32
+                elif rows * cols > 600:
+                    if net.net_class in ("analog_sensitive", "high_freq"):
+                        step1a_cap = min_h + 14
                     elif net.net_class in ("power", "ground"):
                         step1a_cap = min_h + 70
                     else:
@@ -2062,9 +2079,9 @@ def route_board(
                     elif net.net_class in ("digital", "signal"):
                         step1a_cap = min_h + (24 if rows * cols >= 500 else 14)
                     elif len(terminals) <= 4:
-                        step1a_cap = min_h + 16
+                        step1a_cap = min_h + (14 if is_med_small_netlist else 16)
                     else:
-                        step1a_cap = min_h + 24
+                        step1a_cap = min_h + (14 if is_med_small_netlist else 24)
 
                 bare_res = _astar_bottom_bare_multi(
                     elig_sources,
@@ -2173,11 +2190,18 @@ def route_board(
 
                 # Post-merge zero-risk bare retry if prior Phase 2 bridges added new pads
                 if merged_in_phase2 and src_can_hop and tgt_can_hop:
-                    if rows * cols > 600:
+                    if rows * cols > 1000:
                         if net.net_class == "analog_sensitive":
                             p2_cap = min_h + 12
                         elif net.net_class == "high_freq":
                             p2_cap = min_h + 12 if len(terminals) == 2 else min_h + 18
+                        elif net.net_class in ("power", "ground"):
+                            p2_cap = min_h + 70
+                        else:
+                            p2_cap = min_h + 32
+                    elif rows * cols > 600:
+                        if net.net_class in ("analog_sensitive", "high_freq"):
+                            p2_cap = min_h + 20
                         elif net.net_class in ("power", "ground"):
                             p2_cap = min_h + 70
                         else:
@@ -2188,9 +2212,9 @@ def route_board(
                         elif net.net_class in ("digital", "signal"):
                             p2_cap = min_h + 16
                         elif len(terminals) <= 4:
-                            p2_cap = min_h + 18
+                            p2_cap = min_h + (14 if is_med_small_netlist else 18)
                         else:
-                            p2_cap = min_h + 26
+                            p2_cap = min_h + (12 if is_med_small_netlist else 26)
                     bare_p2 = _astar_bottom_bare_multi(
                         elig_sources,
                         elig_targets,
@@ -2221,7 +2245,10 @@ def route_board(
 
                 # Step 1b: Bounded 2-layer zero-risk hop A* (bare + <=18/26 grid top_insulated bridge)
                 if u_res is None and allow_top and src_can_hop and tgt_can_hop:
+                    is_sens_here = net.net_class in ("analog_sensitive", "high_freq")
                     pg_top_cost = 26.0 if (rows * cols > 600 and net.net_class in ("power", "ground")) else top_entry_cost
+                    m_top_st = (min(18, min_h + 10) if (rows * cols > 1000 and is_sens_here) else (26 if rows * cols > 600 else 18))
+                    m_tot_st = (min_h + 16) if (rows * cols > 1000 and is_sens_here) else None
                     u_res = _astar_unified_2layer(
                         elig_sources,
                         elig_targets,
@@ -2251,7 +2278,7 @@ def route_board(
                         allow_top=True,
                         allow_bridge_risk=False,
                         max_pops=hop_pops,
-                        max_top_steps=26 if (rows * cols > 600) else 18,
+                        max_top_steps=m_top_st,
                         pin_side_guard=pin_side_guard,
                         pin_diag_guard=pin_diag_guard,
                         unrouted_halo=unrouted_halo,
@@ -2260,11 +2287,14 @@ def route_board(
                         att2_pen=att2_pen,
                         deadline=deadline,
                         corner_esc_cells=corner_esc_cells, routed_nets=routed_net_idxs,
+                        max_total_steps=m_tot_st,
                         d2_threat_at=d2_threat_at, cur_esc_mask=cur_esc_mask,
                     )
 
                 # Step 1c: Dedicated TopInsulatedJumper with 0~3 grid empty-hole stubs
                 if u_res is None and allow_top and src_can_hop and tgt_can_hop:
+                    is_sens_1c = net.net_class in ("analog_sensitive", "high_freq")
+                    mbd_1c = 7 if (rows * cols > 1000 and is_sens_1c) else 10
                     src_entries = _find_jumper_entry_holes(
                         elig_sources,
                         n_idx,
@@ -2285,6 +2315,7 @@ def route_board(
                         corner_esc_cells=corner_esc_cells, routed_nets=routed_net_idxs,
                         d2_threat_at=d2_threat_at, cur_esc_mask=cur_esc_mask,
                         pin_side_guard=pin_side_guard, pin_parity_guard=pin_parity_guard,
+                        max_blocked_depth=mbd_1c,
                     )
                     dst_entries = _find_jumper_entry_holes(
                         list(elig_targets),
@@ -2306,6 +2337,7 @@ def route_board(
                         corner_esc_cells=corner_esc_cells, routed_nets=routed_net_idxs,
                         d2_threat_at=d2_threat_at, cur_esc_mask=cur_esc_mask,
                         pin_side_guard=pin_side_guard, pin_parity_guard=pin_parity_guard,
+                        max_blocked_depth=mbd_1c,
                     )
                     if src_entries and dst_entries:
                         jp_res = _astar_top_jumper_multi(
@@ -2321,7 +2353,7 @@ def route_board(
                             board,
                             craft.max_stacked_insulated_wires,
                             craft.max_top_wire_stack_height_mm,
-                            max_path_steps=min_h + 24,
+                            max_path_steps=min_h + (10 if (rows * cols > 1000 and is_sens_1c) else 24),
                             deadline=deadline,
                         )
                         if jp_res is not None:
@@ -2546,11 +2578,20 @@ def route_board(
             + 0.25 * sensitive_len
             + 0.35 * total_bends
         )
+        grad_w = 0.02 if len(base_routable_nets) > 22 else 0.20
+        if len(base_routable_nets) > 22:
+            raw_grad = (
+                5.0 * len(bottom_ok_wires)
+                + 3.0 * len(top_jumpers)
+                + 12.0 * total_bridge_risks
+                - 1.8 * est_bent
+                + 0.45 * sensitive_len
+            )
         proxy_cost = (
             len(unrouted_nets) * 10000.0
             + 15.0 * ok_over
             - (0.45 * sold_sc + 0.20 * sig_sc + 0.25 * neat_sc + 0.10 * comp_sc)
-            + 0.20 * raw_grad
+            + grad_w * raw_grad
         )
         return (
             bare_traces,
@@ -2567,6 +2608,8 @@ def route_board(
     # Rip-up & Reroute (R&R) loop
     best_result = None
     best_proxy = float("inf")
+    alt_result = None
+    best_alt_key: tuple[int, int, int, float] = (10**9, 10**9, 10**9, float("inf"))
     cur_nets = list(base_routable_nets)
 
     for rr in range(max(1, max_rr_rounds)):
@@ -2591,13 +2634,24 @@ def route_board(
             best_proxy = proxy_cost
             best_result = res
 
+        if not unrouted_nets:
+            alt_k = (
+                len(bottom_ok_wires) if len(base_routable_nets) <= 22 else (len(bottom_ok_wires) * 5 + len(top_jumpers) * 3),
+                len(bottom_ok_wires),
+                len(top_jumpers),
+                proxy_cost,
+            )
+            if alt_k < best_alt_key:
+                best_alt_key = alt_k
+                alt_result = res
+
         if not unrouted_nets and not bottom_ok_wires and not top_jumpers and bridge_risks == 0:
             break
 
         # PathFinder congestion escalation
         # For <=22 nets (T2/T3), skip on rr==0 so rr==1 is a clean power-first baseline.
         # For >22 nets (T4), start escalating on rr==0 so rr==1 tackles troubled signals.
-        if rr >= 1:
+        if rr >= 1 or len(base_routable_nets) > 22:
             ok_end_pts = [
                 p
                 for okw in bottom_ok_wires
@@ -2670,6 +2724,8 @@ def route_board(
                 cur_nets = sorted(base_routable_nets, key=_span_key)
         else:
             if rr == 0:
+                cur_nets = _troubled_sig_first_order()
+            elif rr == 1:
                 short_sig = [
                     n for n in base_routable_nets
                     if n.net_class not in ("power", "ground") and len(net_terminals.get(n.net_id, [])) <= 2
@@ -2683,10 +2739,22 @@ def route_board(
                     key=lambda n: (0 if n.net_class == "ground" else 1, -len(net_terminals.get(n.net_id, [])), n.net_id),
                 )
                 cur_nets = short_sig + pwr_ord + long_sig
-            elif rr == 1:
-                cur_nets = _pwr_first_order(troubled_front=False)
             elif rr == 2:
-                cur_nets = _troubled_sig_first_order()
+                cur_nets = _pwr_first_order(troubled_front=True)
+            elif rr == 3:
+                sens_ord = sorted(
+                    [n for n in base_routable_nets if n.net_class in ("analog_sensitive", "high_freq")],
+                    key=_span_key,
+                )
+                pwr_ord2 = sorted(
+                    [n for n in base_routable_nets if n.net_class in ("power", "ground")],
+                    key=lambda n: (0 if n.net_class == "ground" else 1, -len(net_terminals.get(n.net_id, [])), n.net_id),
+                )
+                rest_ord = [
+                    n for n in base_routable_nets
+                    if n.net_class not in ("analog_sensitive", "high_freq", "power", "ground")
+                ]
+                cur_nets = sens_ord + pwr_ord2 + rest_ord
             else:
                 cur_nets = sorted(base_routable_nets, key=_span_key)
 
@@ -2946,7 +3014,16 @@ def route_board(
             if elig_a and elig_b:
                 min_h = min(abs(ax - bx) + abs(ay - by) for ax, ay in elig_a for bx, by in elig_b)
                 is_pg_b = p_net_by_id[nid].net_class in ("power", "ground")
-                b_cap = min_h + (55 if (rows * cols > 600 and is_pg_b) else (18 if rows * cols > 600 else 12))
+                is_sens_b = p_net_by_id[nid].net_class in ("analog_sensitive", "high_freq")
+                b_cap = (
+                    min_h + 6
+                    if (rows * cols > 1000 and is_sens_b)
+                    else (
+                        min_h + 8
+                        if is_med_small_netlist
+                        else (min_h + (55 if (rows * cols > 600 and is_pg_b) else (18 if rows * cols > 600 else 12)))
+                    )
+                )
                 bare_up = _astar_bottom_bare_multi(
                     elig_a,
                     elig_b,
@@ -2988,6 +3065,8 @@ def route_board(
             else:
                 swapped_jp = False
                 if full_polish and elig_a and elig_b:
+                    jbx0, jbx1 = min(h1_xy[0], h2_xy[0]) - 1, max(h1_xy[0], h2_xy[0]) + 1
+                    jby0, jby1 = min(h1_xy[1], h2_xy[1]) - 1, max(h1_xy[1], h2_xy[1]) + 1
                     blockers_jp: list[tuple[BottomBareTrace, list[tuple[int, int]], set[tuple[int, int]]]] = []
                     for tr_b in bare_traces:
                         if tr_b.net_id == nid:
@@ -2996,6 +3075,7 @@ def route_board(
                         if any(
                             abs(px - h1_xy[0]) + abs(py - h1_xy[1]) <= 3
                             or abs(px - h2_xy[0]) + abs(py - h2_xy[1]) <= 3
+                            or (jbx0 <= px <= jbx1 and jby0 <= py <= jby1)
                             for px, py in pts_exp
                         ):
                             b_comps_jp = _split_net_components(tr_b.net_id, {tr_b.trace_id}, set(), set())
@@ -3004,7 +3084,7 @@ def route_board(
                                 e_bb = {p for p in b_comps_jp[1] if int(p_att[p[1], p[0]]) < max_att}
                                 if e_ba and e_bb:
                                     blockers_jp.append((tr_b, e_ba, e_bb))
-                                    if len(blockers_jp) >= 6:
+                                    if len(blockers_jp) >= (12 if rows * cols > 1000 else 8):
                                         break
                     for tr_b, e_ba, e_bb in blockers_jp:
                         if deadline is not None and time.monotonic() >= deadline:
@@ -3065,7 +3145,7 @@ def route_board(
                                 bridge_penalty=24.0,
                                 bend_penalty=1.5,
                                 allow_bridge_risk=False,
-                                max_path_steps=old_b_len + 12,
+                                max_path_steps=old_b_len + (45 if (rows * cols > 600 and p_net_by_id[tr_b.net_id].net_class in ("power", "ground")) else 16),
                                 att2_pen=att2_pen,
                                 deadline=deadline,
                             )
@@ -3204,9 +3284,17 @@ def route_board(
             nonlocal p_seq
             if not elig_a or not elig_b:
                 return None
+            if len(elig_a) > len(elig_b):
+                elig_a, elig_b = list(elig_b), set(elig_a)
             ni = net_idx_by_id[nid]
             min_h = min(abs(ax - bx) + abs(ay - by) for ax, ay in elig_a for bx, by in elig_b)
             is_pg_c = p_net_by_id[nid].net_class in ("power", "ground")
+            is_sens_c = p_net_by_id[nid].net_class in ("analog_sensitive", "high_freq")
+            c_step_cap = (
+                min_h + 10
+                if (rows * cols > 1000 and is_sens_c)
+                else (min_h + 55 if (rows * cols > 600 and is_pg_c) else (min_h + (24 if rows * cols > 600 else 14)))
+            )
             b_res = _astar_bottom_bare_multi(
                 elig_a,
                 elig_b,
@@ -3222,7 +3310,7 @@ def route_board(
                 bridge_penalty=24.0,
                 bend_penalty=1.4,
                 allow_bridge_risk=False,
-                max_path_steps=min_h + (55 if (rows * cols > 600 and is_pg_c) else (24 if rows * cols > 600 else 14)),
+                max_path_steps=c_step_cap,
                 att2_pen=att2_pen,
                 deadline=deadline,
             )
@@ -3275,10 +3363,11 @@ def route_board(
                     allow_top=True,
                     allow_bridge_risk=False,
                     max_pops=4000,
-                    max_top_steps=20,
+                    max_top_steps=(min(16, min_h + 8) if (rows * cols > 1000 and is_sens_c) else 20),
                     top_entry_cost=6.0,
                     att2_pen=att2_pen,
                     deadline=deadline,
+                    max_total_steps=(min_h + 12) if (rows * cols > 1000 and is_sens_c) else None,
                 )
                 if u2 is not None and (u2[2] is not None or u2[3] is not None):
                     new_trs2: list[BottomBareTrace] = []
@@ -3317,6 +3406,7 @@ def route_board(
                         )
                     return new_trs2, new_jp2
             if allow_top_here:
+                mbd_pc = 7 if (rows * cols > 1000 and is_sens_c) else 10
                 src_e = _find_jumper_entry_holes(
                     elig_a,
                     ni,
@@ -3337,6 +3427,7 @@ def route_board(
                     corner_esc_cells=None,
                     pin_side_guard=pin_side_guard,
                     pin_parity_guard=pin_parity_guard,
+                    max_blocked_depth=mbd_pc,
                 )
                 dst_e = _find_jumper_entry_holes(
                     list(elig_b),
@@ -3358,6 +3449,7 @@ def route_board(
                     corner_esc_cells=None,
                     pin_side_guard=pin_side_guard,
                     pin_parity_guard=pin_parity_guard,
+                    max_blocked_depth=mbd_pc,
                 )
                 if src_e and dst_e:
                     jp_r = _astar_top_jumper_multi(
@@ -3373,7 +3465,7 @@ def route_board(
                         board,
                         craft.max_stacked_insulated_wires,
                         craft.max_top_wire_stack_height_mm,
-                        max_path_steps=min_h + 24,
+                        max_path_steps=min_h + (10 if (rows * cols > 1000 and is_sens_c) else 24),
                         max_pops=3000,
                         deadline=deadline,
                     )
@@ -3527,7 +3619,7 @@ def route_board(
 
                 blocker_cands.sort(key=lambda item: (item[0], item[1], item[2]))
                 swapped = False
-                for _, _, _, tr_b, e_ba, e_bb in blocker_cands[:8]:
+                for _, _, min_end_d_b, tr_b, e_ba, e_bb in blocker_cands[: (12 if rows * cols > 1000 else 8)]:
                     if deadline is not None and time.monotonic() >= deadline:
                         break
                     _p_rem_bare(tr_b)
@@ -3547,9 +3639,13 @@ def route_board(
                         )
                         re_trs: list[BottomBareTrace] = []
                         re_jp: TopInsulatedJumper | None = None
+                        if len(e_ba) > len(e_bb):
+                            e_ba_s, e_bb_s = list(e_bb), set(e_ba)
+                        else:
+                            e_ba_s, e_bb_s = e_ba, e_bb
                         re_b = _astar_bottom_bare_multi(
-                            e_ba,
-                            e_bb,
+                            e_ba_s,
+                            e_bb_s,
                             net_idx_by_id[tr_b.net_id],
                             rows,
                             cols,
@@ -3562,7 +3658,7 @@ def route_board(
                             bridge_penalty=24.0,
                             bend_penalty=1.5,
                             allow_bridge_risk=False,
-                            max_path_steps=old_b_len + 16,
+                            max_path_steps=old_b_len + (45 if (rows * cols > 600 and p_net_by_id[tr_b.net_id].net_class in ("power", "ground")) else 16),
                             att2_pen=att2_pen,
                             deadline=deadline,
                         )
@@ -3581,16 +3677,13 @@ def route_board(
                                     is_power_trunk=tr_b.is_power_trunk,
                                 )
                             ]
-                        elif add_jp is None:
+                        elif add_jp is None or (
+                            500 < rows * cols <= 1000
+                            and min_end_d_b <= 2
+                            and len(bottom_ok_wires) > 4
+                        ):
                             rule_b = net_rules.get(tr_b.net_id)
-                            has_bend_end = (
-                                (tr_b.start_pad.x, tr_b.start_pad.y) in bendable_pin_set
-                                or (tr_b.end_pad.x, tr_b.end_pad.y) in bendable_pin_set
-                            )
-                            if (
-                                (len(base_routable_nets) <= 22 or not has_bend_end)
-                                and not (rule_b and rule_b.forbid_top_jumper)
-                            ):
+                            if not (rule_b and rule_b.forbid_top_jumper):
                                 up_re = _try_route_pair_clean(tr_b.net_id, e_ba, e_bb, allow_top_here=True, allow_2layer=True)
                                 if up_re is not None:
                                     re_trs, re_jp = up_re
@@ -3615,6 +3708,61 @@ def route_board(
                             pc_upgraded = True
                             break
 
+                        # Stub+jumper pair reroute: if blocker is a short stub feeding a top jumper,
+                        # rip both so the blocker net can relocate its jumper entry hole away from okw.
+                        if rows * cols > 1000 and old_b_len <= 4 and not (net_rules.get(tr_b.net_id) and net_rules[tr_b.net_id].forbid_top_jumper):
+                            tr_ends = {
+                                (tr_b.start_pad.x, tr_b.start_pad.y),
+                                (tr_b.end_pad.x, tr_b.end_pad.y),
+                            }
+                            jp_b_cands = [
+                                jb for jb in top_jumpers
+                                if jb.net_id == tr_b.net_id
+                                and (
+                                    (jb.start_hole.x, jb.start_hole.y) in tr_ends
+                                    or (jb.end_hole.x, jb.end_hole.y) in tr_ends
+                                )
+                            ]
+                            for jp_b in jp_b_cands[:2]:
+                                j_comps = _split_net_components(tr_b.net_id, {tr_b.trace_id}, {jp_b.jumper_id}, set())
+                                if len(j_comps) != 2:
+                                    continue
+                                e_ja = [p for p in j_comps[0] if int(p_att[p[1], p[0]]) < max_att]
+                                e_jb = {p for p in j_comps[1] if int(p_att[p[1], p[0]]) < max_att}
+                                if not e_ja or not e_jb:
+                                    continue
+                                _p_rem_jp(jp_b)
+                                p_top_segs = [s for s in _rebuild_top_segs() if s.source_routing_id != jp_b.jumper_id]
+                                if add_jp is not None:
+                                    p_top_segs.append(_make_dummy_top_segment(add_jp.jumper_id, add_jp.net_id, add_jp.waypoints))
+                                up_j = _try_route_pair_clean(tr_b.net_id, e_ja, e_jb, allow_top_here=True, allow_2layer=True)
+                                if up_j is not None and (add_jp is None or up_j[1] is None):
+                                    j_trs, j_jp = up_j
+                                    for t_j in j_trs:
+                                        _p_add_bare(t_j)
+                                    if j_jp is not None:
+                                        _p_add_jp(j_jp)
+                                    bare_traces = [x for x in bare_traces if x.trace_id != tr_b.trace_id]
+                                    bare_traces.extend(add_trs)
+                                    bare_traces.extend(j_trs)
+                                    top_jumpers = [x for x in top_jumpers if x.jumper_id != jp_b.jumper_id]
+                                    if add_jp is not None:
+                                        top_jumpers.append(add_jp)
+                                    if j_jp is not None:
+                                        top_jumpers.append(j_jp)
+                                    p_top_segs = _rebuild_top_segs()
+                                    bottom_ok_wires = [w for w in bottom_ok_wires if w.wire_id != okw.wire_id]
+                                    p_ok_segs = _rebuild_ok_segs()
+                                    swapped = True
+                                    pc_upgraded = True
+                                    break
+                                _p_add_jp(jp_b)
+                                p_top_segs = _rebuild_top_segs()
+                                if add_jp is not None:
+                                    p_top_segs.append(_make_dummy_top_segment(add_jp.jumper_id, add_jp.net_id, add_jp.waypoints))
+                            if swapped:
+                                break
+
                         if add_jp is not None:
                             _p_rem_jp(add_jp)
                             p_top_segs = _rebuild_top_segs()
@@ -3625,12 +3773,14 @@ def route_board(
                 # Step C3: 2-Blocker Swap if single-blocker swap failed
                 if not swapped and full_polish and len(blocker_cands) >= 2:
                     pairs_tried = 0
-                    for i_b1 in range(min(5, len(blocker_cands))):
+                    c3_lim = 7 if rows * cols > 1000 else 5
+                    c3_max_pairs = 8 if rows * cols > 1000 else 4
+                    for i_b1 in range(min(c3_lim, len(blocker_cands))):
                         if swapped or (deadline is not None and time.monotonic() >= deadline):
                             break
                         tr_b1 = blocker_cands[i_b1][3]
-                        for i_b2 in range(i_b1 + 1, min(5, len(blocker_cands))):
-                            if pairs_tried >= 4 or (deadline is not None and time.monotonic() >= deadline):
+                        for i_b2 in range(i_b1 + 1, min(c3_lim, len(blocker_cands))):
+                            if pairs_tried >= c3_max_pairs or (deadline is not None and time.monotonic() >= deadline):
                                 break
                             tr_b2 = blocker_cands[i_b2][3]
                             if tr_b1.net_id == tr_b2.net_id:
@@ -3671,7 +3821,8 @@ def route_board(
                                 rb = _astar_bottom_bare_multi(
                                     ea, eb, net_idx_by_id[tr_blk.net_id], rows, cols, p_bare_net, pin_net_grid,
                                     pin_comp_grid, exempt_anchors, p_att, zero_cong, bridge_penalty=24.0,
-                                    bend_penalty=1.5, allow_bridge_risk=False, max_path_steps=ob_len + 16,
+                                    bend_penalty=1.5, allow_bridge_risk=False,
+                                    max_path_steps=ob_len + (45 if (rows * cols > 600 and p_net_by_id[tr_blk.net_id].net_class in ("power", "ground")) else 16),
                                     att2_pen=att2_pen, deadline=deadline,
                                 )
                                 if rb is not None:
@@ -3684,14 +3835,7 @@ def route_board(
                                     )], None
                                 if allow_jp:
                                     rule_blk = net_rules.get(tr_blk.net_id)
-                                    has_bend_blk = (
-                                        (tr_blk.start_pad.x, tr_blk.start_pad.y) in bendable_pin_set
-                                        or (tr_blk.end_pad.x, tr_blk.end_pad.y) in bendable_pin_set
-                                    )
-                                    if (
-                                        (len(base_routable_nets) <= 22 or not has_bend_blk)
-                                        and not (rule_blk and rule_blk.forbid_top_jumper)
-                                    ):
+                                    if not (rule_blk and rule_blk.forbid_top_jumper):
                                         return _try_route_pair_clean(tr_blk.net_id, ea, eb, allow_top_here=True, allow_2layer=True)
                                 return None
 
@@ -3825,8 +3969,12 @@ def route_board(
                             + abs(tr_b.path_points[k].y - tr_b.path_points[k + 1].y)
                             for k in range(len(tr_b.path_points) - 1)
                         )
+                        if len(e_ba) > len(e_bb):
+                            e_bc_s, e_bd_s = list(e_bb), set(e_ba)
+                        else:
+                            e_bc_s, e_bd_s = e_ba, e_bb
                         re_bc = _astar_bottom_bare_multi(
-                            e_ba, e_bb, net_idx_by_id[tr_b.net_id], rows, cols, p_bare_net, pin_net_grid,
+                            e_bc_s, e_bd_s, net_idx_by_id[tr_b.net_id], rows, cols, p_bare_net, pin_net_grid,
                             pin_comp_grid, exempt_anchors, p_att, zero_cong, bridge_penalty=24.0,
                             bend_penalty=1.5, allow_bridge_risk=False, max_path_steps=ob_len + 12,
                             att2_pen=att2_pen, deadline=deadline,
@@ -3857,6 +4005,7 @@ def route_board(
                 _p_add_jp(jp_o)
 
         # Pass D: Single-Net Full Rip-Up & Clean Re-Tree (<=30 routable nets)
+        pre_d_ok_ids = {w.wire_id for w in bottom_ok_wires}
         if full_polish and len(base_routable_nets) <= 30 and (deadline is None or deadline - time.monotonic() >= 0.4):
             def _net_cost_fn(nid_c: str) -> tuple[float, int, int]:
                 ok_l = [w for w in bottom_ok_wires if w.net_id == nid_c]
@@ -3873,7 +4022,11 @@ def route_board(
                 for w in ok_l:
                     bn += count_path_bends(w.waypoints)
                     ln += sum(abs(w.waypoints[k].x - w.waypoints[k + 1].x) + abs(w.waypoints[k].y - w.waypoints[k + 1].y) for k in range(len(w.waypoints) - 1))
-                sc_n = 12.0 * len(ok_l) + 6.0 * len(jp_l) + 0.6 * ln + 1.8 * bn
+                if rows * cols > 1000:
+                    is_sens_n = p_net_by_id[nid_c].net_class in ("analog_sensitive", "high_freq")
+                    sc_n = 15.0 * len(ok_l) + 7.5 * len(jp_l) + (1.8 if is_sens_n else 0.15) * ln + (0.4 if is_sens_n else 0.1) * bn
+                else:
+                    sc_n = 12.0 * len(ok_l) + 6.0 * len(jp_l) + 0.6 * ln + 1.8 * bn
                 return sc_n, len(ok_l), len(jp_l)
 
             cand_rip_nets = []
@@ -3883,7 +4036,7 @@ def route_board(
                     cand_rip_nets.append((sc_n, n_obj.net_id))
             cand_rip_nets.sort(reverse=True)
 
-            for old_sc, nid_d in cand_rip_nets[:4]:
+            for old_sc, nid_d in cand_rip_nets[: (14 if rows * cols > 1000 else (8 if rows * cols > 600 else 4))]:
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 terms_d = list(net_terminals.get(nid_d, []))
@@ -3984,10 +4137,19 @@ def route_board(
                     ea = [p for p in d_comps[best_ci_d] if int(p_att[p[1], p[0]]) < max_att]
                     eb = {p for k, cp in enumerate(d_comps) if k != best_ci_d for p in cp if int(p_att[p[1], p[0]]) < max_att}
                     mh = min(abs(ax - bx) + abs(ay - by) for ax, ay in ea for bx, by in eb)
+                    d_bare_cap = (
+                        mh + 12
+                        if is_med_small_netlist
+                        else (
+                            mh + 10
+                            if (rows * cols > 1000 and net_d.net_class in ("analog_sensitive", "high_freq"))
+                            else (mh + 60 if (rows * cols > 600 and net_d.net_class in ("power", "ground")) else mh + 24)
+                        )
+                    )
                     res_b = _astar_bottom_bare_multi(
                         ea, eb, ni_d, rows, cols, p_bare_net, pin_net_grid, pin_comp_grid,
                         exempt_anchors, p_att, zero_cong, bridge_penalty=24.0, bend_penalty=b_pen_d,
-                        allow_bridge_risk=False, max_path_steps=mh + 24, att2_pen=att2_pen, deadline=deadline,
+                        allow_bridge_risk=False, max_path_steps=d_bare_cap, att2_pen=att2_pen, deadline=deadline,
                     )
                     if res_b is not None:
                         dst_c = next((k for k, cp in enumerate(d_comps) if k != best_ci_d and res_b[1] in cp), -1)
@@ -4101,6 +4263,283 @@ def route_board(
                     bottom_ok_wires.extend(old_oks)
                 p_top_segs = _rebuild_top_segs()
                 p_ok_segs = _rebuild_ok_segs()
+
+        # Pass C-post: retry C1/C2 on any OK wire newly introduced by Pass D
+        post_d_oks = [w for w in bottom_ok_wires if w.wire_id not in pre_d_ok_ids]
+        for okw in post_d_oks:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            nid = okw.net_id
+            ni_ok = net_idx_by_id[nid]
+            rule_ok = net_rules.get(nid)
+            allow_top_ok = not (rule_ok and rule_ok.forbid_top_jumper)
+            comp_sets = _split_net_components(nid, set(), set(), {okw.wire_id})
+            if len(comp_sets) != 2:
+                continue
+            _p_rem_ok(okw)
+            elig_a = [p for p in comp_sets[0] if int(p_att[p[1], p[0]]) < max_att]
+            elig_b = {p for p in comp_sets[1] if int(p_att[p[1], p[0]]) < max_att}
+            if not _has_static_pin_escape(elig_a, ni_ok) or not _has_static_pin_escape(list(elig_b), ni_ok):
+                _p_add_ok(okw)
+                continue
+            up_res = _try_route_pair_clean(nid, elig_a, elig_b, allow_top_ok)
+            if up_res is not None:
+                add_trs, add_jp = up_res
+                for t_add in add_trs:
+                    _p_add_bare(t_add)
+                    bare_traces.append(t_add)
+                if add_jp is not None:
+                    _p_add_jp(add_jp)
+                    top_jumpers.append(add_jp)
+                    p_top_segs = _rebuild_top_segs()
+                bottom_ok_wires = [w for w in bottom_ok_wires if w.wire_id != okw.wire_id]
+                p_ok_segs = _rebuild_ok_segs()
+                continue
+            sx, sy = okw.start_pad.x, okw.start_pad.y
+            ex, ey = okw.end_pad.x, okw.end_pad.y
+            bx0, bx1 = min(sx, ex) - 1, max(sx, ex) + 1
+            by0, by1 = min(sy, ey) - 1, max(sy, ey) + 1
+            b_cands_p = []
+            for tr_b in bare_traces:
+                if tr_b.net_id == nid:
+                    continue
+                pts_exp = _expand_ortho_xy([(p.x, p.y) for p in tr_b.path_points])
+                min_end_d = min(min(abs(px - sx) + abs(py - sy), abs(px - ex) + abs(py - ey)) for px, py in pts_exp)
+                in_box = any(bx0 <= px <= bx1 and by0 <= py <= by1 for px, py in pts_exp)
+                if min_end_d > 2 and not in_box:
+                    continue
+                b_comps = _split_net_components(tr_b.net_id, {tr_b.trace_id}, set(), set())
+                if len(b_comps) != 2:
+                    continue
+                e_ba = [p for p in b_comps[0] if int(p_att[p[1], p[0]]) < max_att]
+                e_bb = {p for p in b_comps[1] if int(p_att[p[1], p[0]]) < max_att}
+                if e_ba and e_bb:
+                    is_pwr_b = 0 if p_net_by_id[tr_b.net_id].net_class in ("power", "ground") else 1
+                    b_cands_p.append((0 if min_end_d <= 2 else 1, is_pwr_b, min_end_d, tr_b, e_ba, e_bb))
+            b_cands_p.sort(key=lambda item: (item[0], item[1], item[2]))
+            swapped_p = False
+            for _, _, min_end_d_p, tr_b, e_ba, e_bb in b_cands_p[:8]:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                _p_rem_bare(tr_b)
+                up_b = _try_route_pair_clean(nid, elig_a, elig_b, allow_top_ok, allow_2layer=True)
+                if up_b is not None:
+                    add_trs, add_jp = up_b
+                    for t_add in add_trs:
+                        _p_add_bare(t_add)
+                    if add_jp is not None:
+                        _p_add_jp(add_jp)
+                        p_top_segs = _rebuild_top_segs() + [_make_dummy_top_segment(add_jp.jumper_id, add_jp.net_id, add_jp.waypoints)]
+                    old_b_len = sum(abs(tr_b.path_points[k].x - tr_b.path_points[k + 1].x) + abs(tr_b.path_points[k].y - tr_b.path_points[k + 1].y) for k in range(len(tr_b.path_points) - 1))
+                    re_trs_p: list[BottomBareTrace] = []
+                    re_jp_p: TopInsulatedJumper | None = None
+                    e_ba_p, e_bb_p = (list(e_bb), set(e_ba)) if len(e_ba) > len(e_bb) else (e_ba, e_bb)
+                    re_b_p = _astar_bottom_bare_multi(
+                        e_ba_p, e_bb_p, net_idx_by_id[tr_b.net_id], rows, cols, p_bare_net, pin_net_grid,
+                        pin_comp_grid, exempt_anchors, p_att, zero_cong, bridge_penalty=24.0,
+                        bend_penalty=1.5, allow_bridge_risk=False,
+                        max_path_steps=old_b_len + (45 if (rows * cols > 600 and p_net_by_id[tr_b.net_id].net_class in ("power", "ground")) else 16),
+                        att2_pen=att2_pen, deadline=deadline,
+                    )
+                    if re_b_p is not None:
+                        p_seq += 1
+                        re_trs_p = [BottomBareTrace(
+                            trace_id=f"tr_{p_seq:04d}", net_id=tr_b.net_id,
+                            start_pad=GridPoint(x=re_b_p[0][0], y=re_b_p[0][1]),
+                            end_pad=GridPoint(x=re_b_p[1][0], y=re_b_p[1][1]),
+                            path_points=_xy_to_gps(re_b_p[2]), routing_method="tinned_copper_wire",
+                            trace_width_mm=0.6, wire_diameter_mm=0.6, is_power_trunk=tr_b.is_power_trunk,
+                        )]
+                    elif add_jp is None or (500 < rows * cols <= 1000 and min_end_d_p <= 2 and len(bottom_ok_wires) > 4):
+                        rule_b = net_rules.get(tr_b.net_id)
+                        if not (rule_b and rule_b.forbid_top_jumper):
+                            up_re_p = _try_route_pair_clean(tr_b.net_id, e_ba, e_bb, allow_top_here=True, allow_2layer=True)
+                            if up_re_p is not None:
+                                re_trs_p, re_jp_p = up_re_p
+                    if re_trs_p or re_jp_p is not None:
+                        for t_re in re_trs_p:
+                            _p_add_bare(t_re)
+                        if re_jp_p is not None:
+                            _p_add_jp(re_jp_p)
+                        bare_traces = [x for x in bare_traces if x.trace_id != tr_b.trace_id]
+                        bare_traces.extend(add_trs)
+                        bare_traces.extend(re_trs_p)
+                        if add_jp is not None:
+                            top_jumpers.append(add_jp)
+                        if re_jp_p is not None:
+                            top_jumpers.append(re_jp_p)
+                        if add_jp is not None or re_jp_p is not None:
+                            p_top_segs = _rebuild_top_segs()
+                        bottom_ok_wires = [w for w in bottom_ok_wires if w.wire_id != okw.wire_id]
+                        p_ok_segs = _rebuild_ok_segs()
+                        swapped_p = True
+                        break
+                    if add_jp is not None:
+                        _p_rem_jp(add_jp)
+                        p_top_segs = _rebuild_top_segs()
+                    for t_add in add_trs:
+                        _p_rem_bare(t_add)
+                _p_add_bare(tr_b)
+            if not swapped_p:
+                _p_add_ok(okw)
+
+        # Pass D-sens: after Pass C-post / B2, replace egregiously detoured sensitive/high_freq
+        # top-jumper+stub chains (saving >=8 grids strictly beats 1 jp->ok trade on easy_solder).
+        if full_polish and rows * cols > 1000 and craft.allow_bottom_insulated_wire:
+            for jp_s in list(top_jumpers):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                nid_s = jp_s.net_id
+                net_s = p_net_by_id[nid_s]
+                if net_s.net_class not in ("analog_sensitive", "high_freq"):
+                    continue
+                rule_s = net_rules.get(nid_s)
+                if rule_s and rule_s.forbid_bottom_ok_wire:
+                    continue
+                term_set_s = set(net_terminals.get(nid_s, []))
+                stub_trs_s: list[BottomBareTrace] = []
+                for h_xy in ((jp_s.start_hole.x, jp_s.start_hole.y), (jp_s.end_hole.x, jp_s.end_hole.y)):
+                    if h_xy in term_set_s:
+                        continue
+                    deg_tr_s = [
+                        tr_o for tr_o in bare_traces
+                        if tr_o.net_id == nid_s
+                        and ((tr_o.start_pad.x, tr_o.start_pad.y) == h_xy or (tr_o.end_pad.x, tr_o.end_pad.y) == h_xy)
+                    ]
+                    has_other_s = any(
+                        o.jumper_id != jp_s.jumper_id and o.net_id == nid_s
+                        and ((o.start_hole.x, o.start_hole.y) == h_xy or (o.end_hole.x, o.end_hole.y) == h_xy)
+                        for o in top_jumpers
+                    ) or any(
+                        ok_o.net_id == nid_s
+                        and ((ok_o.start_pad.x, ok_o.start_pad.y) == h_xy or (ok_o.end_pad.x, ok_o.end_pad.y) == h_xy)
+                        for ok_o in bottom_ok_wires
+                    )
+                    if len(deg_tr_s) == 1 and not has_other_s and not _has_interior_junction(deg_tr_s[0]):
+                        stub_trs_s.append(deg_tr_s[0])
+                old_chain_len = sum(
+                    abs(jp_s.waypoints[k].x - jp_s.waypoints[k + 1].x) + abs(jp_s.waypoints[k].y - jp_s.waypoints[k + 1].y)
+                    for k in range(len(jp_s.waypoints) - 1)
+                ) + sum(
+                    abs(s_tr.path_points[k].x - s_tr.path_points[k + 1].x) + abs(s_tr.path_points[k].y - s_tr.path_points[k + 1].y)
+                    for s_tr in stub_trs_s
+                    for k in range(len(s_tr.path_points) - 1)
+                )
+                if old_chain_len < 12:
+                    continue
+                stub_ids_s = {s_tr.trace_id for s_tr in stub_trs_s}
+                comp_sets_s = _split_net_components(nid_s, stub_ids_s, {jp_s.jumper_id}, set())
+                if len(comp_sets_s) != 2:
+                    continue
+                ea_s = [p for p in comp_sets_s[0] if int(p_att[p[1], p[0]]) < max_att]
+                eb_s = {p for p in comp_sets_s[1] if int(p_att[p[1], p[0]]) < max_att}
+                if not ea_s or not eb_s:
+                    continue
+                if len(ea_s) > len(eb_s):
+                    ea_s, eb_s = list(eb_s), set(ea_s)
+                mh_s = min(abs(ax - bx) + abs(ay - by) for ax, ay in ea_s for bx, by in eb_s)
+                if old_chain_len - mh_s < 8:
+                    continue
+                _p_rem_jp(jp_s)
+                for s_tr in stub_trs_s:
+                    _p_rem_bare(s_tr)
+                ok_s = _find_ok_wire_multi(
+                    ea_s, eb_s, nid_s, net_idx_by_id[nid_s], p_ok_segs, p_ok_cnt, pin_net_grid,
+                    solder_access_mask, p_att, board, craft.max_stacked_insulated_wires,
+                    craft.max_bottom_wire_stack_height_mm, att2_pen=att2_pen, deadline=deadline,
+                )
+                if ok_s is not None:
+                    ok_len_s = sum(
+                        abs(ok_s[2][k][0] - ok_s[2][k + 1][0]) + abs(ok_s[2][k][1] - ok_s[2][k + 1][1])
+                        for k in range(len(ok_s[2]) - 1)
+                    )
+                    if old_chain_len - ok_len_s >= 8:
+                        p_seq += 1
+                        wps_os = _xy_to_gps(ok_s[2])
+                        o_mm_s = sum(
+                            gk.euclidean_distance_mm(gk.grid_to_mm(wps_os[k], board), gk.grid_to_mm(wps_os[k + 1], board))
+                            for k in range(len(wps_os) - 1)
+                        )
+                        ok_obj_s = BottomInsulatedWire(
+                            wire_id=f"ok_{p_seq:04d}", net_id=nid_s,
+                            start_pad=GridPoint(x=ok_s[0][0], y=ok_s[0][1]),
+                            end_pad=GridPoint(x=ok_s[1][0], y=ok_s[1][1]),
+                            waypoints=wps_os, length_mm=max(0.5, round(o_mm_s, 2)),
+                        )
+                        _p_add_ok(ok_obj_s)
+                        bottom_ok_wires.append(ok_obj_s)
+                        top_jumpers = [j for j in top_jumpers if j.jumper_id != jp_s.jumper_id]
+                        bare_traces = [tr_o for tr_o in bare_traces if tr_o.trace_id not in stub_ids_s]
+                        p_top_segs = _rebuild_top_segs()
+                        p_ok_segs = _rebuild_ok_segs()
+                        continue
+                for s_tr in stub_trs_s:
+                    _p_add_bare(s_tr)
+                _p_add_jp(jp_s)
+
+        # Pass B2: Quick post-Pass C/D bare-only sweep to retire newly freed top jumpers
+        if full_polish and top_jumpers and (deadline is None or time.monotonic() < deadline):
+            for jp_o in list(top_jumpers):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                nid_b2 = jp_o.net_id
+                h1_b2 = (jp_o.start_hole.x, jp_o.start_hole.y)
+                h2_b2 = (jp_o.end_hole.x, jp_o.end_hole.y)
+                stub_b2 = [
+                    tr_o
+                    for tr_o in bare_traces
+                    if tr_o.net_id == nid_b2
+                    and (
+                        ((tr_o.start_pad.x, tr_o.start_pad.y) in (h1_b2, h2_b2) and int(p_att[tr_o.start_pad.y, tr_o.start_pad.x]) <= 2)
+                        or ((tr_o.end_pad.x, tr_o.end_pad.y) in (h1_b2, h2_b2) and int(p_att[tr_o.end_pad.y, tr_o.end_pad.x]) <= 2)
+                    )
+                ]
+                stub_ids_b2 = {s.trace_id for s in stub_b2}
+                c_sets_b2 = _split_net_components(nid_b2, stub_ids_b2, {jp_o.jumper_id}, set())
+                if len(c_sets_b2) != 2:
+                    continue
+                _p_rem_jp(jp_o)
+                for s_tr in stub_b2:
+                    _p_rem_bare(s_tr)
+                ea_b2 = [p for p in c_sets_b2[0] if int(p_att[p[1], p[0]]) < max_att]
+                eb_b2 = {p for p in c_sets_b2[1] if int(p_att[p[1], p[0]]) < max_att}
+                bare_b2 = None
+                if ea_b2 and eb_b2:
+                    mh_b2 = min(abs(ax - bx) + abs(ay - by) for ax, ay in ea_b2 for bx, by in eb_b2)
+                    is_pg_b2 = p_net_by_id[nid_b2].net_class in ("power", "ground")
+                    is_sens_b2 = p_net_by_id[nid_b2].net_class in ("analog_sensitive", "high_freq")
+                    cap_b2 = (
+                        mh_b2 + 6
+                        if (rows * cols > 1000 and is_sens_b2)
+                        else (mh_b2 + 8 if is_med_small_netlist else (mh_b2 + 55 if (rows * cols > 600 and is_pg_b2) else mh_b2 + 16))
+                    )
+                    if len(ea_b2) > len(eb_b2):
+                        ea_b2, eb_b2 = list(eb_b2), set(ea_b2)
+                    bare_b2 = _astar_bottom_bare_multi(
+                        ea_b2, eb_b2, net_idx_by_id[nid_b2], rows, cols, p_bare_net, pin_net_grid,
+                        pin_comp_grid, exempt_anchors, p_att, zero_cong, bridge_penalty=24.0,
+                        bend_penalty=1.5, allow_bridge_risk=False, max_path_steps=cap_b2,
+                        att2_pen=att2_pen, deadline=deadline,
+                    )
+                if bare_b2 is not None:
+                    p_seq += 1
+                    new_tr_b2 = BottomBareTrace(
+                        trace_id=f"tr_{p_seq:04d}", net_id=nid_b2,
+                        start_pad=GridPoint(x=bare_b2[0][0], y=bare_b2[0][1]),
+                        end_pad=GridPoint(x=bare_b2[1][0], y=bare_b2[1][1]),
+                        path_points=_xy_to_gps(bare_b2[2]), routing_method="tinned_copper_wire",
+                        trace_width_mm=0.6, wire_diameter_mm=0.6,
+                        is_power_trunk=p_net_by_id[nid_b2].net_class in ("power", "ground"),
+                    )
+                    _p_add_bare(new_tr_b2)
+                    bare_traces = [tr_o for tr_o in bare_traces if tr_o.trace_id not in stub_ids_b2]
+                    bare_traces.append(new_tr_b2)
+                    top_jumpers = [j for j in top_jumpers if j.jumper_id != jp_o.jumper_id]
+                    p_top_segs = _rebuild_top_segs()
+                else:
+                    for s_tr in stub_b2:
+                        _p_add_bare(s_tr)
+                    _p_add_jp(jp_o)
 
         _pass_a_straighten(1)
 
@@ -4289,6 +4728,67 @@ def route_board(
                     bent_bridges.append(br)
                     continue
             elif len(tr.path_points) == 3:
+                p0_l, p1_l, p2_l = tr.path_points[0], tr.path_points[1], tr.path_points[2]
+                sxy_l = (p0_l.x, p0_l.y)
+                exy_l = (p2_l.x, p2_l.y)
+                d1_l = gk.manhattan_distance(p0_l, p1_l)
+                d2_l = gk.manhattan_distance(p1_l, p2_l)
+                if sxy_l in pin_owner and exy_l in pin_owner and sxy_l != exy_l:
+                    r_sl, p_sl = pin_owner[sxy_l]
+                    r_el, p_el = pin_owner[exy_l]
+                    if (r_sl, p_sl) not in used_bent_pins and (r_el, p_el) not in used_bent_pins and (r_sl, p_sl) != (r_el, p_el):
+                        c_sl = comp_by_refdes.get(r_sl)
+                        c_el = comp_by_refdes.get(r_el)
+                        fp_sl = project.footprints.get(c_sl.footprint_id) if c_sl else None
+                        fp_el = project.footprints.get(c_el.footprint_id) if c_el else None
+                        if fp_sl and fp_el and fp_sl.allow_bent_lead and fp_el.allow_bent_lead:
+                            mbs_l = fp_sl.max_bent_lead_grids if fp_sl.max_bent_lead_grids is not None else 2
+                            mbe_l = fp_el.max_bent_lead_grids if fp_el.max_bent_lead_grids is not None else 2
+                            att_c = int(post_att[p1_l.y, p1_l.x])
+                            if (
+                                1 <= d1_l <= mbs_l
+                                and 1 <= d2_l <= mbe_l
+                                and not bool(hole_occ[p1_l.y, p1_l.x])
+                                and not bool(anchor_grid[p1_l.y, p1_l.x])
+                                and (att_c == 0 or (board_already_att3 and att_c + 2 <= max_att))
+                            ):
+                                exp_l1 = gk.expand_ortho_grid_path([p0_l, p1_l])
+                                exp_l2 = gk.expand_ortho_grid_path([p2_l, p1_l])
+                                if not any(bool(hole_occ[ep.y, ep.x]) for ep in exp_l1[1:-1]) and not any(
+                                    bool(hole_occ[ep.y, ep.x]) for ep in exp_l2[1:-1]
+                                ):
+                                    used_bent_pins.add((r_sl, p_sl))
+                                    used_bent_pins.add((r_el, p_el))
+                                    post_att[p1_l.y, p1_l.x] += 2
+                                    br_seq += 1
+                                    bent_bridges.append(
+                                        BentLeadBridge(
+                                            bridge_id=f"br_{br_seq:04d}",
+                                            net_id=tr.net_id,
+                                            source_refdes=r_sl,
+                                            source_physical_pin=p_sl,
+                                            target_pad=p1_l,
+                                            target_refdes_pin=None,
+                                            path_points=[p0_l, p1_l],
+                                            lead_diameter_mm=0.6,
+                                            bend_length_grids=d1_l,
+                                        )
+                                    )
+                                    br_seq += 1
+                                    bent_bridges.append(
+                                        BentLeadBridge(
+                                            bridge_id=f"br_{br_seq:04d}",
+                                            net_id=tr.net_id,
+                                            source_refdes=r_el,
+                                            source_physical_pin=p_el,
+                                            target_pad=p1_l,
+                                            target_refdes_pin=None,
+                                            path_points=[p2_l, p1_l],
+                                            lead_diameter_mm=0.6,
+                                            bend_length_grids=d2_l,
+                                        )
+                                    )
+                                    continue
                 br = _try_convert_endpoint(tr.start_pad, tr.end_pad, list(tr.path_points), tr.net_id)
                 if br is None:
                     br = _try_convert_endpoint(
