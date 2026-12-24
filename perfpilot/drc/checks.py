@@ -415,7 +415,7 @@ def run_geometry_drc(
                         involved_nets=sorted({s.net_id for s in clique_segs}),
                     )
                 )
-            elif total_h > max_h + 1e-6:
+            if total_h > max_h + 1e-6:
                 violations.append(
                     vf.make(
                         code="insulated_stack_height_exceeded",
@@ -1122,7 +1122,7 @@ def run_craft_sequence_drc(
     violations: list[DrcViolation] = []
     comp_by_refdes = {c.refdes: c for c in netlist.components}
 
-    # 1. Top jumper vs flush-mounted / adjustable components
+    # 1. Top jumper vs flush-mounted / adjustable components and clearance_keepout_mm
     for jp in routing.top_insulated_jumpers:
         pts_mm = [gk.grid_to_mm(wp, board) for wp in jp.waypoints]
         for pl in placements:
@@ -1130,12 +1130,16 @@ def run_craft_sequence_drc(
             if comp is None or comp.footprint_id not in footprints:
                 continue
             fp = footprints[comp.footprint_id]
-            if not (fp.is_flush_mounted or fp.is_adjustable):
+            variant = _get_placement_variant(pl, comp_by_refdes, footprints)
+            has_keepout = variant is not None and variant.clearance_keepout_mm is not None
+            if not (fp.is_flush_mounted or fp.is_adjustable or has_keepout):
                 continue
             hit = False
-            check_rects = list(pl.occupied_body_rects_mm)
-            variant = _get_placement_variant(pl, comp_by_refdes, footprints)
-            if variant is not None and variant.clearance_keepout_mm is not None:
+            check_rects: list[RectMM] = []
+            if fp.is_flush_mounted or fp.is_adjustable:
+                check_rects.extend(pl.occupied_body_rects_mm)
+            if has_keepout:
+                assert variant is not None and variant.clearance_keepout_mm is not None
                 check_rects.append(
                     gk.transform_local_rect_to_board_mm(
                         variant.clearance_keepout_mm, pl.origin, pl.rotation, board
@@ -1149,7 +1153,15 @@ def run_craft_sequence_drc(
                 if hit:
                     break
             if hit:
-                code = "jumper_flush_conflict" if fp.is_flush_mounted else "jumper_adjustable_conflict"
+                if fp.is_flush_mounted:
+                    code = "jumper_flush_conflict"
+                    msg = f"Top jumper {jp.jumper_id} passes under/over flush component {pl.refdes}"
+                elif fp.is_adjustable:
+                    code = "jumper_adjustable_conflict"
+                    msg = f"Top jumper {jp.jumper_id} passes over adjustable component {pl.refdes}"
+                else:
+                    code = "clearance_keepout_conflict"
+                    msg = f"Top jumper {jp.jumper_id} enters clearance_keepout_mm of {pl.refdes}"
                 violations.append(
                     vf.make(
                         code=code,
@@ -1158,7 +1170,7 @@ def run_craft_sequence_drc(
                         drc_layer="craft_sequence",
                         risk_origin="actual_contact",
                         category="jumper_clearance",
-                        message=f"Top jumper {jp.jumper_id} passes under/over flush/adjustable component {pl.refdes}",
+                        message=msg,
                         coords=[jp.start_hole, jp.end_hole],
                         involved_refdes=[pl.refdes],
                         involved_nets=[jp.net_id],

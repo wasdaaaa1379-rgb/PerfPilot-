@@ -28,8 +28,10 @@ from perfpilot.models import (
     NetTieRealization,
     PlacementItem,
     ProjectDocument,
+    RectMM,
     RoutingSolution,
     ScoreMetrics,
+    SolderAccessZone,
     SolderJoint,
     SolderingGuide,
     SolderingStep,
@@ -1139,3 +1141,163 @@ def test_net_routing_rules_max_length_and_forbid_wires() -> None:
     assert rep_forbid.software_solderable is False
     assert any(v.code == "net_forbid_top_jumper" and v.severity == "error" for v in rep_forbid.violations)
     assert any(v.code == "net_forbid_bottom_ok_wire" and v.severity == "error" for v in rep_forbid.violations)
+
+
+def test_blind_spot_c_stack_overload_and_height_reported_together() -> None:
+    """3 thick staggered bottom OK wires breaking both stack count (>2) and height (>1.5mm) report both errors."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    thick_staggered = routing.model_copy(
+        update={
+            "bottom_insulated_wires": [
+                BottomInsulatedWire(
+                    wire_id="ok_thick_1",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=0, y=22),
+                    end_pad=GridPoint(x=10, y=22),
+                    waypoints=[GridPoint(x=0, y=22), GridPoint(x=10, y=22)],
+                    height_mm=0.6,
+                    length_mm=25.4,
+                ),
+                BottomInsulatedWire(
+                    wire_id="ok_thick_2",
+                    net_id="GND",
+                    start_pad=GridPoint(x=0, y=22),
+                    end_pad=GridPoint(x=8, y=22),
+                    waypoints=[GridPoint(x=0, y=22), GridPoint(x=8, y=22)],
+                    height_mm=0.6,
+                    length_mm=20.32,
+                ),
+                BottomInsulatedWire(
+                    wire_id="ok_thick_3",
+                    net_id="V_DIV",
+                    start_pad=GridPoint(x=2, y=22),
+                    end_pad=GridPoint(x=10, y=22),
+                    waypoints=[GridPoint(x=2, y=22), GridPoint(x=10, y=22)],
+                    height_mm=0.6,
+                    length_mm=20.32,
+                ),
+            ]
+        }
+    )
+    rep = evaluate_candidate(proj, pls, thick_staggered)
+    assert rep.software_solderable is False
+    assert rep.solderability_status == "blocked_invalid"
+    codes = {v.code for v in rep.violations}
+    assert "insulated_stack_overload" in codes
+    assert "insulated_stack_height_exceeded" in codes
+
+
+def test_solder_access_zone_directional_cone_body_block_and_rotation() -> None:
+    """Directional solder_access_zones rotate with component orientation and warn when blocked by a nearby body."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # Attach a directional south approach cone (radius 4.0mm) on axial_0.25w pin 1; when rotated 90 deg CW it faces west.
+    fp_axial = proj.footprints["axial_0.25w"]
+    patched_variants = [
+        v.model_copy(
+            update={
+                "solder_access_zones": [
+                    SolderAccessZone(
+                        pad_offset=GridPoint(x=0, y=0),
+                        approach_cone_side="south",
+                        min_clear_radius_mm=4.0,
+                    )
+                ]
+            }
+        )
+        if v.variant_id == "axial_flat_3"
+        else v
+        for v in fp_axial.mounting_variants
+    ]
+    proj_cone = proj.model_copy(
+        update={
+            "footprints": {
+                **proj.footprints,
+                "axial_0.25w": fp_axial.model_copy(update={"mounting_variants": patched_variants}),
+            }
+        }
+    )
+    # R1 at (6, 4) rot=90 -> pin 1 at (6, 4), west approach cone extends to x_mm - 4.0mm (~x=4.4..6)
+    r1_pl = _place(proj_cone, "R1", GridPoint(x=6, y=4), rotation=90, variant_id="axial_flat_3")
+    # R2 body placed directly to the west at (5, 4) rot=90 blocks R1's rotated west cone (not vice versa)
+    r2_west = _place(proj_cone, "R2", GridPoint(x=5, y=4), rotation=90, variant_id="axial_flat_3")
+    rep_blocked = evaluate_candidate(proj_cone, [r1_pl, r2_west], RoutingSolution())
+    assert any(
+        v.code == "solder_access_blocked"
+        and v.severity == "warning"
+        and v.action_level == "confirm_required"
+        and v.involved_refdes == ["R1", "R2"]
+        and v.coords == [GridPoint(x=6, y=4)]
+        for v in rep_blocked.violations
+    )
+    assert not any(
+        v.code == "solder_access_blocked" and v.involved_refdes == ["R2", "R1"]
+        for v in rep_blocked.violations
+    )
+
+    # Moving R2 to the east at (7, 4) rot=90 leaves R1's west cone unobstructed (and now R1 blocks R2's west cone)
+    r2_east = _place(proj_cone, "R2", GridPoint(x=7, y=4), rotation=90, variant_id="axial_flat_3")
+    rep_clear = evaluate_candidate(proj_cone, [r1_pl, r2_east], RoutingSolution())
+    assert not any(
+        v.code == "solder_access_blocked" and v.involved_refdes == ["R1", "R2"]
+        for v in rep_clear.violations
+    )
+    assert any(
+        v.code == "solder_access_blocked"
+        and v.involved_refdes == ["R2", "R1"]
+        and v.coords == [GridPoint(x=7, y=4)]
+        for v in rep_clear.violations
+    )
+
+
+def test_top_jumper_blocked_by_non_flush_clearance_keepout() -> None:
+    """TopInsulatedJumper crossing clearance_keepout_mm of a non-flush, non-adjustable component is hard-blocked."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # axial_0.25w is non-flush (is_flush_mounted=False) and non-adjustable (is_adjustable=False).
+    # Give axial_flat_3 a south clearance_keepout_mm box spanning y=+2.0..+6.5mm (around y_grid +1..+2).
+    fp_axial = proj.footprints["axial_0.25w"]
+    assert fp_axial.is_flush_mounted is False and fp_axial.is_adjustable is False
+    patched_variants = [
+        v.model_copy(
+            update={
+                "clearance_keepout_mm": RectMM(x_min=-1.0, y_min=2.0, x_max=8.5, y_max=6.5),
+            }
+        )
+        if v.variant_id == "axial_flat_3"
+        else v
+        for v in fp_axial.mounting_variants
+    ]
+    proj_ko = proj.model_copy(
+        update={
+            "footprints": {
+                **proj.footprints,
+                "axial_0.25w": fp_axial.model_copy(update={"mounting_variants": patched_variants}),
+            }
+        }
+    )
+    # R1 in clean T1 is at (3, 2) rot=0 -> south keepout sits over y=3..4 between x=3..6.
+    # Place a top jumper horizontally along y=4 from (2, 4) to (8, 4) (empty holes, clear of R1 body at y=2).
+    routing_jp = routing.model_copy(
+        update={
+            "top_insulated_jumpers": [
+                TopInsulatedJumper(
+                    jumper_id="jp_keepout_hit",
+                    net_id="VCC_5V",
+                    start_hole=GridPoint(x=2, y=4),
+                    end_hole=GridPoint(x=8, y=4),
+                    waypoints=[GridPoint(x=2, y=4), GridPoint(x=8, y=4)],
+                    height_mm=1.0,
+                    length_mm=15.24,
+                )
+            ]
+        }
+    )
+    rep = evaluate_candidate(proj_ko, pls, routing_jp)
+    assert rep.software_solderable is False
+    assert rep.solderability_status == "blocked_invalid"
+    assert any(
+        v.code == "clearance_keepout_conflict"
+        and v.drc_layer == "craft_sequence"
+        and v.severity == "error"
+        and "R1" in v.involved_refdes
+        for v in rep.violations
+    )
