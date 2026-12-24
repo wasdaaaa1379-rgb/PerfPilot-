@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from xml.sax.saxutils import escape
 
 from perfpilot import geometry_kernel as gk
@@ -23,6 +24,64 @@ def _row_label(idx: int, style: str) -> str:
     if style == "A-Z":
         return chr(ord("A") + idx) if idx < 26 else f"A{idx - 25}"
     return str(idx + 1)
+
+
+def _char_width_mm(ch: str, font_size: float, bold: bool = False) -> float:
+    """Conservatively estimate rendered character width in mm for SVG text wrapping."""
+    eaw = unicodedata.east_asian_width(ch)
+    if eaw in ("W", "F"):
+        return font_size * (1.04 if bold else 1.00)
+    if ch in " iIl1|.,:;'`!":
+        return font_size * (0.36 if bold else 0.32)
+    if ch in "MW@#%&":
+        return font_size * (0.86 if bold else 0.80)
+    return font_size * (0.64 if bold else 0.58)
+
+
+def _estimate_text_width_mm(text: str, font_size: float, bold: bool = False) -> float:
+    return sum(_char_width_mm(ch, font_size, bold=bold) for ch in text)
+
+
+def _wrap_text_lines(
+    text: str,
+    max_width_mm: float,
+    font_size: float,
+    bold: bool = False,
+) -> list[str]:
+    """Wrap text into lines that fit safely within max_width_mm."""
+    if not text:
+        return [""]
+    if _estimate_text_width_mm(text, font_size, bold=bold) <= max_width_mm:
+        return [text]
+
+    lines: list[str] = []
+    cur = ""
+    cur_w = 0.0
+    break_chars = set(" ,;:|/、，；：")
+    for ch in text:
+        cw = _char_width_mm(ch, font_size, bold=bold)
+        if cur and cur_w + cw > max_width_mm:
+            # Prefer breaking at the last natural separator if reasonably close to the end
+            split_idx = -1
+            for idx in range(len(cur) - 1, max(0, len(cur) - 18), -1):
+                if cur[idx] in break_chars:
+                    split_idx = idx + 1
+                    break
+            if split_idx > 0:
+                lines.append(cur[:split_idx].rstrip())
+                rem = cur[split_idx:].lstrip()
+                cur = rem + ch
+                cur_w = _estimate_text_width_mm(cur, font_size, bold=bold)
+            else:
+                lines.append(cur.rstrip())
+                cur = ch.lstrip()
+                cur_w = _estimate_text_width_mm(cur, font_size, bold=bold)
+        else:
+            cur += ch
+            cur_w += cw
+    if cur:
+        lines.append(cur.rstrip())
+    return lines or [text]
 
 
 def _marker_symbol_svg(
@@ -53,10 +112,16 @@ def _marker_symbol_svg(
             dy = -1.4
         elif side == "south":
             dy = 1.4
+        if side in ("east", "west"):
+            x1, y1 = cx + dx, cy + dy - 1.0
+            x2, y2 = cx + dx, cy + dy + 1.0
+        else:
+            x1, y1 = cx + dx - 1.0, cy + dy
+            x2, y2 = cx + dx + 1.0, cy + dy
         return (
             f'<g data-polarity-marker="{mtype}" data-polarity-side="{side_attr}">'
-            f'<line x1="{cx + dx - 0.8:.3f}" y1="{cy + dy - 0.8:.3f}" '
-            f'x2="{cx + dx + 0.8:.3f}" y2="{cy + dy + 0.8:.3f}" '
+            f'<line x1="{x1:.3f}" y1="{y1:.3f}" '
+            f'x2="{x2:.3f}" y2="{y2:.3f}" '
             f'stroke="#dc2626" stroke-width="0.55"/>'
             f'<circle cx="{cx:.3f}" cy="{cy:.3f}" r="1.05" fill="none" stroke="#dc2626" stroke-width="0.3"/>'
             f"</g>"
@@ -68,39 +133,64 @@ def _marker_symbol_svg(
     )
 
 
-def _render_calibration_header(
+def _build_header_elements(
     project: ProjectDocument,
     cand: LayoutCandidate,
     guide: SolderingGuide,
     view_side: ViewSide,
     canvas_w: float,
-    bx: float,
-    by: float,
-    board: BoardSpec,
-) -> list[str]:
+) -> tuple[list[str], float]:
+    """Render header title, scale warning, metadata, legend, and wrapped risks banner; return (elems, header_h)."""
     parts: list[str] = []
+    safe_w = canvas_w - 16.0
     view_title = (
         "正面装配图 (TOP VIEW - 元器件面朝上)"
         if view_side == "top"
         else "背面镜像焊接图 (BOTTOM MIRROR VIEW - 绕竖直轴像翻书左右翻转)"
     )
-    parts.append(
-        f'<text x="8.00" y="6.50" font-size="4.0" font-weight="bold" fill="#111827">'
-        f"{escape(project.name)} | {escape(cand.candidate_id)} | {escape(view_title)}</text>"
-    )
-    parts.append(
-        f'<text x="8.00" y="11.20" font-size="2.6" font-weight="bold" fill="#b91c1c" '
-        f'data-role="print-scale-warning">{escape(guide.print_calibration.no_fit_to_page_warning)}</text>'
-    )
-    parts.append(
-        f'<text x="8.00" y="15.20" font-size="2.2" fill="#374151">'
-        f"Hash: {escape(guide.candidate_content_hash[:16])}... | Rev: {guide.guide_revision} | "
-        f"Mirror: {escape(guide.mirror_spec.formula)}</text>"
-    )
 
-    # Pin-1 legend & book-page flip diagram
+    cur_y = 6.0
+    # 1. Main title (wrapped within safe_w)
+    title_fs = 3.2
+    title_lines = _wrap_text_lines(f"{project.name} | {view_title}", safe_w, title_fs, bold=True)
+    parts.append('<g data-role="header-title">')
+    for line in title_lines:
+        parts.append(
+            f'<text x="8.00" y="{cur_y:.2f}" font-size="{title_fs:.1f}" font-weight="bold" fill="#111827">'
+            f"{escape(line)}</text>"
+        )
+        cur_y += title_fs + 1.2
+    parts.append("</g>")
+
+    # 2. Verbatim print scale warning (kept single-line when it fits safe_w so verbatim check passes)
+    warn_text = guide.print_calibration.no_fit_to_page_warning
+    warn_fs = 2.2
+    if _estimate_text_width_mm(warn_text, warn_fs, bold=True) > safe_w:
+        warn_fs = max(1.6, round(warn_fs * safe_w / _estimate_text_width_mm(warn_text, warn_fs, bold=True), 2))
     parts.append(
-        '<g data-legend="pin1-and-flip" transform="translate(8.0, 17.0)">'
+        f'<text x="8.00" y="{cur_y:.2f}" font-size="{warn_fs:.2f}" font-weight="bold" fill="#b91c1c" '
+        f'data-role="print-scale-warning">{escape(warn_text)}</text>'
+    )
+    cur_y += warn_fs + 1.6
+
+    # 3. Candidate / Hash / Rev / Mirror metadata (split & wrapped safely)
+    meta_fs = 2.0
+    meta_raw_lines = [
+        f"Candidate: {cand.candidate_id} | Hash: {guide.candidate_content_hash[:16]}... | Rev: {guide.guide_revision}",
+        f"Mirror: {guide.mirror_spec.formula}",
+    ]
+    for raw in meta_raw_lines:
+        for line in _wrap_text_lines(raw, safe_w, meta_fs, bold=False):
+            parts.append(
+                f'<text x="8.00" y="{cur_y:.2f}" font-size="{meta_fs:.1f}" fill="#374151">'
+                f"{escape(line)}</text>"
+            )
+            cur_y += meta_fs + 1.1
+
+    # 4. Pin-1 legend & book-page flip diagram
+    legend_y = cur_y - 0.8
+    parts.append(
+        f'<g data-legend="pin1-and-flip" transform="translate(8.0, {legend_y:.2f})">'
         '<rect x="0" y="0" width="95.0" height="7.0" rx="1.0" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.25"/>'
         '<circle cx="4.0" cy="3.5" r="1.2" fill="none" stroke="#d97706" stroke-width="0.35"/>'
         '<text x="7.0" y="4.3" font-size="2.1" fill="#1e293b">Pin 1 / 极性标记</text>'
@@ -108,19 +198,56 @@ def _render_calibration_header(
         '<text x="50.5" y="4.3" font-size="2.1" fill="#0369a1">翻书式左右镜像 (TOP-L 对齐)</text>'
         "</g>"
     )
+    cur_y = legend_y + 8.5
 
-    # Unacknowledged risks banner
+    # 5. Unacknowledged risks banner (auto-wrapped, dynamic height)
     if guide.unacknowledged_risks:
-        risk_summary = "; ".join(f"{r.code}: {r.message}" for r in guide.unacknowledged_risks[:3])
+        banner_w = safe_w
+        banner_text_w = banner_w - 5.0
+        banner_fs = 1.95
+        banner_rows: list[tuple[str, bool]] = []
+        hdr = f"未确认工艺风险 ({len(guide.unacknowledged_risks)} 项，完整清单请查阅 soldering_guide.md):"
+        for ln in _wrap_text_lines(hdr, banner_text_w, banner_fs, bold=True):
+            banner_rows.append((ln, True))
+        for r in guide.unacknowledged_risks[:3]:
+            item_txt = f"• {r.code}: {r.message}"
+            for ln in _wrap_text_lines(item_txt, banner_text_w, banner_fs, bold=False):
+                banner_rows.append((ln, False))
         if len(guide.unacknowledged_risks) > 3:
-            risk_summary += f" (+{len(guide.unacknowledged_risks) - 3} more)"
+            more_txt = f"… 另有 {len(guide.unacknowledged_risks) - 3} 项未确认风险，请查阅 soldering_guide.md 逐项确认"
+            for ln in _wrap_text_lines(more_txt, banner_text_w, banner_fs, bold=True):
+                banner_rows.append((ln, True))
+
+        line_step = 2.95
+        banner_h = 2.2 + len(banner_rows) * line_step + 1.0
         parts.append(
-            f'<g data-role="unacknowledged-risks-banner" transform="translate(8.0, 25.0)">'
-            f'<rect x="0" y="0" width="{canvas_w - 16.0:.2f}" height="7.5" rx="1.0" '
+            f'<g data-role="unacknowledged-risks-banner" transform="translate(8.0, {cur_y:.2f})" '
+            f'data-banner-height-mm="{banner_h:.2f}">'
+            f'<rect x="0" y="0" width="{banner_w:.2f}" height="{banner_h:.2f}" rx="1.0" '
             f'fill="#fef3c7" stroke="#d97706" stroke-width="0.4"/>'
-            f'<text x="2.5" y="4.8" font-size="2.1" font-weight="bold" fill="#92400e">'
-            f"未确认工艺风险 ({len(guide.unacknowledged_risks)}): {escape(risk_summary)}</text></g>"
         )
+        ty = 3.9
+        for text_line, is_bold in banner_rows:
+            weight = ' font-weight="bold"' if is_bold else ""
+            parts.append(
+                f'<text x="2.5" y="{ty:.2f}" font-size="{banner_fs:.2f}"{weight} fill="#92400e">'
+                f"{escape(text_line)}</text>"
+            )
+            ty += line_step
+        parts.append("</g>")
+        cur_y += banner_h + 2.0
+
+    return parts, cur_y
+
+
+def _render_calibration_rulers(
+    guide: SolderingGuide,
+    bx: float,
+    by: float,
+    board: BoardSpec,
+) -> tuple[list[str], float]:
+    """Render X/Y 50mm rulers and 10-interval pitch-check ruler; return (elems, bottom_y_mm)."""
+    parts: list[str] = []
 
     # X 50mm standard calibration ruler below board
     rx = bx
@@ -194,7 +321,66 @@ def _render_calibration_header(
     )
     parts.append("</g>")
 
-    return parts
+    bottom_y = max(py + 5.0, vy + ruler_y + 6.0)
+    return parts, bottom_y
+
+
+def _render_pin_swap_legend(
+    cand: LayoutCandidate,
+    board: BoardSpec,
+    canvas_w: float,
+    start_y: float,
+) -> tuple[list[str], float]:
+    """Render full physical pin-swap mapping table below rulers; return (elems, legend_bottom_y)."""
+    entries: list[str] = []
+    for pl in sorted(cand.placements, key=lambda p: p.refdes):
+        for lpin, ppin in sorted(pl.pin_swap_map.items()):
+            if ppin != lpin:
+                f_pt = pl.pin_grid_map[lpin]
+                b_pt = gk.front_to_back_grid(f_pt, board.cols)
+                full_lbl = format_pin_label(pl.refdes, ppin, lpin)
+                entries.append(
+                    f"{full_lbl} [正面({f_pt.x},{f_pt.y}) / 背面({b_pt.x},{b_pt.y})]"
+                )
+    if not entries:
+        return [], start_y
+
+    box_w = canvas_w - 16.0
+    text_w = box_w - 5.0
+    fs = 1.9
+    title_fs = 2.05
+
+    # Pack 2 entries per row when both fit safely, otherwise 1 per row
+    rows: list[str] = []
+    idx = 0
+    while idx < len(entries):
+        if idx + 1 < len(entries):
+            combined = f"{entries[idx]}   |   {entries[idx + 1]}"
+            if _estimate_text_width_mm(combined, fs, bold=False) <= text_w:
+                rows.append(combined)
+                idx += 2
+                continue
+        rows.append(entries[idx])
+        idx += 1
+
+    line_step = 2.9
+    box_h = 5.4 + len(rows) * line_step + 1.0
+    parts: list[str] = [
+        f'<g data-role="pin-swap-legend" transform="translate(8.0, {start_y:.2f})" '
+        f'data-legend-height-mm="{box_h:.2f}">',
+        f'<rect x="0" y="0" width="{box_w:.2f}" height="{box_h:.2f}" rx="1.0" '
+        f'fill="#fef2f2" stroke="#dc2626" stroke-width="0.35"/>',
+        f'<text x="2.5" y="3.8" font-size="{title_fs:.2f}" font-weight="bold" fill="#991b1b">'
+        "换脚物理引脚对照表（板面简标 P物理←原脚，实焊请按物理引脚号对齐）:</text>",
+    ]
+    ty = 7.0
+    for row_txt in rows:
+        parts.append(
+            f'<text x="2.5" y="{ty:.2f}" font-size="{fs:.2f}" fill="#7f1d1d">{escape(row_txt)}</text>'
+        )
+        ty += line_step
+    parts.append("</g>")
+    return parts, start_y + box_h
 
 
 def _render_svg_common(
@@ -204,11 +390,23 @@ def _render_svg_common(
     view_side: ViewSide,
 ) -> str:
     board = project.board
-    header_h = 35.0 if guide.unacknowledged_risks else 26.5
     bx = 14.0
-    by = header_h + 6.0
     canvas_w = max(165.0, bx + board.board_size_mm.width_mm + 34.0)
-    canvas_h = max(by + board.board_size_mm.height_mm + 24.0, by + guide.print_calibration.ruler_y_mm + 12.0)
+
+    header_elems, header_h = _build_header_elements(project, cand, guide, view_side, canvas_w)
+    by = header_h + 6.0
+
+    ruler_elems, rulers_bottom_y = _render_calibration_rulers(guide, bx, by, board)
+    swap_legend_elems, legend_bottom_y = _render_pin_swap_legend(
+        cand, board, canvas_w, start_y=rulers_bottom_y + 1.5
+    )
+
+    base_canvas_h = max(
+        by + board.board_size_mm.height_mm + 24.0,
+        by + guide.print_calibration.ruler_y_mm + 12.0,
+        rulers_bottom_y + 4.0,
+    )
+    canvas_h = max(base_canvas_h, legend_bottom_y + 4.0)
 
     elems: list[str] = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -219,7 +417,9 @@ def _render_svg_common(
         f'<rect x="0" y="0" width="{canvas_w:.2f}" height="{canvas_h:.2f}" fill="#ffffff"/>',
     ]
 
-    elems.extend(_render_calibration_header(project, cand, guide, view_side, canvas_w, bx, by, board))
+    elems.extend(header_elems)
+    elems.extend(ruler_elems)
+    elems.extend(swap_legend_elems)
 
     # Board outline
     elems.append(
@@ -341,17 +541,22 @@ def _render_svg_common(
                 rot_side = gk.mirror_side_horizontal(rot_side)
             elems.append(_marker_symbol_svg(fp.polarity_marker, rot_side, pin_mm, bx, by))
 
-        # Swapped pins explicit physical pin annotation
+        # Swapped pins compact board-side annotation (full mapping is in pin-swap-legend below rulers)
         for lpin, ppin in sorted(pl.pin_swap_map.items()):
             if ppin != lpin:
                 pt = pl.pin_grid_map[lpin]
                 pmm = gk.grid_to_mm(pt, board)
+                col_idx = pt.x
                 if view_side == "bottom_mirror":
                     pmm = gk.front_to_back_mm(pmm, board)
-                lbl = format_pin_label(pl.refdes, ppin, lpin)
+                    col_idx = gk.front_to_back_grid(pt, board.cols).x
+                short_lbl = f"P{ppin}←{lpin}"
+                y_off = -0.95 if (col_idx % 2 == 0) else -1.85
                 elems.append(
-                    f'<text x="{bx + pmm.x_mm:.3f}" y="{by + pmm.y_mm - 1.3:.3f}" '
-                    f'font-size="1.4" text-anchor="middle" fill="#b91c1c" data-pin-swap="true">{escape(lbl)}</text>'
+                    f'<text x="{bx + pmm.x_mm:.3f}" y="{by + pmm.y_mm + y_off:.3f}" '
+                    f'font-size="0.80" text-anchor="middle" fill="#b91c1c" data-pin-swap="true" '
+                    f'data-refdes="{escape(pl.refdes)}" data-physical-pin="{escape(ppin)}" '
+                    f'data-logical-pin="{escape(lpin)}">{escape(short_lbl)}</text>'
                 )
 
         elems.append("</g>")

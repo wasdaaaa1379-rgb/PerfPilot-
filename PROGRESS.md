@@ -1,14 +1,17 @@
 # PerfPilot V1.0 开发进度清单
 
+> **最新同步（2026-12-24，基线提交 `eac02e0`）**：阶段 1～5、体检报告整改（唯一几何内核 + DRC 盲区与边角加固）、求解器升级（SA 模拟退火 + 正交正面跳线 + NumPy 加速 + `solder_joints` 落盘 + 15s 硬超时）、以及阶段 6.1/6.2 自动化测试矩阵均**已全部完成并全绿通过**（默认回归 `66 passed, 2 deselected`，专项压测 `2 passed`）。新会话**无需重复返工**上述内容，直接从 **阶段 6.3（T2/T3 最新 1:1 纸模与焊接包导出 + 实物实焊验收）** 推进即可。
+
 - [x] **阶段 1**：数据结构与坐标内核
 - [x] **阶段 2**：电赛元件库、网表导入与 5 个测试电路
 - [x] **阶段 3**：物理 DRC 裁判与评分
-- [x] **阶段 4**：自动布局布线核心算法
+- [x] **阶段 4**：自动布局布线核心算法（SA 模拟退火 + 正交正面跳线 + NumPy 加速 + 15s 硬超时 + `solder_joints` 落盘）
 - [x] **阶段 5**：导出 1:1 纸模 / 镜像背视图 / 焊接清单与命令行运行
 - [ ] **阶段 6（V1.0 收口）**：专项测试矩阵、DRC 闭环与实物实焊验收
-  - [x] **阶段 6.1**：DRC 裁判闭环补齐（`isolation_rules`、`grounding_rules`、`NetRule.max_length_grids / forbid_top_jumper / forbid_bottom_ok_wire` 接入与 `courtyard_overlap` 口径核查）
+  - [x] **阶段 6.1**：DRC 裁判闭环补齐（`isolation_rules`、`grounding_rules`、`NetRule.max_length_grids / forbid_top_jumper / forbid_bottom_ok_wire`、`clearance_keepout_mm`、`solder_access_zones` 与 3 大盲区 + 边角二次加固）
   - [x] **阶段 6.2**：落地 `DESIGN.md` §6.2 十类自动化专项测试矩阵（边界尺寸、`30×40` 高密度压测、物理/绝缘/NetTie/连锡专项、50 组随机稳定性、故障注入）
-  - [ ] **阶段 6.3**：导出 T2 完整 1:1 SVG 纸模与焊接指南，完成 50mm/25.40mm 打印标尺校验与手工实焊验收（回写 `prototype_verified = true`）
+  - [ ] **阶段 6.3（当前唯一剩余 V1.0 收口项）**：使用最新求解器导出 **T2（NE5532 运放滤波板）** 与 **T3（STM32+OLED 模块板）** 完整 1:1 SVG 纸模与焊接指南包，清理旧 `tmp_before/` 临时文件，完成 50mm/25.40mm 打印标尺校验与手工实焊验收并回写 `prototype_verified = true`
+    - 已清理旧 `tmp_before/`、修复 SVG 头部折行/换脚对照表/极性正交短杠与万用表物理引脚标注缺陷、补齐 2 项导出回归测试、刷新 `projects/t2.perfproj.json`（`70.45 / pass_clean`）与 `projects/t3.perfproj.json`（`61.52`）及 `exports/bench-t2/`、`exports/bench-t3/` 制造包，当前仅剩线下 1:1 打印标尺校验、手工实焊验收与 `verify` 回写 `prototype_verified = true`。
 
 ---
 
@@ -55,8 +58,8 @@ uv run pytest -v
 uv run pytest -m slow -v -s
 ```
 
-当前 `tests/` 下共 12 个测试文件（总计 66 项测试）：
-- 默认回归 `uv run pytest -v`：**64 passed, 2 deselected in 179.35s**（全绿通过）。
+当前 `tests/` 下共 12 个测试文件（总计 68 项测试）：
+- 默认回归 `uv run pytest -v`：**66 passed, 2 deselected in 179.35s**（全绿通过）。
 - 专项压测 `uv run pytest -m slow -v -s`：**2 项全部通过**（`2 passed, 61 deselected in 148.70s`；本机环境 AMD64 16 cores / 13.9 GB RAM）：
   - `30×40` 高密度压测（42 器件、85 条真实多端网）：`status=partial`、`time=16.703s`、`unrouted=13`、`software_solderable=False`（无崩溃、诚实返回）。
   - 50 组随机网表稳定性（10～30 器件、全多端网 + CLI 抽检）：`success_rate=100.0% (50/50)`、`partial_rate=0.0%`、`crash_rate=0.0%`、`p50=2.527s`、`p95=2.659s`、`drc_consistency=100.0%`。

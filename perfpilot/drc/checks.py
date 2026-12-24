@@ -11,7 +11,7 @@ from perfpilot.drc.grid_state import ProjectedBoardState
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import GridPoint, PointMM, RectMM
 from perfpilot.models.constraints import DesignConstraints
-from perfpilot.models.guide import SolderingGuide
+from perfpilot.models.guide import SolderingGuide, format_pin_label
 from perfpilot.models.layout import (
     ActionLevel,
     DrcLayer,
@@ -918,6 +918,10 @@ def run_soldering_drc(
                 )
                 if high_risk:
                     package_high_risk_pairs += 1
+                ppin_a = pl.pin_swap_map.get(lpin_a, lpin_a)
+                ppin_b = pl.pin_swap_map.get(lpin_b, lpin_b)
+                lbl_a = format_pin_label(pl.refdes, ppin_a, lpin_a)
+                lbl_b = format_pin_label(pl.refdes, ppin_b, lpin_b)
                 violations.append(
                     vf.make(
                         code="package_inherent_adjacent_pins",
@@ -927,8 +931,8 @@ def run_soldering_drc(
                         risk_origin="package_inherent",
                         category="adjacent_pins",
                         message=(
-                            f"Package-inherent adjacent pins {pl.refdes}.{lpin_a} ({na}) and "
-                            f"{pl.refdes}.{lpin_b} ({nb}); verify no solder bridge with multimeter"
+                            f"Package-inherent adjacent pins {lbl_a} ({na}) and "
+                            f"{lbl_b} ({nb}); verify no solder bridge with multimeter"
                         ),
                         coords=[pt_a, pt_b],
                         involved_refdes=[pl.refdes],

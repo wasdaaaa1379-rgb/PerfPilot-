@@ -300,3 +300,144 @@ def test_content_hash_staleness_and_hard_gate_and_sandbox(tmp_path: Path) -> Non
         proj, workspace_root=tmp_path, overwrite_policy="overwrite_within_export_dir"
     )
     assert b3.front_svg_path == b1.front_svg_path
+
+
+def _parse_translate(transform: str) -> tuple[float, float]:
+    inner = transform.split("translate(", 1)[1].split(")", 1)[0]
+    parts = [float(p.strip()) for p in inner.split(",")]
+    return parts[0], parts[1]
+
+
+def test_svg_long_title_and_multi_risk_banner_stay_within_bounds() -> None:
+    """Long titles and multi-risk banners (e.g. T3 8 risks) wrap safely without right clipping or board overlap."""
+    from perfpilot.export.svg_renderer import _estimate_text_width_mm
+
+    proj, cand = _solve_and_attach(build_t3_stm32_oled_system())
+    proj = proj.model_copy(
+        update={
+            "name": "T3 STM32F103C8T6 + 0.96-inch I2C OLED + Power & Button Extended Benchmark Title"
+        }
+    )
+    guide = build_soldering_guide(proj)
+    assert len(guide.unacknowledged_risks) >= 4
+
+    for svg_str in (render_front_svg(proj, cand, guide), render_back_mirror_svg(proj, cand, guide)):
+        root = ET.fromstring(svg_str)
+        canvas_w = float(root.attrib["width"][:-2])
+        _, by = [float(v) for v in root.attrib["data-board-origin-mm"].split(",")]
+
+        # Header title texts must stay within [8, canvas_w - 8]
+        header_title = root.find(f".//{SVG_NS}g[@data-role='header-title']")
+        assert header_title is not None
+        for t in header_title.findall(f"{SVG_NS}text"):
+            x = float(t.attrib["x"])
+            fs = float(t.attrib["font-size"])
+            w = _estimate_text_width_mm(t.text or "", fs, bold=t.attrib.get("font-weight") == "bold")
+            assert x + w <= canvas_w - 7.5, f"Header title overflow: {t.text!r}"
+
+        # Risks banner must wrap within banner rect and stay strictly above board top edge
+        banner = root.find(f".//{SVG_NS}g[@data-role='unacknowledged-risks-banner']")
+        assert banner is not None
+        tx, ty = _parse_translate(banner.attrib["transform"])
+        rect = banner.find(f"{SVG_NS}rect")
+        assert rect is not None
+        bw = float(rect.attrib["width"])
+        bh = float(rect.attrib["height"])
+        assert tx + bw <= canvas_w - 7.5
+        assert ty + bh < by - 1.5, f"Banner bottom {ty + bh} overlaps board origin by={by}"
+
+        banner_texts = [t.text or "" for t in banner.findall(f"{SVG_NS}text")]
+        assert len(banner_texts) >= 4
+        assert any("soldering_guide.md" in line for line in banner_texts)
+        for t in banner.findall(f"{SVG_NS}text"):
+            x = float(t.attrib["x"])
+            fs = float(t.attrib["font-size"])
+            w = _estimate_text_width_mm(t.text or "", fs, bold=t.attrib.get("font-weight") == "bold")
+            assert x + w <= bw - 1.0, f"Banner text overflow: {t.text!r}"
+
+        # Polarity marker cathode_band / flat_edge bar direction: east/west -> vertical, north/south -> horizontal
+        for pol in root.findall(f".//{SVG_NS}g[@data-polarity-marker]"):
+            mtype = pol.attrib["data-polarity-marker"]
+            side = pol.attrib["data-polarity-side"]
+            if mtype in ("cathode_band", "flat_edge"):
+                line = pol.find(f"{SVG_NS}line")
+                assert line is not None
+                x1, y1 = float(line.attrib["x1"]), float(line.attrib["y1"])
+                x2, y2 = float(line.attrib["x2"]), float(line.attrib["y2"])
+                if side in ("east", "west"):
+                    assert x1 == pytest.approx(x2, abs=1e-3)
+                    assert abs(y2 - y1) > 1.0
+                elif side in ("north", "south"):
+                    assert y1 == pytest.approx(y2, abs=1e-3)
+                    assert abs(x2 - x1) > 1.0
+
+
+def test_t2_pin_swap_svg_legend_no_overlap_and_must_not_short_physical_pins() -> None:
+    """T2 swapped IC shows non-overlapping board short tags, full pin-swap-legend, and physical pins in DRC/guide."""
+    from perfpilot.export.svg_renderer import _estimate_text_width_mm
+    from perfpilot.models.guide import format_pin_label
+
+    proj, cand = _solve_and_attach(build_t2_ne5532_filter())
+    u1_pl = next(p for p in cand.placements if p.refdes == "U1")
+    swapped_u1 = {lp: pp for lp, pp in u1_pl.pin_swap_map.items() if pp != lp}
+    assert swapped_u1, "Expected T2 NE5532 U1 to perform legal subunit/pin swap"
+
+    guide = build_soldering_guide(proj)
+
+    # 1. SVG checks: pin-swap-legend present with full format_pin_label, canvas_h accommodates it, board tags don't collide
+    for svg_str in (render_front_svg(proj, cand, guide), render_back_mirror_svg(proj, cand, guide)):
+        root = ET.fromstring(svg_str)
+        canvas_h = float(root.attrib["height"][:-2])
+        legend = root.find(f".//{SVG_NS}g[@data-role='pin-swap-legend']")
+        assert legend is not None
+        _, ly = _parse_translate(legend.attrib["transform"])
+        lrect = legend.find(f"{SVG_NS}rect")
+        assert lrect is not None
+        assert ly + float(lrect.attrib["height"]) <= canvas_h - 1.0
+
+        legend_text = "\n".join(t.text or "" for t in legend.findall(f"{SVG_NS}text"))
+        for lpin, ppin in swapped_u1.items():
+            assert format_pin_label("U1", ppin, lpin) in legend_text
+
+        # Board-side compact labels must not overlap each other
+        boxes: list[tuple[float, float, float, float, str]] = []
+        for t in root.findall(f".//{SVG_NS}text[@data-pin-swap='true']"):
+            txt = t.text or ""
+            assert txt.startswith("P") and "←" in txt
+            cx = float(t.attrib["x"])
+            y_base = float(t.attrib["y"])
+            fs = float(t.attrib["font-size"])
+            w = _estimate_text_width_mm(txt, fs, bold=False)
+            boxes.append((cx - w / 2.0, y_base - fs * 0.9, cx + w / 2.0, y_base, txt))
+        assert len(boxes) >= len(swapped_u1)
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                ax1, ay1, ax2, ay2, at = boxes[i]
+                bx1, by1, bx2, by2, bt = boxes[j]
+                overlap_x = min(ax2, bx2) - max(ax1, bx1)
+                overlap_y = min(ay2, by2) - max(ay1, by1)
+                assert not (overlap_x > 0.05 and overlap_y > 0.05), (
+                    f"Board pin-swap labels overlap: {at!r} {boxes[i][:4]} vs {bt!r} {boxes[j][:4]}"
+                )
+
+    # 2. DRC package_inherent_adjacent_pins & guide must_not_short use physical pin labels, not raw logical U1.1
+    u1_adj = [
+        v
+        for v in cand.evaluation.violations
+        if v.code == "package_inherent_adjacent_pins" and "U1" in v.involved_refdes
+    ]
+    assert u1_adj
+    for v in u1_adj:
+        assert "U1." not in v.message, f"Raw logical pin leaked in DRC message: {v.message}"
+        assert "U1 物理 " in v.message
+
+    u1_mns = [
+        chk
+        for chk in guide.multimeter_checks
+        if chk.check_type == "must_not_short" and "U1" in chk.reason
+    ]
+    assert u1_mns
+    for chk in u1_mns:
+        assert "U1." not in chk.reason
+        assert "U1 物理 " in chk.reason
+        assert "U1 物理 " in chk.label

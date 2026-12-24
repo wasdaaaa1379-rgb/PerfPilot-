@@ -241,6 +241,12 @@ def _build_multimeter_checks(
                 )
 
     # 3. must_not_short from DRC violations (package_inherent & routing_introduced)
+    pad_pin_labels: dict[GridPoint, list[str]] = defaultdict(list)
+    for pl in cand.placements:
+        for lpin, pt in pl.pin_grid_map.items():
+            ppin = pl.pin_swap_map.get(lpin, lpin)
+            pad_pin_labels[pt].append(format_pin_label(pl.refdes, ppin, lpin))
+
     seen_pairs: set[frozenset[GridPoint]] = set()
     for v in cand.evaluation.violations:
         if v.code in ("package_inherent_adjacent_pins", "routing_solder_bridge_risk") and len(v.coords) >= 2:
@@ -249,11 +255,21 @@ def _build_multimeter_checks(
             if pair_key in seen_pairs:
                 continue
             seen_pairs.add(pair_key)
+            la = (
+                f"{' / '.join(pad_pin_labels[pa])} ({pa.x},{pa.y})"
+                if pad_pin_labels.get(pa)
+                else f"({pa.x},{pa.y})"
+            )
+            lb = (
+                f"{' / '.join(pad_pin_labels[pb])} ({pb.x},{pb.y})"
+                if pad_pin_labels.get(pb)
+                else f"({pb.x},{pb.y})"
+            )
             checks.append(
                 ContinuityCheck(
                     check_type="must_not_short",
                     risk_origin=v.risk_origin,
-                    label=f"防连锡必测: {pa.x},{pa.y} vs {pb.x},{pb.y} ({', '.join(v.involved_nets)})",
+                    label=f"防连锡必测: {la} vs {lb} ({', '.join(v.involved_nets)})",
                     pad_a=pa,
                     pad_b=pb,
                     reason=v.message,
@@ -407,9 +423,9 @@ def build_soldering_guide(
 
     # Phase 2..4: Component installation from low to tall
     phase_titles: dict[SolderingPhase, str] = {
-        "low_component": "插装低矮贴板器件（电阻/卧式元件）",
-        "ic_socket_header": "插装 IC 座 / 排针 / 接插件",
-        "tall_module": "插装高大模块 / 电解电容 / LED",
+        "low_component": "插装低矮贴板器件（电阻 / 瓷片电容 / 卧式与矮立式元件）",
+        "ic_socket_header": "插装中等高度器件（IC 座 / 排针 / 接插件 / 按键 / LED / 电解电容）",
+        "tall_module": "插装高大模块与超高器件（开发板 / 显示屏 / 电源模块 / 高立式器件）",
     }
     for ph in ("low_component", "ic_socket_header", "tall_module"):
         refs = sorted(phase_components[ph])

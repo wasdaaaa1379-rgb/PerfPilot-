@@ -21,9 +21,15 @@ dist/
 *.jpeg
 *.webp
 tmp/
-tmp_before/
 temp/
 outputs/
+
+# 快照与导出/本地工程产物（仅白名单跟踪 T2/T3 基线工程）
+**/.snapshots/
+exports/
+projects/*
+!projects/t2.perfproj.json
+!projects/t3.perfproj.json
 
 # 系统文件
 .DS_Store
