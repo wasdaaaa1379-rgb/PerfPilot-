@@ -843,3 +843,23 @@ def test_3d_viewer_threejs_arcball_drawer_xray_and_drc_cone_filtering() -> None:
     assert "riskDrcMarkers.forEach" in html_str
     assert "INFO-ADVISORY-01" in html_str
     assert "WARN-ADVISORY-01" in html_str
+
+
+def test_3d_viewer_rotation_speed_and_top_dupont_rendering() -> None:
+    """CMD-015: 3D viewer supports 2.4x default rotateSpeed, 3-level sensitivity buttons, top Dupont classification/rendering, and 100% offline."""
+    from perfpilot.export import render_3d_viewer_html
+
+    proj, cand = _solve_and_attach(build_t1_divider_led())
+    guide = build_soldering_guide(proj)
+    html_str = render_3d_viewer_html(proj, cand, guide)
+
+    assert "http://" not in html_str.lower()
+    assert "https://" not in html_str.lower()
+    assert "controls.rotateSpeed = 2.4" in html_str
+    assert 'data-rot-speed="1.4"' in html_str
+    assert 'data-rot-speed="2.4"' in html_str
+    assert 'data-rot-speed="3.4"' in html_str
+    assert "classifyTopJumperStyle" in html_str
+    assert "buildTopDupontJumper" in html_str
+    assert "正面杜邦飞线（多弯跨接，建议直接飞杜邦线）" in html_str
+    assert "正面绝缘跨线（直线 / 大直角）" in html_str

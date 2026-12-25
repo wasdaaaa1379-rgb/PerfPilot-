@@ -22,8 +22,8 @@
 - 四层 DRC 和基于规则的候选评分
 - 模拟退火布局、PathFinder 协商拥塞布线以及相关启发式优化
 - .perfproj.json 工程保存、revision 检查、快照、迁移和回滚
-- 正面/镜像背面 1:1 SVG、Markdown 焊接指南、JSON 指南数据，以及 100% 离线单文件 Three.js + ArcballControls 3D 视图 `board_3d.html`（含哑光黑胶壳「杜邦飞线」与背面银包铜线/背面弯脚/正面跨线四类线材展示、顶栏 X 光透视滑块、球面轨道翻转动画与严格排除 advisory/info 的 3D DRC 风险锥过滤）
-- 平面高墙物理布线约束（正面跨线不得跨越任何器件本体与焊盘，禁止 2.5D 叠放/模块下穿线）
+- 正面/镜像背面 1:1 SVG、Markdown 焊接指南、JSON 指南数据，以及 100% 离线单文件 Three.js + ArcballControls 3D 视图 `board_3d.html`（含哑光黑胶壳「杜邦飞线」与背面银包铜线/背面弯脚/正面跨线四类线材展示、多弯/微折正面跨线自动呈现为正面杜邦飞线、顶栏 X 光透视滑块、默认 2.4× 旋转速度与 1.4×/2.4×/3.4× 三档灵敏度、球面轨道翻转动画与严格排除 advisory/info 的 3D DRC 风险锥过滤）
+- 平面高墙物理布线约束（正面跨线不得跨越任何器件本体与焊盘，禁止 2.5D 叠放/模块下穿线；正面跨线写实化：优先直线与规整大直角，多弯/微折自动呈现为正面杜邦飞线）
 - T1 至 T6 合成基准电路及测试矩阵
 
 这些能力属于软件实现记录。它们尚未证明每类器件和每种板型都能按输出结果顺利焊接。
@@ -40,22 +40,24 @@
 
 ## 当前验证状态
 
-2026-12-25 在 CMD-012（平面高墙物理规则）与 CMD-013（3D 杜邦飞线外观、相机球面翻转与去 advisory 黄锥精修）后的同一份代码基线上完成以下自动化验证（仅代表软件自动化测试与软件 DRC 结果，不代表实物打印、焊接、上电或桌面浏览器实机手感验收通过）：
+2026-12-25 在 CMD-012（平面高墙物理规则）、CMD-013（3D 杜邦飞线外观、相机球面翻转与去 advisory 黄锥精修）与 CMD-015（正面跨线写实化：优先直线与规整大直角、多弯/微折自动呈现为正面杜邦飞线；3D 视图默认 2.4× 旋转速度与 1.4×/2.4×/3.4× 三档灵敏度）后的同一份代码基线上完成以下自动化验证（仅代表软件自动化测试与软件 DRC 结果，不代表实物打印、焊接、上电或桌面浏览器实机手感验收通过）：
 
 1. **全量默认回归**：
    - 命令：`uv run pytest -v --tb=short`
-   - 结果：`79 passed, 0 failed, 2 deselected`，耗时 `259.31s`（0:04:19）。
-   - 说明：当前测试集共 81 项，默认选择 79 项，跳过 2 项 `slow` 压测；软件默认回归全绿。补充记录：在 `tests/test_export.py` 修正前的一次运行中，`tests/test_solver.py::test_solve_t4_mixed_signal_dual_nettie_modes` 曾因时间预算边界波动偶现 `bottom_ok_wire_count=11`（断言 `<= 10`），未修改求解器或断言的情况下，最终基线完整重跑已通过。
+   - 结果：`81 passed, 0 failed, 2 deselected`，耗时 `285.76s`（0:04:45）。
+   - 说明：当前测试集共 83 项，默认选择 81 项，跳过 2 项 `slow` 压测；软件默认回归全绿。
 2. **专项压测（`-m slow`）**：
    - 命令：`uv run pytest -m slow -v -s`
-   - 结果：`2 passed, 0 failed, 79 deselected`，耗时 `143.33s`（0:02:23）。
-   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`status=partial`，`time=10.687s`，`drc=False`，`unrouted=7`，`score=None`（硬件环境：AMD64 16 cores, 13.9 GB RAM）。
-   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`success_rate=96.0% (48/50)`，`partial_rate=4.0% (2/50)`，`failed=0/50`，`crash_rate=0.0%`，`p50=2.459s`，`p95=3.006s`，`drc_consistency=100.0%`。该统计仅描述平面高墙约束下的合成随机网表分布，不代表真实电赛工程成功率或用户采用意愿。
-3. **4 份 3D 预览导出与内联脚本校验**：
+   - 结果：`2 passed, 0 failed, 81 deselected`，耗时 `150.77s`（0:02:30）。
+   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`status=partial`，`time=13.889s`，`drc=False`，`unrouted=8`，`score=None`（硬件环境：AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB）。
+   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`success_rate=100.0% (50/50)`，`partial_rate=0.0% (0/50)`，`failed=0/50`，`crash_rate=0.0%`，`p50=2.535s`，`p95=3.255s`，`drc_consistency=100.0%`。该统计仅描述平面高墙与正面跨线写实化约束下的合成随机网表分布，不代表真实电赛工程成功率或用户采用意愿。
+3. **4 份 3D 预览导出与内联脚本校验**（CMD-013 基线记录）：
    - 已刷新 `exports/preview-t1/board_3d.html`、`exports/preview-t2/board_3d.html`、`exports/preview-t3/board_3d.html`、`exports/preview-t4-res/board_3d.html`，4 份文件均满足零 `http://` / `https://` 外部引用，所有内联 `<script>` 通过 `node --check`（退出码 `0`）。
    - 风险锥 / 参考提示计数：`preview-t1`（0 风险锥 / 4 提示）、`preview-t2`（0 风险锥 / 23 提示，含 2 根杜邦飞线）、`preview-t3`（1 风险锥 / 28 提示，含 4 根杜邦飞线）、`preview-t4-res`（2 风险锥 / 43 提示，含 9 根杜邦飞线）。
 
 ### 历史记录（旧测试记录）
+
+- **2026-12-25 CMD-012+CMD-013 基线**：默认回归 `79 passed, 0 failed, 2 deselected`（`259.31s`，总计 81 项）；`-m slow` 专项压测 `2 passed, 79 deselected`（`143.33s`，30×40 `partial` `unrouted=7` `10.687s`，50 组随机 `96.0% (48/50)`、`partial_rate=4.0% (2/50)`、`p50=2.459s`、`p95=3.006s`）。
 
 - **2026-12-25 较早基线（CMD-012 平面高墙规则引入前）**：默认回归 `71 passed, 0 failed, 2 deselected`（`209.30s`）；`-m slow` 专项压测 `2 passed, 71 deselected`（`118.35s`，30×40 `partial` `unrouted=4` `15.158s`，50 组随机 `100.0% (50/50)`、`p50=1.796s`、`p95=2.442s`）。
 - **2026-12-24 历史记录**：`uv run pytest -v --tb=short` 结果为 `61 passed, 6 failed, 2 deselected`，耗时 `168.85s`（当时测试集共 69 项，默认 67 项；失败集中在导出、求解器评分及 T3/T4 布线，现已全部修复）。
@@ -63,24 +65,35 @@
 
 ## 求解器基准记录
 
-2026-12-25 在 CMD-012 平面高墙物理规则基线上采集当前 6 组默认参数（`easy_solder`）求解基准结果：
+2026-12-25 在 CMD-015 基线（正面跨线写实化）上采集的 6 组默认参数（`easy_solder`）求解基准最新实测分数：
+
+| 基准 | 分数（CMD-015 实测） | 备注 |
+| --- | ---: | --- |
+| T1 | 98.00 | CMD-015 最新实测 |
+| T2 | 84.10 | CMD-015 最新实测 |
+| T2_NE555 | 89.94 | CMD-015 最新实测 |
+| T3 | 80.11 | CMD-015 最新实测 |
+| T4_res | 61.14 | CMD-015 最新实测 |
+| T4_pad | 62.46 | CMD-015 最新实测 |
+
+### 历史记录（早期求解器基准）
+
+以下为 2026-12-25 CMD-012 基线完整指标表、较早基线（平面高墙规则前）与 2026-12-24 之前历史对照表，已被上表 CMD-015 最新实测分数取代，仅留作趋势参考：
 
 ```powershell
 uv run python -c "import time; from perfpilot.benchmarks import get_benchmark_project, build_t4_mixed_signal_board; from perfpilot.solver import solve_project; cases = [('T1', get_benchmark_project('T1')), ('T2', get_benchmark_project('T2')), ('T2_NE555', get_benchmark_project('T2_NE555')), ('T3', get_benchmark_project('T3')), ('T4_res', build_t4_mixed_signal_board('zero_ohm_resistor')), ('T4_pad', build_t4_mixed_signal_board('single_pad_bridge'))]; [print(f'{name}: status={c.solve_status} drc={c.evaluation.solderability_status} score={c.evaluation.overall_score} bridge={c.evaluation.metrics.routing_solder_bridge_risk_pairs} jp={c.evaluation.metrics.top_jumper_count} ok={c.evaluation.metrics.bottom_ok_wire_count} att={c.evaluation.metrics.max_solder_joint_attachments} dec={c.evaluation.metrics.max_decoupling_dist_grids} t={time.monotonic()-t0:.2f}s') for name, p in cases for t0 in [time.monotonic()] for c in [solve_project(p)]]"
 ```
 
-| 基准 | 求解状态 | DRC 状态 | 分数 | 桥连风险 | 正面跨线 | 杜邦飞线/OK线 | 最大焊点附着 | 去耦最大距离 | 耗时 | 稳定性备注 |
+| 基准 | 求解状态 | DRC 状态 | 分数（CMD-012） | 桥连风险 | 正面跨线 | 杜邦飞线/OK线 | 最大焊点附着 | 去耦最大距离 | 耗时 | 稳定性备注 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| T1 | success | pass_clean | 98.00 | 0 | 0 | 0 | 2 | 0.0 | 0.67 秒 | 本轮默认种子单次实测 |
-| T2 | success | pass_clean | 83.39 | 0 | 5 | 2 | 2 | 1.0 | 13.09 秒 | 本轮默认种子单次实测 |
-| T2_NE555 | success | pass_clean | 90.16 | 0 | 1 | 1 | 2 | 0.0 | 7.01 秒 | 本轮默认种子单次实测 |
-| T3 | success | pass_with_risk_confirmation | 79.76 | 0 | 10 | 4 | 2 | 0.0 | 12.00 秒 | 本轮默认种子单次实测 |
-| T4_res | success | pass_with_risk_confirmation | 62.90 | 0 | 19 | 9 | 3 | 0.0 | 12.89 秒 | 本轮单次实测通过；默认回归终跑通过（首跑曾偶现 ok=11 边界波动） |
-| T4_pad | success | pass_with_risk_confirmation | 65.77 | 0 | 15 | 9 | 3 | 0.0 | 13.00 秒 | 本轮单次实测通过；默认回归中 `test_solve_t4_mixed_signal_dual_nettie_modes` 通过 |
+| T1 | success | pass_clean | 98.00 | 0 | 0 | 0 | 2 | 0.0 | 0.67 秒 | CMD-012 默认种子单次实测 |
+| T2 | success | pass_clean | 83.39 | 0 | 5 | 2 | 2 | 1.0 | 13.09 秒 | CMD-012 默认种子单次实测 |
+| T2_NE555 | success | pass_clean | 90.16 | 0 | 1 | 1 | 2 | 0.0 | 7.01 秒 | CMD-012 默认种子单次实测 |
+| T3 | success | pass_with_risk_confirmation | 79.76 | 0 | 10 | 4 | 2 | 0.0 | 12.00 秒 | CMD-012 默认种子单次实测 |
+| T4_res | success | pass_with_risk_confirmation | 62.90 | 0 | 19 | 9 | 3 | 0.0 | 12.89 秒 | CMD-012 单次实测 |
+| T4_pad | success | pass_with_risk_confirmation | 65.77 | 0 | 15 | 9 | 3 | 0.0 | 13.00 秒 | CMD-012 单次实测 |
 
-### 历史记录（早期求解器基准）
-
-以下为 2026-12-25 较早基线（平面高墙规则前）与 2026-12-24 之前历史对照表，已被上表最新实测取代，仅留作趋势参考：
+### 历史记录（2026-12-25 较早基线与 2026-12-24 前对照）
 
 | 基准 | 2026-12-25 较早基线分数 / 状态 | 2026-12-24 前分数 / 状态 | 2026-12-24 前 OK 线 / 跳线 | 3 次稳定性（历史记录） |
 | --- | --- | --- | --- | --- |

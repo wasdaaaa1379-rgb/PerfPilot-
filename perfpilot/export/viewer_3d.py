@@ -345,6 +345,12 @@ details.drc-info-group summary {
           <input type="range" id="xray-slider" min="15" max="100" value="100">
           <span class="slider-val" id="xray-val">100%</span>
         </div>
+        <div class="section-title" style="margin-top:8px"><span>旋转灵敏度</span></div>
+        <div style="display:flex;gap:5px">
+          <button class="btn btn-sm" style="flex:1" data-rot-speed="1.4">标准 1.4×</button>
+          <button class="btn btn-sm active" style="flex:1" data-rot-speed="2.4">快 2.4×</button>
+          <button class="btn btn-sm" style="flex:1" data-rot-speed="3.4">极速 3.4×</button>
+        </div>
       </div>
 
       <div class="section">
@@ -759,6 +765,11 @@ details.drc-info-group summary {
           top_insulated: "正面绝缘跨线（平面空道）",
           bottom_insulated: "必需杜邦飞线（背面绝缘跨接）"
         }[w.kind] || w.kind;
+        if (w.kind === "top_insulated") {
+          kindCn = classifyTopJumperStyle(w.points_mm || [], PITCH) === "top_dupont"
+            ? "正面杜邦飞线（多弯跨接，建议直接飞杜邦线）"
+            : "正面绝缘跨线（直线 / 大直角）";
+        }
         box.innerHTML = '<div class="card">' +
           '<strong style="font-size:13.5px;color:#7dd3fc">' + esc(w.id) + '</strong>' +
           '<div class="kv"><span class="k">所属网络</span><span class="v">' + esc(w.net_id) + '</span></div>' +
@@ -986,7 +997,8 @@ details.drc-info-group summary {
   controls.setMouseAction("PAN", 0, "SHIFT");
   controls.cursorZoom = true;
   controls.enableAnimations = true;
-  controls.dampingFactor = 22;
+  controls.rotateSpeed = 2.4;
+  controls.dampingFactor = 18;
   controls.wMax = 20;
   controls.minDistance = 12;
   controls.maxDistance = Math.max(W, H) * 6;
@@ -1870,6 +1882,133 @@ details.drc-info-group summary {
     return wireMat;
   }
 
+  function classifyTopJumperStyle(pts2d, pitchMm) {
+    if (!pts2d || pts2d.length < 2) return "rigid";
+    var pitch = pitchMm > 1e-6 ? pitchMm : 2.54;
+    var dedup = [pts2d[0]];
+    for (var i = 1; i < pts2d.length; i++) {
+      var prev = dedup[dedup.length - 1];
+      if (Math.hypot(pts2d[i].x_mm - prev.x_mm, pts2d[i].y_mm - prev.y_mm) > 1e-4) {
+        dedup.push(pts2d[i]);
+      }
+    }
+    if (dedup.length < 2) return "rigid";
+    var simp = [dedup[0]];
+    for (var i = 1; i < dedup.length - 1; i++) {
+      var a = simp[simp.length - 1];
+      var b = dedup[i];
+      var c = dedup[i + 1];
+      var ux = b.x_mm - a.x_mm, uy = b.y_mm - a.y_mm;
+      var vx = c.x_mm - b.x_mm, vy = c.y_mm - b.y_mm;
+      var lu = Math.hypot(ux, uy), lv = Math.hypot(vx, vy);
+      var cross = Math.abs(ux * vy - uy * vx);
+      var dot = ux * vx + uy * vy;
+      if (cross <= 1e-4 * lu * lv && dot >= 0) continue;
+      simp.push(b);
+    }
+    simp.push(dedup[dedup.length - 1]);
+    var bends = Math.max(0, simp.length - 2);
+    if (bends === 0) return "rigid";
+    var minSegMm = Infinity;
+    for (var i = 1; i < simp.length; i++) {
+      var segLen = Math.hypot(simp[i].x_mm - simp[i - 1].x_mm, simp[i].y_mm - simp[i - 1].y_mm);
+      if (segLen < minSegMm) minSegMm = segLen;
+    }
+    var minArmGrids = minSegMm / pitch;
+    if (bends === 1 && minArmGrids >= 1.8) return "rigid";
+    return "top_dupont";
+  }
+
+  function buildTopDupontJumper(grp, w, pts2d, stack, wireMats) {
+    // Vertical matte-black Dupont square plastic housings (~1.85x1.85x4.2mm) on top empty holes + upward-arched soft wire
+    var first = pts2d[0], last = pts2d[pts2d.length - 1];
+    var x0 = toWX(first.x_mm), z0 = toWZ(first.y_mm);
+    var x1 = toWX(last.x_mm), z1 = toWZ(last.y_mm);
+
+    var housingW = 1.85;
+    var housingH = 4.2;
+    var housingHalf = housingW * 0.5;
+    var pinBotY = -HALF_T - 0.35;
+    var housingBotY = HALF_T + 0.35;
+    var housingTopY = housingBotY + housingH;
+
+    var dupontHousingMat = new THREE.MeshStandardMaterial({
+      color: 0x161a21,
+      metalness: 0.06,
+      roughness: 0.68,
+      emissive: new THREE.Color(0x000000),
+      emissiveIntensity: 0.0
+    });
+    dupontHousingMat.userData = { baseEmissive: new THREE.Color(0x000000), baseEmissiveIntensity: 0.0 };
+    wireMats.push(dupontHousingMat);
+
+    var ends = [[x0, z0], [x1, z1]];
+    for (var eIdx = 0; eIdx < ends.length; eIdx++) {
+      var ex = ends[eIdx][0], ez = ends[eIdx][1];
+      var pinMesh = addCylY(grp, ex, ez, pinBotY, housingBotY + 0.15, 0.24, 0.24, 8, MAT_SILVER);
+      pinMesh.userData = { pickKind: "wire", wireId: w.id };
+      pickableWireMeshes.push(pinMesh);
+      var shellMesh = addBoxMesh(
+        grp,
+        ex - housingHalf, housingBotY, ez - housingHalf,
+        ex + housingHalf, housingTopY, ez + housingHalf,
+        dupontHousingMat
+      );
+      shellMesh.userData = { pickKind: "wire", wireId: w.id };
+      pickableWireMeshes.push(shellMesh);
+    }
+
+    var cordHex = getNetHexColor(w.net_id, false);
+    var wireMat = new THREE.MeshStandardMaterial({
+      color: cordHex,
+      roughness: 0.36,
+      metalness: 0.05,
+      emissive: new THREE.Color(cordHex),
+      emissiveIntensity: 0.12
+    });
+    wireMat.userData = { baseEmissive: new THREE.Color(cordHex), baseEmissiveIntensity: 0.12 };
+    wireMats.push(wireMat);
+
+    var spanDist = Math.hypot(x1 - x0, z1 - z0);
+    var exitTopY = housingTopY + 1.05 + Math.min(1.8, stack * 0.4);
+    var baseArchY = housingTopY + 2.35 + stack * 1.5;
+    var archExtra = Math.min(5.2, 1.3 + spanDist * 0.11);
+
+    var ctrlPts = [
+      new THREE.Vector3(x0, housingTopY - 0.12, z0),
+      new THREE.Vector3(x0, exitTopY, z0)
+    ];
+    if (pts2d.length <= 2) {
+      ctrlPts.push(new THREE.Vector3((x0 + x1) * 0.5, baseArchY + archExtra, (z0 + z1) * 0.5));
+    } else {
+      var segLens = [0];
+      var totalLen = 0;
+      for (var k = 1; k < pts2d.length; k++) {
+        var dl = Math.hypot(pts2d[k].x_mm - pts2d[k - 1].x_mm, pts2d[k].y_mm - pts2d[k - 1].y_mm);
+        totalLen += dl;
+        segLens.push(totalLen);
+      }
+      totalLen = Math.max(totalLen, 1e-3);
+      for (var k = 1; k < pts2d.length - 1; k++) {
+        var frac = segLens[k] / totalLen;
+        var wy = baseArchY + Math.sin(Math.PI * frac) * archExtra;
+        ctrlPts.push(new THREE.Vector3(toWX(pts2d[k].x_mm), wy, toWZ(pts2d[k].y_mm)));
+      }
+    }
+    ctrlPts.push(new THREE.Vector3(x1, exitTopY, z1));
+    ctrlPts.push(new THREE.Vector3(x1, housingTopY - 0.12, z1));
+
+    var curve = new THREE.CatmullRomCurve3(ctrlPts, false, "centripetal", 0.5);
+    var wireR = Math.max(0.42, (w.diameter_mm || 0.7) * 0.52);
+    var segCount = Math.max(16, Math.min(120, Math.round(curve.getLength() * 2.8)));
+    var tubeGeo = new THREE.TubeGeometry(curve, segCount, wireR, 10, false);
+    var wireMesh = new THREE.Mesh(tubeGeo, wireMat);
+    wireMesh.userData = { pickKind: "wire", wireId: w.id };
+    grp.add(wireMesh);
+    pickableWireMeshes.push(wireMesh);
+    return wireMat;
+  }
+
   function buildWireObject(w) {
     var pts2d = w.points_mm || [];
     if (pts2d.length < 2) return null;
@@ -1934,26 +2073,30 @@ details.drc-info-group summary {
         pickableWireMeshes.push(mesh);
       }
     } else if (w.kind === "top_insulated") {
-      var archY = HALF_T + 0.88 + r + stack * (w.diameter_mm + 0.55);
-      var first = pts2d[0], last = pts2d[pts2d.length - 1];
-      addCylY(grp, toWX(first.x_mm), toWZ(first.y_mm), -HALF_T - 0.5, archY, r * 0.52, r * 0.52, 8, MAT_SILVER);
-      addCylY(grp, toWX(last.x_mm), toWZ(last.y_mm), -HALF_T - 0.5, archY, r * 0.52, r * 0.52, 8, MAT_SILVER);
-      path3d.push([toWX(first.x_mm), HALF_T + 0.35, toWZ(first.y_mm)]);
-      for (var i = 0; i < pts2d.length; i++) path3d.push([toWX(pts2d[i].x_mm), archY, toWZ(pts2d[i].y_mm)]);
-      path3d.push([toWX(last.x_mm), HALF_T + 0.35, toWZ(last.y_mm)]);
-      var colHex = getNetHexColor(w.net_id, false);
-      mat = new THREE.MeshStandardMaterial({
-        color: colHex, roughness: 0.36, metalness: 0.06,
-        emissive: new THREE.Color(colHex), emissiveIntensity: 0.08
-      });
-      mat.userData = { baseEmissive: mat.emissive.clone(), baseEmissiveIntensity: mat.emissiveIntensity };
-      wireMats.push(mat);
-      var tubeGeo = buildRoundedTubeGeometry(path3d, Math.max(0.42, r), 10);
-      if (tubeGeo) {
-        var mesh = new THREE.Mesh(tubeGeo, mat);
-        mesh.userData = { pickKind: "wire", wireId: w.id };
-        grp.add(mesh);
-        pickableWireMeshes.push(mesh);
+      if (classifyTopJumperStyle(pts2d, PITCH) === "top_dupont") {
+        mat = buildTopDupontJumper(grp, w, pts2d, stack, wireMats);
+      } else {
+        var archY = HALF_T + 0.88 + r + stack * (w.diameter_mm + 0.55);
+        var first = pts2d[0], last = pts2d[pts2d.length - 1];
+        addCylY(grp, toWX(first.x_mm), toWZ(first.y_mm), -HALF_T - 0.5, archY, r * 0.52, r * 0.52, 8, MAT_SILVER);
+        addCylY(grp, toWX(last.x_mm), toWZ(last.y_mm), -HALF_T - 0.5, archY, r * 0.52, r * 0.52, 8, MAT_SILVER);
+        path3d.push([toWX(first.x_mm), HALF_T + 0.35, toWZ(first.y_mm)]);
+        for (var i = 0; i < pts2d.length; i++) path3d.push([toWX(pts2d[i].x_mm), archY, toWZ(pts2d[i].y_mm)]);
+        path3d.push([toWX(last.x_mm), HALF_T + 0.35, toWZ(last.y_mm)]);
+        var colHex = getNetHexColor(w.net_id, false);
+        mat = new THREE.MeshStandardMaterial({
+          color: colHex, roughness: 0.36, metalness: 0.06,
+          emissive: new THREE.Color(colHex), emissiveIntensity: 0.08
+        });
+        mat.userData = { baseEmissive: mat.emissive.clone(), baseEmissiveIntensity: mat.emissiveIntensity };
+        wireMats.push(mat);
+        var tubeGeo = buildRoundedTubeGeometry(path3d, Math.max(0.42, r), 10);
+        if (tubeGeo) {
+          var mesh = new THREE.Mesh(tubeGeo, mat);
+          mesh.userData = { pickKind: "wire", wireId: w.id };
+          grp.add(mesh);
+          pickableWireMeshes.push(mesh);
+        }
       }
     } else {
       // bottom_insulated: Dupont flying jumper wire with matte-black housings + softly arched insulated cord
@@ -2152,6 +2295,18 @@ details.drc-info-group summary {
   });
   document.getElementById("xray-slider").addEventListener("input", function (e) {
     applyXrayAlpha((parseInt(e.target.value, 10) || 100) / 100);
+  });
+
+  document.querySelectorAll("[data-rot-speed]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var spd = parseFloat(btn.getAttribute("data-rot-speed"));
+      if (!isNaN(spd) && spd > 0) {
+        controls.rotateSpeed = spd;
+      }
+      document.querySelectorAll("[data-rot-speed]").forEach(function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+    });
   });
 
   document.getElementById("btn-theme-phenolic").addEventListener("click", function () {

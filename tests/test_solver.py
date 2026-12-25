@@ -961,3 +961,175 @@ def test_spacious_large_board_spatial_spread_and_high_wall_compliance() -> None:
         for v in cand.evaluation.violations
     )
 
+
+def test_top_jumper_prefers_straight_or_clean_l_bend_over_multi_bend() -> None:
+    """General behavioral test: when crossing a bottom barrier on Layer 1, router prefers straight/clean L-bend over multi-bend jogs."""
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.drc.evaluator import evaluate_candidate
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION, GridPoint
+    from perfpilot.models.constraints import DesignConstraints, NetRule
+    from perfpilot.models.layout import PlacementItem
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.router import route_board
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="XW1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XW2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XT1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XT2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="NET_WALL",
+                    name="NET_WALL",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XW1", logical_pin="1"), NetNode(refdes="XW2", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="NET_TOP",
+                    name="NET_TOP",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XT1", logical_pin="1"), NetNode(refdes="XT2", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_W1",
+                    name="FL_W1",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XW1", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_W2",
+                    name="FL_W2",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XW2", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_T1",
+                    name="FL_T1",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XT1", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_T2",
+                    name="FL_T2",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XT2", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+
+    def _place(refdes: str, origin: GridPoint, rotation: int) -> PlacementItem:
+        fp = fps["axial_0.25w"]
+        var = next(v for v in fp.mounting_variants if v.variant_id == "axial_flat_3")
+        pin_map = {
+            p.physical_pin: gk.place_local_pin_to_grid(origin, p.dx, p.dy, rotation)
+            for p in var.pins
+        }
+        body = [gk.transform_local_rect_to_board_mm(r, origin, rotation, board) for r in var.body_rects_mm]
+        court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, origin, rotation, board)
+        return PlacementItem(
+            refdes=refdes,
+            variant_id=var.variant_id,
+            origin=origin,
+            rotation=rotation,
+            pin_grid_map=pin_map,
+            occupied_body_rects_mm=body,
+            occupied_courtyard_mm=court,
+        )
+
+    # XW1.1=(1,7) and XW2.1=(16,7) form a long horizontal Layer-0 barrier across y=7.
+    # XT1.1=(7,4) and XT2.1=(10,10) must cross y=7 via a Layer-1 top jumper.
+    placements = [
+        _place("XW1", GridPoint(x=1, y=7), 90),
+        _place("XW2", GridPoint(x=16, y=7), 90),
+        _place("XT1", GridPoint(x=7, y=4), 180),
+        _place("XT2", GridPoint(x=10, y=10), 0),
+    ]
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-top-jumper-clean-geometry",
+        name="Synthetic Top Jumper Straight vs Multi-Bend Preference",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            net_routing_rules=[
+                NetRule(net_id="NET_WALL", forbid_top_jumper=True, forbid_bottom_ok_wire=True),
+                NetRule(net_id="NET_TOP", forbid_bottom_ok_wire=True),
+            ]
+        ),
+    )
+
+    rt = route_board(proj, placements, strategy_profile="easy_solder")
+    rep = evaluate_candidate(proj, placements, rt, strategy_profile="easy_solder")
+    assert rt.unrouted_nets == []
+    assert rep.drc_passed is True
+    assert rep.metrics.routing_solder_bridge_risk_pairs == 0
+    top_jps = [jp for jp in rt.top_insulated_jumpers if jp.net_id == "NET_TOP"]
+    assert len(top_jps) >= 1
+    for jp in top_jps:
+        # Compress collinear waypoints and verify straight (0 bends) or clean L-bend (1 bend, arms >= 2 grids)
+        pts = list(jp.waypoints)
+        simp = [pts[0]]
+        for idx in range(1, len(pts) - 1):
+            a, b, c = simp[-1], pts[idx], pts[idx + 1]
+            if (b.x - a.x) * (c.y - b.y) == (b.y - a.y) * (c.x - b.x):
+                continue
+            simp.append(b)
+        simp.append(pts[-1])
+        bends = max(0, len(simp) - 2)
+        assert bends <= 1, f"Expected straight or single L-bend top jumper, got {bends} bends: {simp}"
+        if bends == 1:
+            min_arm = min(
+                abs(simp[i].x - simp[i - 1].x) + abs(simp[i].y - simp[i - 1].y)
+                for i in range(1, len(simp))
+            )
+            assert min_arm >= 2, f"Expected clean L-bend with arms >= 2 grids, got min_arm={min_arm}: {simp}"
+

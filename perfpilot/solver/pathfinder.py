@@ -754,6 +754,7 @@ def run_pathfinder_routing(
         h_weight: float = 1.0,
         local_bare_ends: Mapping[int, int] | None = None,
         top_via_cost: float | None = None,
+        prefer_clean_top_jumper: bool = False,
     ) -> list[_NetSegmentPlan] | None:
         nonlocal _astar_gen
         _astar_gen += 1
@@ -780,6 +781,34 @@ def run_pathfinder_routing(
                 v = _cell_bridge_risk_count(c, nid)
                 risk_cache[c] = v
             return v
+
+        def _top_seg_stats(st: int) -> tuple[int, int]:
+            """Trace current contiguous Layer 1 top-jumper segment along par_arr.
+
+            Returns (top_bends, cur_arm_len): number of 90-deg bends already taken on
+            the current top segment, and grid length of the most recent straight arm.
+            """
+            d0 = pdir_arr[st]
+            if d0 < 0 or d0 >= 4:
+                return 0, 0
+            bends = 0
+            cur_arm = 0
+            counting_cur_arm = True
+            prev_d = d0
+            cur_s = st
+            while cur_s >= n_cells:
+                cd = pdir_arr[cur_s]
+                if cd < 0 or cd >= 4:
+                    break
+                if cd == prev_d:
+                    if counting_cur_arm:
+                        cur_arm += 1
+                else:
+                    bends += 1
+                    counting_cur_arm = False
+                    prev_d = cd
+                cur_s = par_arr[cur_s]
+            return bends, cur_arm
 
         pq: list[tuple[float, int]] = []
         heappush = heapq.heappush
@@ -933,6 +962,10 @@ def run_pathfinder_routing(
                             heappush(pq, (ng + h_weight * h_cur, st_up))
             else:
                 # Layer 1 (top_jumper)
+                top_bends = 0
+                cur_arm_len = 0
+                if pdir != -1 and pdir < 4:
+                    top_bends, cur_arm_len = _top_seg_stats(state)
                 edge_flags = top_edge_ok[cell]
                 for d_idx, nc in cell_dir_neighbors[cell]:
                     if not edge_flags[d_idx]:
@@ -942,7 +975,17 @@ def run_pathfinder_routing(
                         continue
                     over_top = max(0, top_occ + 1 - max_top_stack)
                     pres_t = 1.0 + pres_fac * over_top
-                    bend_pen = 0.45 if (pdir != -1 and pdir < 4 and pdir != d_idx) else 0.0
+                    if pdir != -1 and pdir < 4 and pdir != d_idx:
+                        if prefer_clean_top_jumper:
+                            bend_pen = 2.4 + (4.8 * top_bends if top_bends >= 1 else 0.0)
+                            if cur_arm_len <= 1:
+                                bend_pen += 3.5
+                        else:
+                            bend_pen = 0.65 + (1.1 * top_bends if top_bends >= 1 else 0.0)
+                            if cur_arm_len <= 1:
+                                bend_pen += 0.8
+                    else:
+                        bend_pen = 0.0
                     step_c = (top_step_cost + hist_top[nc]) * pres_t + bend_pen
                     st_next = n_cells + nc
                     ng = cur_g + step_c
@@ -977,11 +1020,17 @@ def run_pathfinder_routing(
                     if not (strict and (foreign > 0 or hole_occ_cnt > 0 or tot_att > max_att)):
                         over = foreign + hole_occ_cnt + (1 if tot_att > max_att else 0)
                         pres_d = 1.0 + pres_fac * over
+                        short_land_pen = (
+                            (3.0 if prefer_clean_top_jumper else 0.6)
+                            if (top_bends >= 1 and cur_arm_len <= 1)
+                            else 0.0
+                        )
                         down_c = (
                             (1.2 + hist_hole[cell] + hist_pad[cell]) * pres_d
                             + adj_w * down_risk
                             + (hist_bridge[cell] if (use_bridge_hist and cell not in target_set0) else 0.0)
                             + (crit_att_penalty if tot_att >= crit_att else 0.0)
+                            + short_land_pen
                         )
                         ng = cur_g + down_c
                         if seen[cell] != gen or ng + 1e-9 < g_arr[cell]:
@@ -1011,6 +1060,7 @@ def run_pathfinder_routing(
         adj_risk_override: float | None = None,
         use_bridge_hist: bool = False,
         top_via_override: float | None = None,
+        prefer_clean_top_jumper: bool = False,
     ) -> _NetRoutePlan:
         nid = net.net_id
         rule = net_rules.get(nid)
@@ -1097,6 +1147,7 @@ def run_pathfinder_routing(
                 h_weight=h_w,
                 local_bare_ends=local_bare_ends,
                 top_via_cost=top_via_override,
+                prefer_clean_top_jumper=prefer_clean_top_jumper,
             )
             if new_segs is None:
                 disc = [list(target_grp), *[list(g) for g in remaining]]
@@ -2020,7 +2071,29 @@ def run_pathfinder_routing(
         if not any_reordered:
             break
 
-    # Phase 4.6c: Top-Jumper Reduction Pass (replace stale top jumpers with clean bottom silver-plated copper wires)
+    # Phase 4.6c: Top-Jumper Reduction & Geometry Simplification Pass
+    def _top_jumper_complexity(plan: _NetRoutePlan) -> tuple[int, int, int]:
+        dupont_cnt = 0
+        bend_sum = 0
+        top_len = 0
+        for seg in plan.segments:
+            if seg.layer != 1:
+                continue
+            top_len += max(0, len(seg.cells) - 1)
+            wps = compress_grid_waypoints(seg.cells, cols)
+            bends = max(0, len(wps) - 2)
+            bend_sum += bends
+            if bends >= 2:
+                dupont_cnt += 1
+            elif bends == 1:
+                min_arm = min(
+                    abs(wps[i].x - wps[i - 1].x) + abs(wps[i].y - wps[i - 1].y)
+                    for i in range(1, len(wps))
+                )
+                if min_arm <= 1:
+                    dupont_cnt += 1
+        return (dupont_cnt, bend_sum, top_len)
+
     jp_nets = [
         net
         for net in routable_nets
@@ -2039,12 +2112,19 @@ def run_pathfinder_routing(
         old_jp = sum(1 for s in pl.segments if s.layer == 1)
         if old_jp == 0 or pl.ok_wires:
             continue
+        old_cplx = _top_jumper_complexity(pl)
         _apply_plan(pl, -1)
-        cand_pl = _route_single_net_2layer(net, pres_fac, strict=True, hard_zero_bridge_risk=True)
+        cand_pl = _route_single_net_2layer(
+            net,
+            pres_fac,
+            strict=True,
+            hard_zero_bridge_risk=True,
+            prefer_clean_top_jumper=True,
+        )
         accepted_jp = False
         if cand_pl.connected and not cand_pl.ok_wires and _net_bridge_risk_pairs(nid, cand_pl) == 0:
             new_jp = sum(1 for s in cand_pl.segments if s.layer == 1)
-            if new_jp < old_jp:
+            if new_jp < old_jp or (new_jp == old_jp and _top_jumper_complexity(cand_pl) < old_cplx):
                 plans[nid] = cand_pl
                 _apply_plan(cand_pl, +1)
                 if not _check_top_stacks_exact(cand_pl):
