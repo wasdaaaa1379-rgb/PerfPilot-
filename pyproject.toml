@@ -1,7 +1,7 @@
 [project]
 name = "perfpilot"
 version = "0.1.0"
-description = "PerfPilot V1.0 — 洞洞板智能自动规划系统"
+description = "PerfPilot 0.1 prototype — local CLI for perfboard planning and soldering-guide export"
 requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2",

@@ -125,3 +125,839 @@ def test_verification_gate_and_multi_strategy() -> None:
     assert len(multi) == 3
     assert all(c.solve_status == "success" for c in multi)
     assert [c.strategy_profile for c in multi]  # all 3 ranked cleanly
+
+
+def test_router_avoids_critical_solder_attachments_when_alternative_exists() -> None:
+    """General behavioral test: router prefers branching at an empty pad over creating a 3-attachment critical joint."""
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.drc.evaluator import evaluate_candidate
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION, GridPoint
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.layout import PlacementItem
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.router import route_board
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="XA",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XB",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XC",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="BUS_3PIN",
+                    name="BUS_3PIN",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="XA", logical_pin="1"),
+                        NetNode(refdes="XB", logical_pin="1"),
+                        NetNode(refdes="XC", logical_pin="1"),
+                    ],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="RET_A",
+                    name="RET_A",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XA", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="RET_B",
+                    name="RET_B",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XB", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="RET_C",
+                    name="RET_C",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XC", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-crit-att-avoid",
+        name="Synthetic 3-pin Bus Critical Attachment Avoidance",
+        created_at="2026-12-24T00:00:00+08:00",
+        updated_at="2026-12-24T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+
+    def _place(refdes: str, origin: GridPoint, rotation: int) -> PlacementItem:
+        fp = fps["axial_0.25w"]
+        var = next(v for v in fp.mounting_variants if v.variant_id == "axial_flat_3")
+        pin_map = {
+            p.physical_pin: gk.place_local_pin_to_grid(origin, p.dx, p.dy, rotation)
+            for p in var.pins
+        }
+        body = [gk.transform_local_rect_to_board_mm(r, origin, rotation, board) for r in var.body_rects_mm]
+        court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, origin, rotation, board)
+        return PlacementItem(
+            refdes=refdes,
+            variant_id=var.variant_id,
+            origin=origin,
+            rotation=rotation,
+            pin_grid_map=pin_map,
+            occupied_body_rects_mm=body,
+            occupied_courtyard_mm=court,
+        )
+
+    # Pin 1 positions on BUS_3PIN: XA=(2,4), XB=(6,4), XC=(6,8) — open pads exist around (4,4)/(6,6)
+    placements = [
+        _place("XA", GridPoint(x=2, y=4), 90),
+        _place("XB", GridPoint(x=6, y=4), 270),
+        _place("XC", GridPoint(x=6, y=8), 90),
+    ]
+    routing = route_board(proj, placements, strategy_profile="easy_solder")
+    report = evaluate_candidate(proj, placements, routing, strategy_profile="easy_solder")
+
+    assert routing.unrouted_nets == []
+    assert report.drc_passed is True
+    assert report.software_solderable is True
+    assert report.metrics.max_solder_joint_attachments < proj.scoring_config.critical_solder_attachments
+    assert not any(v.code == "solder_joint_at_limit" for v in report.violations)
+    assert report.solderability_status == "pass_clean"
+
+
+def test_router_exempts_same_comp_adjacent_pins_and_eliminates_bare_bridge_risk() -> None:
+    """General behavioral test: same-component adjacent pins fan out cleanly on Layer 0 with zero routing bridge risk."""
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.drc.evaluator import evaluate_candidate
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION, GridPoint
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.layout import PlacementItem
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.router import route_board
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="XH1",
+                    part_def_id="conn_header_3p",
+                    footprint_id="header_1x3",
+                    value="1x3",
+                    preferred_variant_id="standard",
+                ),
+                ComponentInstance(
+                    refdes="XR1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XR2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XR3",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="SIG_A",
+                    name="SIG_A",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XH1", logical_pin="1"), NetNode(refdes="XR1", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="SIG_B",
+                    name="SIG_B",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XH1", logical_pin="2"), NetNode(refdes="XR2", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="SIG_C",
+                    name="SIG_C",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XH1", logical_pin="3"), NetNode(refdes="XR3", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FLOAT_1",
+                    name="FLOAT_1",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XR1", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FLOAT_2",
+                    name="FLOAT_2",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XR2", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FLOAT_3",
+                    name="FLOAT_3",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XR3", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-same-comp-adj-fanout",
+        name="Synthetic Same-Component Adjacent Pin Fanout",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+
+    def _place(refdes: str, fp_id: str, var_id: str, origin: GridPoint, rotation: int) -> PlacementItem:
+        fp = fps[fp_id]
+        var = next(v for v in fp.mounting_variants if v.variant_id == var_id)
+        pin_map = {
+            p.physical_pin: gk.place_local_pin_to_grid(origin, p.dx, p.dy, rotation)
+            for p in var.pins
+        }
+        body = [gk.transform_local_rect_to_board_mm(r, origin, rotation, board) for r in var.body_rects_mm]
+        court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, origin, rotation, board)
+        return PlacementItem(
+            refdes=refdes,
+            variant_id=var.variant_id,
+            origin=origin,
+            rotation=rotation,
+            pin_grid_map=pin_map,
+            occupied_body_rects_mm=body,
+            occupied_courtyard_mm=court,
+        )
+
+    # XH1 pins at (6,4), (7,4), (8,4) — all adjacent on the same component; targets spaced cleanly below
+    placements = [
+        _place("XH1", "header_1x3", "standard", GridPoint(x=6, y=4), 0),
+        _place("XR1", "axial_0.25w", "axial_flat_3", GridPoint(x=3, y=9), 90),
+        _place("XR2", "axial_0.25w", "axial_flat_3", GridPoint(x=7, y=9), 90),
+        _place("XR3", "axial_0.25w", "axial_flat_3", GridPoint(x=11, y=9), 90),
+    ]
+    routing = route_board(proj, placements, strategy_profile="easy_solder")
+    report = evaluate_candidate(proj, placements, routing, strategy_profile="easy_solder")
+
+    assert routing.unrouted_nets == []
+    assert report.drc_passed is True
+    assert report.software_solderable is True
+    assert report.metrics.routing_solder_bridge_risk_pairs == 0
+    assert report.metrics.bottom_ok_wire_count == 0
+    assert report.solderability_status == "pass_clean"
+
+
+def test_router_controlled_ok_wire_fallback_and_forbid_rule() -> None:
+    """General behavioral test: cross-component adjacent pins fall back cleanly to OK wires unless forbidden by NetRule."""
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.drc.evaluator import evaluate_candidate
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION, GridPoint
+    from perfpilot.models.constraints import DesignConstraints, NetRule
+    from perfpilot.models.layout import PlacementItem
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.router import route_board
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="XA1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XA2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XB1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+                ComponentInstance(
+                    refdes="XB2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_flat_3",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="NET_L",
+                    name="NET_L",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XA1", logical_pin="1"), NetNode(refdes="XA2", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="NET_R",
+                    name="NET_R",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XB1", logical_pin="1"), NetNode(refdes="XB2", logical_pin="1")],
+                    net_status="normal",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_A1",
+                    name="FL_A1",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XA1", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_A2",
+                    name="FL_A2",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XA2", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_B1",
+                    name="FL_B1",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XB1", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="FL_B2",
+                    name="FL_B2",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="XB2", logical_pin="2")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+
+    def _place(refdes: str, origin: GridPoint, rotation: int) -> PlacementItem:
+        fp = fps["axial_0.25w"]
+        var = next(v for v in fp.mounting_variants if v.variant_id == "axial_flat_3")
+        pin_map = {
+            p.physical_pin: gk.place_local_pin_to_grid(origin, p.dx, p.dy, rotation)
+            for p in var.pins
+        }
+        body = [gk.transform_local_rect_to_board_mm(r, origin, rotation, board) for r in var.body_rects_mm]
+        court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, origin, rotation, board)
+        return PlacementItem(
+            refdes=refdes,
+            variant_id=var.variant_id,
+            origin=origin,
+            rotation=rotation,
+            pin_grid_map=pin_map,
+            occupied_body_rects_mm=body,
+            occupied_courtyard_mm=court,
+        )
+
+    # XA1.1=(5,5) and XB1.1=(6,5) are pins of DIFFERENT components at Manhattan distance 1 on different nets
+    placements = [
+        _place("XA1", GridPoint(x=5, y=5), 180),
+        _place("XB1", GridPoint(x=6, y=5), 0),
+        _place("XA2", GridPoint(x=3, y=10), 90),
+        _place("XB2", GridPoint(x=9, y=10), 90),
+    ]
+
+    # Case 1: allow_bottom_insulated_wire=True -> controlled OK-wire fallback eliminates cross-component bridge risk
+    proj_allow = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-ok-fallback-allow",
+        name="Synthetic Controlled OK-Wire Fallback",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+    rt_allow = route_board(proj_allow, placements, strategy_profile="easy_solder")
+    rep_allow = evaluate_candidate(proj_allow, placements, rt_allow, strategy_profile="easy_solder")
+    assert rt_allow.unrouted_nets == []
+    assert rep_allow.drc_passed is True
+    assert rep_allow.software_solderable is True
+    assert rep_allow.metrics.routing_solder_bridge_risk_pairs == 0
+    assert 1 <= rep_allow.metrics.bottom_ok_wire_count <= 2
+
+    # Case 2: forbid_bottom_ok_wire=True on NET_L -> router strictly honors NetRule (zero OK wires on NET_L)
+    proj_forbid = proj_allow.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                net_routing_rules=[NetRule(net_id="NET_L", forbid_bottom_ok_wire=True)]
+            )
+        }
+    )
+    rt_forbid = route_board(proj_forbid, placements, strategy_profile="easy_solder")
+    rep_forbid = evaluate_candidate(proj_forbid, placements, rt_forbid, strategy_profile="easy_solder")
+    assert rt_forbid.unrouted_nets == []
+    assert rep_forbid.drc_passed is True
+    assert not any(w.net_id == "NET_L" for w in rt_forbid.bottom_insulated_wires)
+    assert not any(v.code == "net_forbid_bottom_ok_wire" for v in rep_forbid.violations)
+
+
+def test_fast_estimate_routing_score_no_dead_zone_and_monotonic() -> None:
+    """General behavioral test: high-density fast estimator has no 0-score dead zone and strictly prefers fewer OK/jumpers."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION, GridPoint
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.layout import (
+        BottomInsulatedWire,
+        RoutingSolution,
+        TopInsulatedJumper,
+        UnroutedNet,
+    )
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.engine import _fast_estimate_routing_score
+
+    board = get_board_preset("perf_9x15cm")
+    comps = [
+        ComponentInstance(
+            refdes=f"XR{i}",
+            part_def_id="res_generic",
+            footprint_id="axial_0.25w",
+            value="1k",
+            preferred_variant_id="axial_flat_3",
+        )
+        for i in range(1, 27)
+    ]
+    nets = [
+        NetDef(
+            net_id=f"N{i}",
+            name=f"N{i}",
+            net_class="signal",
+            nodes=[
+                NetNode(refdes=f"XR{i}", logical_pin="1"),
+                NetNode(refdes=f"XR{i + 1}", logical_pin="2"),
+            ],
+            net_status="normal",
+            verified_by_user=True,
+        )
+        for i in range(1, 26)
+    ]
+    netlist = apply_confirm_verified(CanonicalNetlist(source_type="manual", components=comps, nets=nets))
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-fast-est-monotonic",
+        name="Synthetic High-Density Fast Score Monotonicity",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+
+    def _make_rt(n_ok: int, n_jp: int, n_unrouted: int = 0) -> RoutingSolution:
+        ok_wires = [
+            BottomInsulatedWire(
+                wire_id=f"ok_{i}",
+                net_id=f"N{(i % 25) + 1}",
+                start_pad=GridPoint(x=1, y=1),
+                end_pad=GridPoint(x=4, y=1),
+                waypoints=[GridPoint(x=1, y=1), GridPoint(x=4, y=1)],
+                length_mm=7.62,
+            )
+            for i in range(n_ok)
+        ]
+        jumpers = [
+            TopInsulatedJumper(
+                jumper_id=f"jp_{i}",
+                net_id=f"N{(i % 25) + 1}",
+                start_hole=GridPoint(x=2, y=2),
+                end_hole=GridPoint(x=5, y=2),
+                waypoints=[GridPoint(x=2, y=2), GridPoint(x=5, y=2)],
+                length_mm=7.62,
+            )
+            for i in range(n_jp)
+        ]
+        unrouted = [
+            UnroutedNet(net_id=f"N{i + 1}", disconnected_components=[], reason="blocked")
+            for i in range(n_unrouted)
+        ]
+        return RoutingSolution(
+            bottom_insulated_wires=ok_wires,
+            top_insulated_jumpers=jumpers,
+            unrouted_nets=unrouted,
+        )
+
+    # Even in the extreme high-OK/high-JP regime (where legacy linear formula clamped to 0.0 dead zone),
+    # scores must remain strictly separated and strictly monotonic.
+    sc_ok30_jp30 = _fast_estimate_routing_score(proj, [], _make_rt(30, 30), "easy_solder", bridge_risk_pairs=0)
+    sc_ok21_jp30 = _fast_estimate_routing_score(proj, [], _make_rt(21, 30), "easy_solder", bridge_risk_pairs=0)
+    sc_ok11_jp30 = _fast_estimate_routing_score(proj, [], _make_rt(11, 30), "easy_solder", bridge_risk_pairs=0)
+    sc_ok11_jp15 = _fast_estimate_routing_score(proj, [], _make_rt(11, 15), "easy_solder", bridge_risk_pairs=0)
+    sc_ok11_br2 = _fast_estimate_routing_score(proj, [], _make_rt(11, 15), "easy_solder", bridge_risk_pairs=2)
+    sc_unrouted = _fast_estimate_routing_score(proj, [], _make_rt(11, 15, n_unrouted=1), "easy_solder", bridge_risk_pairs=0)
+
+    assert sc_ok11_jp30 > sc_ok21_jp30 > sc_ok30_jp30
+    assert (sc_ok11_jp30 - sc_ok21_jp30) > 5.0
+    assert (sc_ok21_jp30 - sc_ok30_jp30) > 5.0
+    assert sc_ok11_jp15 > sc_ok11_jp30
+    assert sc_ok11_jp15 > sc_ok11_br2
+    assert sc_ok11_br2 > sc_unrouted
+
+
+def test_default_and_compact_strategy_forbid_upright_axial_and_uturn_bent_leads() -> None:
+    """General test: default allow_upright_axial=False forbids upright axial variants even in compact mode,
+    and bent leads never form U-turn / multi-bend detours."""
+    from perfpilot.drc.grid_state import count_path_bends
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k"),
+                ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k"),
+                ComponentInstance(
+                    refdes="R3",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                    preferred_variant_id="axial_upright_2",  # must be overridden to flat when allow_upright_axial=False
+                ),
+                ComponentInstance(refdes="D1", part_def_id="diode_1n4148", footprint_id="axial_diode_do35", value="1N4148"),
+            ],
+            nets=[
+                NetDef(
+                    net_id="VIN",
+                    name="VIN",
+                    net_class="power",
+                    nodes=[NetNode(refdes="R1", logical_pin="1"), NetNode(refdes="R3", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="MID",
+                    name="MID",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="R1", logical_pin="2"), NetNode(refdes="R2", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="OUT",
+                    name="OUT",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="R3", logical_pin="2"), NetNode(refdes="D1", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[NetNode(refdes="R2", logical_pin="2"), NetNode(refdes="D1", logical_pin="2")],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-no-upright-flat",
+        name="Synthetic Flat Axial Enforcement",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+    assert proj.constraints.craft_preferences.allow_upright_axial is False
+
+    for strat in ("easy_solder", "compact"):
+        cand = solve_project(proj, strategy_profile=strat)  # type: ignore[arg-type]
+        assert cand.solve_status == "success", cand.evaluation.violations
+        assert cand.evaluation.software_solderable is True
+        for pl in cand.placements:
+            assert "upright" not in pl.variant_id, f"{pl.refdes} used forbidden upright variant {pl.variant_id}"
+            assert pl.variant_id.startswith("axial_flat_")
+        for br in cand.routing.bent_lead_bridges:
+            md = abs(br.path_points[-1].x - br.path_points[0].x) + abs(br.path_points[-1].y - br.path_points[0].y)
+            assert br.bend_length_grids == md, f"Bent lead {br.bridge_id} has non-monotonic detour ({br.bend_length_grids} > {md})"
+            assert count_path_bends(br.path_points) <= 1, f"Bent lead {br.bridge_id} has >1 bend"
+
+
+def test_spacious_large_board_spatial_spread_and_high_wall_compliance() -> None:
+    """General test: a spacious large board with >=22 components spreads out across the board (not corner-squeezed)
+    while staying 100% compliant with high-wall top rules and zero bridge risk."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, FunctionalGroup, IsolationRule
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_9x15cm")
+    comps = [
+        ComponentInstance(refdes="XA1", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="OP1"),
+        ComponentInstance(refdes="XA2", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="OP2"),
+        ComponentInstance(refdes="XH1", part_def_id="conn_header_4p", footprint_id="header_1x4", value="IN_HDR"),
+        ComponentInstance(refdes="XH2", part_def_id="conn_header_4p", footprint_id="header_1x4", value="OUT_HDR"),
+        *[
+            ComponentInstance(refdes=f"XR{i}", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k")
+            for i in range(1, 15)
+        ],
+        *[
+            ComponentInstance(refdes=f"XC{i}", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF")
+            for i in range(1, 9)
+        ],
+    ]  # 26 components on 32x54 board
+    nets = [
+        NetDef(
+            net_id="VCC",
+            name="VCC",
+            net_class="power",
+            nodes=[
+                NetNode(refdes="XH1", logical_pin="1"),
+                NetNode(refdes="XA1", logical_pin="8"),
+                NetNode(refdes="XA2", logical_pin="8"),
+                NetNode(refdes="XC1", logical_pin="1"),
+                NetNode(refdes="XC2", logical_pin="1"),
+                NetNode(refdes="XH2", logical_pin="1"),
+            ],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="GND",
+            name="GND",
+            net_class="ground",
+            nodes=[
+                NetNode(refdes="XH1", logical_pin="2"),
+                NetNode(refdes="XA1", logical_pin="4"),
+                NetNode(refdes="XA2", logical_pin="4"),
+                NetNode(refdes="XH2", logical_pin="2"),
+                *[NetNode(refdes=f"XC{i}", logical_pin="2") for i in range(1, 9)],
+            ],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S1",
+            name="S1",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XH1", logical_pin="3"), NetNode(refdes="XR1", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S2",
+            name="S2",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XR1", logical_pin="2"), NetNode(refdes="XR2", logical_pin="1"), NetNode(refdes="XA1", logical_pin="3")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S3",
+            name="S3",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XA1", logical_pin="2"), NetNode(refdes="XR2", logical_pin="2"), NetNode(refdes="XR3", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S4",
+            name="S4",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XA1", logical_pin="1"), NetNode(refdes="XR3", logical_pin="2"), NetNode(refdes="XR4", logical_pin="1"), NetNode(refdes="XC3", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S5",
+            name="S5",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XR4", logical_pin="2"), NetNode(refdes="XA1", logical_pin="5"), NetNode(refdes="XR5", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S6",
+            name="S6",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XA1", logical_pin="6"), NetNode(refdes="XR5", logical_pin="2"), NetNode(refdes="XR6", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S7",
+            name="S7",
+            net_class="analog_sensitive",
+            nodes=[NetNode(refdes="XA1", logical_pin="7"), NetNode(refdes="XR6", logical_pin="2"), NetNode(refdes="XR7", logical_pin="1"), NetNode(refdes="XC4", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S8",
+            name="S8",
+            net_class="signal",
+            nodes=[NetNode(refdes="XR7", logical_pin="2"), NetNode(refdes="XA2", logical_pin="3"), NetNode(refdes="XR8", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S9",
+            name="S9",
+            net_class="signal",
+            nodes=[NetNode(refdes="XA2", logical_pin="2"), NetNode(refdes="XR8", logical_pin="2"), NetNode(refdes="XR9", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S10",
+            name="S10",
+            net_class="signal",
+            nodes=[NetNode(refdes="XA2", logical_pin="1"), NetNode(refdes="XR9", logical_pin="2"), NetNode(refdes="XR10", logical_pin="1"), NetNode(refdes="XC5", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S11",
+            name="S11",
+            net_class="signal",
+            nodes=[NetNode(refdes="XR10", logical_pin="2"), NetNode(refdes="XA2", logical_pin="5"), NetNode(refdes="XR11", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S12",
+            name="S12",
+            net_class="signal",
+            nodes=[NetNode(refdes="XA2", logical_pin="6"), NetNode(refdes="XR11", logical_pin="2"), NetNode(refdes="XR12", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S13",
+            name="S13",
+            net_class="signal",
+            nodes=[NetNode(refdes="XA2", logical_pin="7"), NetNode(refdes="XR12", logical_pin="2"), NetNode(refdes="XR13", logical_pin="1"), NetNode(refdes="XC6", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S14",
+            name="S14",
+            net_class="signal",
+            nodes=[NetNode(refdes="XR13", logical_pin="2"), NetNode(refdes="XR14", logical_pin="1"), NetNode(refdes="XH2", logical_pin="3"), NetNode(refdes="XC7", logical_pin="1")],
+            verified_by_user=True,
+        ),
+        NetDef(
+            net_id="S15",
+            name="S15",
+            net_class="signal",
+            nodes=[NetNode(refdes="XR14", logical_pin="2"), NetNode(refdes="XH1", logical_pin="4"), NetNode(refdes="XH2", logical_pin="4"), NetNode(refdes="XC8", logical_pin="1")],
+            verified_by_user=True,
+        ),
+    ]
+    netlist = apply_confirm_verified(CanonicalNetlist(source_type="manual", components=comps, nets=nets))
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-spacious-large-spread",
+        name="Synthetic Spacious Large-Board Spread",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            functional_groups=[
+                FunctionalGroup(group_id="g_stage1", name="Stage 1", domain="analog", member_refdes=["XA1", "XH1"]),
+                FunctionalGroup(group_id="g_stage2", name="Stage 2", domain="signal", member_refdes=["XA2", "XH2"]),
+            ],
+            isolation_rules=[IsolationRule(group_a_id="g_stage1", group_b_id="g_stage2", min_gap_grids=3)],
+        ),
+    )
+
+    cand = solve_project(proj)
+    assert cand.solve_status == "success", [
+        (v.code, v.message) for v in cand.evaluation.violations if v.severity == "error"
+    ]
+    assert cand.evaluation.software_solderable is True
+    assert cand.routing.unrouted_nets == []
+    assert cand.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
+    assert all("upright" not in pl.variant_id for pl in cand.placements)
+    assert cand.evaluation.metrics.board_area_utilization >= 0.35
+    assert not any(
+        v.severity == "error"
+        and v.code
+        in (
+            "jumper_flush_conflict",
+            "jumper_adjustable_conflict",
+            "clearance_keepout_conflict",
+            "insulated_stack_overload",
+            "insulated_stack_height_exceeded",
+        )
+        for v in cand.evaluation.violations
+    )
+

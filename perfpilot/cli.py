@@ -1,8 +1,9 @@
-"""Typer CLI for PerfPilot V1.0 (import, benchmark, solve, drc, export, migrate, rollback, verify)."""
+"""Typer CLI for PerfPilot 0.1 prototype (import, benchmark, solve, drc, export, migrate, rollback, verify)."""
 
 from __future__ import annotations
 
 import datetime as dt
+import webbrowser
 from pathlib import Path
 from typing import Optional
 
@@ -13,6 +14,7 @@ from perfpilot.drc import evaluate_candidate
 from perfpilot.export import (
     ExportBlockedError,
     ExportPathError,
+    export_3d_viewer_file,
     export_manufacturing_package,
     resolve_candidate,
 )
@@ -38,7 +40,7 @@ from perfpilot.storage import (
 
 app = typer.Typer(
     name="perfpilot",
-    help="PerfPilot V1.0 — 洞洞板智能自动规划命令行工具",
+    help="PerfPilot 0.1 原型 — 洞洞板规划命令行工具",
     no_args_is_help=True,
 )
 
@@ -97,7 +99,7 @@ def import_netlist_cmd(
 
 @app.command("benchmark")
 def benchmark_cmd(
-    bench_name: str = typer.Argument(..., help="基准电路名称: T1|T2|T2_NE555|T3|T4|T5"),
+    bench_name: str = typer.Argument(..., help="基准电路名称: T1|T2|T2_NE555|T3|T4|T5|T6"),
     out: Path = typer.Option(..., "--out", "-o", help="输出 .perfproj.json 路径"),
     net_tie_mode: str = typer.Option(
         "single_pad_bridge",
@@ -105,7 +107,7 @@ def benchmark_cmd(
         help="T4 NetTie 模式: single_pad_bridge|zero_ohm_resistor",
     ),
 ) -> None:
-    """生成 T1~T5 电赛标准基准工程文件。"""
+    """生成 T1~T6 电赛基准工程文件。"""
     key = bench_name.upper()
     if key == "T4":
         doc = build_t4_mixed_signal_board(net_tie_mode=net_tie_mode)  # type: ignore[arg-type]
@@ -242,8 +244,13 @@ def export_cmd(
         "--overwrite-policy",
         help="覆盖策略: versioned_filename|fail_if_exists|overwrite_within_export_dir",
     ),
+    include_3d: bool = typer.Option(
+        True,
+        "--include-3d/--no-3d",
+        help="是否生成离线交互式 3D 洞洞板视图 (board_3d.html)",
+    ),
 ) -> None:
-    """导出 1:1 正面/镜像背面 SVG 纸模与 DAG 焊接指南。"""
+    """导出 1:1 正面/镜像背面 SVG 纸模、DAG 焊接指南与离线 3D 视图。"""
     project = load_project(project_file)
     ws_root = workspace_root or project_file.resolve().parent
     try:
@@ -252,6 +259,7 @@ def export_cmd(
             workspace_root=ws_root,
             candidate_id=candidate_id,
             overwrite_policy=overwrite_policy,  # type: ignore[arg-type]
+            include_3d_viewer=include_3d,
         )
     except (ExportBlockedError, ExportPathError, KeyError, ValueError, FileExistsError) as exc:
         typer.echo(f"导出被拦截: {exc}", err=True)
@@ -276,6 +284,47 @@ def export_cmd(
     typer.echo(f"  镜像背面 1:1 SVG: {res.back_mirror_svg_path}")
     typer.echo(f"  焊接指南 MD: {res.guide_md_path}")
     typer.echo(f"  焊接指南 JSON: {res.guide_json_path}")
+    if res.viewer_3d_html_path is not None:
+        typer.echo(f"  离线 3D 视图 HTML: {res.viewer_3d_html_path}")
+
+
+@app.command("preview-3d")
+def preview_3d_cmd(
+    project_file: Path = typer.Argument(..., exists=True, help=".perfproj.json 工程文件"),
+    workspace_root: Optional[Path] = typer.Option(
+        None, "--workspace-root", "-w", help="工作区根目录（默认工程文件所在目录）"
+    ),
+    candidate_id: Optional[str] = typer.Option(None, "--candidate-id", help="指定候选方案 ID"),
+    overwrite_policy: str = typer.Option(
+        "versioned_filename",
+        "--overwrite-policy",
+        help="覆盖策略: versioned_filename|fail_if_exists|overwrite_within_export_dir",
+    ),
+    open_browser: bool = typer.Option(
+        False, "--open", help="生成后在默认浏览器中打开离线 3D 视图"
+    ),
+) -> None:
+    """生成离线单文件交互式 3D 洞洞板视图 (board_3d.html)。"""
+    project = load_project(project_file)
+    ws_root = workspace_root or project_file.resolve().parent
+    try:
+        guide, html_path = export_3d_viewer_file(
+            project,
+            workspace_root=ws_root,
+            candidate_id=candidate_id,
+            overwrite_policy=overwrite_policy,  # type: ignore[arg-type]
+        )
+    except (ExportBlockedError, ExportPathError, KeyError, ValueError, FileExistsError) as exc:
+        typer.echo(f"3D 预览生成被拦截: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if guide.unacknowledged_risks:
+        typer.echo(
+            f"[重要风险提示] 存在 {len(guide.unacknowledged_risks)} 项未确认高危警告，已在 3D 视图中标注。"
+        )
+    typer.echo(f"离线 3D 视图 HTML: {html_path}")
+    if open_browser:
+        webbrowser.open(html_path.as_uri())
 
 
 @app.command("migrate")

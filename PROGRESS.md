@@ -1,84 +1,102 @@
-# PerfPilot V1.0 开发进度清单
+# PerfPilot 开发进度
 
-> **最新同步（2026-12-24，基线提交 `eac02e0`）**：阶段 1～5、体检报告整改（唯一几何内核 + DRC 盲区与边角加固）、求解器升级（SA 模拟退火 + 正交正面跳线 + NumPy 加速 + `solder_joints` 落盘 + 15s 硬超时）、以及阶段 6.1/6.2 自动化测试矩阵均**已全部完成并全绿通过**（默认回归 `66 passed, 2 deselected`，专项压测 `2 passed`）。新会话**无需重复返工**上述内容，直接从 **阶段 6.3（T2/T3 最新 1:1 纸模与焊接包导出 + 实物实焊验收）** 推进即可。
+> 状态记录日期为 2026-12-25。当天已重跑全量默认回归、`-m slow` 专项压测与 6 组求解器基准，结果见“当前验证状态”和“求解器基准记录”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，软件自动化测试通过与样机实焊通过分开表述。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
 
-- [x] **阶段 1**：数据结构与坐标内核
-- [x] **阶段 2**：电赛元件库、网表导入与 5 个测试电路
-- [x] **阶段 3**：物理 DRC 裁判与评分
-- [x] **阶段 4**：自动布局布线核心算法（SA 模拟退火 + 正交正面跳线 + NumPy 加速 + 15s 硬超时 + `solder_joints` 落盘）
-- [x] **阶段 5**：导出 1:1 纸模 / 镜像背视图 / 焊接清单与命令行运行
-- [ ] **阶段 6（V1.0 收口）**：专项测试矩阵、DRC 闭环与实物实焊验收
-  - [x] **阶段 6.1**：DRC 裁判闭环补齐（`isolation_rules`、`grounding_rules`、`NetRule.max_length_grids / forbid_top_jumper / forbid_bottom_ok_wire`、`clearance_keepout_mm`、`solder_access_zones` 与 3 大盲区 + 边角二次加固）
-  - [x] **阶段 6.2**：落地 `DESIGN.md` §6.2 十类自动化专项测试矩阵（边界尺寸、`30×40` 高密度压测、物理/绝缘/NetTie/连锡专项、50 组随机稳定性、故障注入）
-  - [ ] **阶段 6.3（当前唯一剩余 V1.0 收口项）**：使用最新求解器导出 **T2（NE5532 运放滤波板）** 与 **T3（STM32+OLED 模块板）** 完整 1:1 SVG 纸模与焊接指南包，清理旧 `tmp_before/` 临时文件，完成 50mm/25.40mm 打印标尺校验与手工实焊验收并回写 `prototype_verified = true`
-    - 已清理旧 `tmp_before/`、修复 SVG 头部折行/换脚对照表/极性正交短杠与万用表物理引脚标注缺陷、补齐 2 项导出回归测试、刷新 `projects/t2.perfproj.json`（`70.45 / pass_clean`）与 `projects/t3.perfproj.json`（`61.52`）及 `exports/bench-t2/`、`exports/bench-t3/` 制造包，当前仅剩线下 1:1 打印标尺校验、手工实焊验收与 `verify` 回写 `prototype_verified = true`。
+## 当前阶段
 
----
+| 项目 | 状态 |
+| --- | --- |
+| 本地 CLI、网表导入、工程存储 | 已实现原型 |
+| 布局、布线、DRC 与启发式评分 | 已实现原型 |
+| SVG 纸模、Markdown/JSON 焊接指南与离线 3D 视图（`board_3d.html`） | 已实现（软件导出，未完成实机手感与实焊验收） |
+| 标准导出流程中的离线交互式 HTML 焊台（`soldering_bench.html`） | 未实现 |
+| perfsketch YAML 与 Protel .tel 输入 | 未实现 |
+| T2/T3 打印比例检查及实物焊接 | 未完成，属于 V1.0 收口条件 |
+| 学生首次使用与复用意愿验证 | 未记录 |
 
-## 已完成功能与关键文件（阶段 1 ~ 5）
+## 已实现能力
 
-- **工程配置**：`pyproject.toml`（`uv` 管理依赖：`pydantic>=2`、`numpy`、`networkx`、`typer`、`pytest`；已设 `package = false` + `pythonpath = ["."]` 规避 Windows 中文路径 `.pth` 编码问题）。
-- **唯一几何与镜像内核**：`perfpilot/geometry_kernel.py`
-  - 孔位↔毫米换算（`grid_to_mm` / `mm_to_grid`）、顺时针 0/90/180/270° 旋转、翻书式镜像（`x_back = cols - 1 - x_front, y_back = y_front`）、矩形并集碰撞与线段距离计算。
-- **Pydantic v2 核心数据结构**：`perfpilot/models/`
-  - `common.py`, `board.py`, `parts.py`, `netlist.py`, `constraints.py`, `layout.py`, `guide.py`, `project.py`
-  - 已落实 `AGENTS.md` 3 处修正、全套 4.11 模型不变量校验，以及基于 RFC 8785 + SHA-256 的 `compute_candidate_content_hash`。
-- **电赛元件库、网表导入与基准电路**：
-  - `perfpilot/library/`（`boards.py`, `footprints.py`, `parts.py`）：淘宝 2×8 / 5×7 / 7×9 / 9×15cm 洞洞板预设，逻辑器件与纯物理封装彻底解耦。
-  - `perfpilot/ingestion.py`：支持 JSON / CSV / KiCad `.net`（兼容立创导出）导入、NC 与单脚悬空区分、以及强制核对门禁（支持 `--confirm-verified` / `confirm_verified=True`）。
-  - `perfpilot/benchmarks.py`：T1~T5 五套电赛标准电路（含 NE555 对照及 T4 双模式 NetTie）。
-- **四层硬门控 DRC 与可配置评分**：`perfpilot/drc/`
-  - `grid_state.py`, `checks.py`, `scoring.py`, `evaluator.py`
-  - 覆盖几何、双图电气（`conductive_graph` + `component_terminal_graph`）、三档焊接连锡风险与工艺时序检查，严格输出 `pass_clean / pass_with_risk_confirmation / blocked_invalid` 三态结果。
-- **自动布局布线求解器**：`perfpilot/solver/`
-  - `placement.py`, `router.py`, `engine.py`
-  - 支持锁件预检、SA 模拟退火布局与合法换脚/运放子单元互换、NumPy 栅格/矩形加速、多源 A* 背面裸线/弯脚/背面 30AWG OK 线（控叠层≤2与总高≤1.5mm）/正交正面绝缘跳线、双模式 NetTie，以及拥挤斥力反馈闭环。
-- **1:1 纸模、镜像背视图与焊接指南导出**：`perfpilot/export/`
-  - `guide_builder.py`, `svg_renderer.py`, `exporter.py`
-  - 依赖 DAG 焊接指南（两段式留脚防堵孔、换脚强制 `format_pin_label` 物理引脚标注、NetTie 显式指引、万用表 `must_be_connected`/`must_not_short` 检查表、`candidate_content_hash` 防过期、硬门控 DRC 拦截 `blocked_invalid` 导出）。
-  - 1:1 毫米级正面装配图与翻书式镜像背视图 SVG（严格经 `geometry_kernel` 变换，内置 X/Y 50mm 标尺、10 孔间隔 25.40mm 校验标尺、`TOP-L` 角标、极性镜像符号及“严禁适应页面”警告），支持 `<workspace>/exports/<project_id>/` 沙箱与覆盖策略。
-- **本地工程存储、快照回滚与 Schema 迁移**：`perfpilot/storage.py`
-  - `.perfproj.json` 原子写盘、乐观版本检查（`RevisionConflictError`）、`.snapshots/` 写前备份与字节级哈希一致回滚、`2.0.0 → 2.1.0 → 2.2.0` 链式迁移（含写前备份、未映射字段保留、风险状态补全与异常原子回滚）以及实焊验收记录 `record_prototype_verification`。
-- **Typer 命令行工具**：`perfpilot/cli.py`, `perfpilot/__main__.py`
-  - 支持 `uv run python -m perfpilot <import|benchmark|solve|drc|export|migrate|rollback|verify>` 全流程操作。
-- **几何内核统一与 DRC 盲区封堵加固**：
-  - 所有 2D 几何计算（含线段-矩形相交、线段交点、正交路径展开、离散网格段/区间扫描叠线检测、NumPy 批量矩形重叠与坐标轴计算）已全部统一收归 `perfpilot/geometry_kernel.py`，删除 `placement.py` 私自手写的坐标/矩形函数，切断 `router.py` 对 `drc/checks.py` 的反向依赖。
-  - 封堵 3 个 DRC 漏检盲区并二次加固边角场景：长直压缩裸线/弯脚路径先逐格展开再查异网平行连锡（覆盖无裸线连接的异网器件引脚焊盘）与 2~3 格直弯脚跨占孔冲突（`sequence_conflict`）；绝缘线叠层检查改为离散网格段+区间扫描，彻底拦截 3 根共线错位叠线，且同时超层数与超总高时并列报出两个硬错误；正式接通 `clearance_keepout_mm`（几何硬拦截、非贴板/非可调件正面跳线硬拦截与摆件避让）与 `solder_access_zones`（含方向锥区旋转与器件本体/OK 线遮挡预警）。
-  - 修复 `tests/test_cli.py` 在 Windows GBK 环境下的 UTF-8 子进程解码问题，并在 `tests/test_drc.py` 与 `tests/test_geometry_kernel.py` 补齐防复发回归测试（含叠线超层+超高并列告警、方向锥区旋转本体遮挡及非贴板件 `clearance_keepout_mm` 拦截跳线）。
+- Python 3.11+、uv 管理依赖，命令入口为 python -m perfpilot
+- JSON、CSV、KiCad 风格 .net 网表导入，含器件映射和人工核对门禁
+- 常用洞洞板、器件和封装模型
+- 四层 DRC 和基于规则的候选评分
+- 模拟退火布局、PathFinder 协商拥塞布线以及相关启发式优化
+- .perfproj.json 工程保存、revision 检查、快照、迁移和回滚
+- 正面/镜像背面 1:1 SVG、Markdown 焊接指南、JSON 指南数据，以及 100% 离线单文件 Three.js + ArcballControls 3D 视图 `board_3d.html`（含哑光黑胶壳「杜邦飞线」与背面银包铜线/背面弯脚/正面跨线四类线材展示、顶栏 X 光透视滑块、球面轨道翻转动画与严格排除 advisory/info 的 3D DRC 风险锥过滤）
+- 平面高墙物理布线约束（正面跨线不得跨越任何器件本体与焊盘，禁止 2.5D 叠放/模块下穿线）
+- T1 至 T6 合成基准电路及测试矩阵
 
-## 测试运行方式
+这些能力属于软件实现记录。它们尚未证明每类器件和每种板型都能按输出结果顺利焊接。
 
-在 `PerfPilot/` 目录下运行：
+## 未完成事项
+
+1. 对 T2（NE5532 运放滤波板）和 T3（STM32 加 OLED 模块板）导出的纸模进行 1:1 打印，测量 X/Y 校准标尺。
+2. 按焊接指南完成实物样机，记录器件、线材、板型、工具、耗时、失败点、返工和通断/上电结果。
+3. 让未参与开发的同学独立完成一次流程，观察导入映射、镜像理解和焊接步骤中的困惑。
+4. 持续维护 T1–T4 基准结果与工程文件（如 `projects/t2.perfproj.json`、`projects/t3.perfproj.json`）的同步，并按实焊反馈校准启发式约束。
+5. 再评估交互焊台、草图输入、.tel 导入和图形界面的优先级。
+
+在完成第 1、2 项之前，不应将 prototype_verified 标记为 true。
+
+## 当前验证状态
+
+2026-12-25 在 CMD-012（平面高墙物理规则）与 CMD-013（3D 杜邦飞线外观、相机球面翻转与去 advisory 黄锥精修）后的同一份代码基线上完成以下自动化验证（仅代表软件自动化测试与软件 DRC 结果，不代表实物打印、焊接、上电或桌面浏览器实机手感验收通过）：
+
+1. **全量默认回归**：
+   - 命令：`uv run pytest -v --tb=short`
+   - 结果：`79 passed, 0 failed, 2 deselected`，耗时 `259.31s`（0:04:19）。
+   - 说明：当前测试集共 81 项，默认选择 79 项，跳过 2 项 `slow` 压测；软件默认回归全绿。补充记录：在 `tests/test_export.py` 修正前的一次运行中，`tests/test_solver.py::test_solve_t4_mixed_signal_dual_nettie_modes` 曾因时间预算边界波动偶现 `bottom_ok_wire_count=11`（断言 `<= 10`），未修改求解器或断言的情况下，最终基线完整重跑已通过。
+2. **专项压测（`-m slow`）**：
+   - 命令：`uv run pytest -m slow -v -s`
+   - 结果：`2 passed, 0 failed, 79 deselected`，耗时 `143.33s`（0:02:23）。
+   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`status=partial`，`time=10.687s`，`drc=False`，`unrouted=7`，`score=None`（硬件环境：AMD64 16 cores, 13.9 GB RAM）。
+   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`success_rate=96.0% (48/50)`，`partial_rate=4.0% (2/50)`，`failed=0/50`，`crash_rate=0.0%`，`p50=2.459s`，`p95=3.006s`，`drc_consistency=100.0%`。该统计仅描述平面高墙约束下的合成随机网表分布，不代表真实电赛工程成功率或用户采用意愿。
+3. **4 份 3D 预览导出与内联脚本校验**：
+   - 已刷新 `exports/preview-t1/board_3d.html`、`exports/preview-t2/board_3d.html`、`exports/preview-t3/board_3d.html`、`exports/preview-t4-res/board_3d.html`，4 份文件均满足零 `http://` / `https://` 外部引用，所有内联 `<script>` 通过 `node --check`（退出码 `0`）。
+   - 风险锥 / 参考提示计数：`preview-t1`（0 风险锥 / 4 提示）、`preview-t2`（0 风险锥 / 23 提示，含 2 根杜邦飞线）、`preview-t3`（1 风险锥 / 28 提示，含 4 根杜邦飞线）、`preview-t4-res`（2 风险锥 / 43 提示，含 9 根杜邦飞线）。
+
+### 历史记录（旧测试记录）
+
+- **2026-12-25 较早基线（CMD-012 平面高墙规则引入前）**：默认回归 `71 passed, 0 failed, 2 deselected`（`209.30s`）；`-m slow` 专项压测 `2 passed, 71 deselected`（`118.35s`，30×40 `partial` `unrouted=4` `15.158s`，50 组随机 `100.0% (50/50)`、`p50=1.796s`、`p95=2.442s`）。
+- **2026-12-24 历史记录**：`uv run pytest -v --tb=short` 结果为 `61 passed, 6 failed, 2 deselected`，耗时 `168.85s`（当时测试集共 69 项，默认 67 项；失败集中在导出、求解器评分及 T3/T4 布线，现已全部修复）。
+- **更早历史记录**：默认回归 `66 passed, 2 deselected`，专项压测 `2 passed, 61 deselected`；旧 30×40 高密度案例记录为 42 器件、85 条多端网络、`partial`、13 条未布通、`16.703s`；旧 50 组随机网表记录为成功率 100%、p50 `2.527s`、p95 `2.659s`。
+
+## 求解器基准记录
+
+2026-12-25 在 CMD-012 平面高墙物理规则基线上采集当前 6 组默认参数（`easy_solder`）求解基准结果：
 
 ```powershell
-# 日常默认回归（自动跳过 slow 压测）
-uv run pytest -v
-
-# 专项压测（30x40 高密度 + 50 组随机网表稳定性）
-uv run pytest -m slow -v -s
+uv run python -c "import time; from perfpilot.benchmarks import get_benchmark_project, build_t4_mixed_signal_board; from perfpilot.solver import solve_project; cases = [('T1', get_benchmark_project('T1')), ('T2', get_benchmark_project('T2')), ('T2_NE555', get_benchmark_project('T2_NE555')), ('T3', get_benchmark_project('T3')), ('T4_res', build_t4_mixed_signal_board('zero_ohm_resistor')), ('T4_pad', build_t4_mixed_signal_board('single_pad_bridge'))]; [print(f'{name}: status={c.solve_status} drc={c.evaluation.solderability_status} score={c.evaluation.overall_score} bridge={c.evaluation.metrics.routing_solder_bridge_risk_pairs} jp={c.evaluation.metrics.top_jumper_count} ok={c.evaluation.metrics.bottom_ok_wire_count} att={c.evaluation.metrics.max_solder_joint_attachments} dec={c.evaluation.metrics.max_decoupling_dist_grids} t={time.monotonic()-t0:.2f}s') for name, p in cases for t0 in [time.monotonic()] for c in [solve_project(p)]]"
 ```
 
-当前 `tests/` 下共 12 个测试文件（总计 68 项测试）：
-- 默认回归 `uv run pytest -v`：**66 passed, 2 deselected in 179.35s**（全绿通过）。
-- 专项压测 `uv run pytest -m slow -v -s`：**2 项全部通过**（`2 passed, 61 deselected in 148.70s`；本机环境 AMD64 16 cores / 13.9 GB RAM）：
-  - `30×40` 高密度压测（42 器件、85 条真实多端网）：`status=partial`、`time=16.703s`、`unrouted=13`、`software_solderable=False`（无崩溃、诚实返回）。
-  - 50 组随机网表稳定性（10～30 器件、全多端网 + CLI 抽检）：`success_rate=100.0% (50/50)`、`partial_rate=0.0%`、`crash_rate=0.0%`、`p50=2.527s`、`p95=2.659s`、`drc_consistency=100.0%`。
+| 基准 | 求解状态 | DRC 状态 | 分数 | 桥连风险 | 正面跨线 | 杜邦飞线/OK线 | 最大焊点附着 | 去耦最大距离 | 耗时 | 稳定性备注 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| T1 | success | pass_clean | 98.00 | 0 | 0 | 0 | 2 | 0.0 | 0.67 秒 | 本轮默认种子单次实测 |
+| T2 | success | pass_clean | 83.39 | 0 | 5 | 2 | 2 | 1.0 | 13.09 秒 | 本轮默认种子单次实测 |
+| T2_NE555 | success | pass_clean | 90.16 | 0 | 1 | 1 | 2 | 0.0 | 7.01 秒 | 本轮默认种子单次实测 |
+| T3 | success | pass_with_risk_confirmation | 79.76 | 0 | 10 | 4 | 2 | 0.0 | 12.00 秒 | 本轮默认种子单次实测 |
+| T4_res | success | pass_with_risk_confirmation | 62.90 | 0 | 19 | 9 | 3 | 0.0 | 12.89 秒 | 本轮单次实测通过；默认回归终跑通过（首跑曾偶现 ok=11 边界波动） |
+| T4_pad | success | pass_with_risk_confirmation | 65.77 | 0 | 15 | 9 | 3 | 0.0 | 13.00 秒 | 本轮单次实测通过；默认回归中 `test_solve_t4_mixed_signal_dual_nettie_modes` 通过 |
 
-## 求解器 T2 / T4 质量与确定性收敛（`easy_solder, timeout_sec=15.0, seed=42`）
+### 历史记录（早期求解器基准）
 
-| 基准 | 分数 | 耗时 | ok | jp | len | bd | sn | br | dec | sol | sig | nea | cmp | gate | 3× 稳定性 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| `T1` | 95.10 | 0.28s | 0 | 0 | 23 | 4 | 1 | 0 | 0 | 100.0 | 99.4 | 84.8 | 90.2 | `pass_clean` | 保持不退化 |
-| `T2` | **70.83** | 13.31s | **2** | 2 | 100 | 10 | 43 | 0 | 1 | 100.0 | 70.2 | 25.0 | 55.4 | `pass_with_risk_confirmation` | 3/3：`70.83 / 70.83 / 70.83`（`ok=2`） |
-| `T2_NE555` | 81.03 | 3.77s | 2 | 1 | 55 | 9 | 22 | 0 | 0 | 97.0 | 86.8 | 48.5 | 78.9 | `pass_clean` | 保持不退化（`U1.pin_swap_map == {}`） |
-| `T3` | 61.52 | 12.81s | 4 | 5 | 304 | 31 | 29 | 0 | 0 | 100.0 | 82.6 | 0.0 | 0.0 | `pass_with_risk_confirmation` | 保持不退化 |
-| `T4_res` | **50.42** | 13.19s | 9 | 9 | 423 | 60 | 99 | 0 | 0 | 94.0 | 40.6 | 0.0 | 0.0 | `pass_with_risk_confirmation` | 3 次：`50.42 / 50.42 / 49.52` |
-| `T4_pad` | **50.96** | 13.80s | 10 | 8 | 328 | 65 | 102 | 0 | 0 | 96.0 | 38.8 | 0.0 | 0.0 | `pass_with_risk_confirmation` | 3/3：`50.96 / 50.96 / 50.96` |
-| `T5` | — | 0.00s | — | — | — | — | — | — | — | — | — | — | — | `blocked_invalid` | `failed / locked_conflict` |
+以下为 2026-12-25 较早基线（平面高墙规则前）与 2026-12-24 之前历史对照表，已被上表最新实测取代，仅留作趋势参考：
 
-核心结构性改进（未改动 `perfpilot/drc/` 任何文件）：
-- `perfpilot/solver/placement.py`：贪心初筛 `multipin3` / `isolation_rules` 增加无损包围盒早停剪枝；新增可选 `sa_max_steps` 参数（默认 `None`，保留原 1100 步退火曲线并固定 1 轮确定性后置坐标下降），消除 `T2`/`T4` 墙钟 SA 抖动。
-- `perfpilot/solver/engine.py`：
-  - 跟踪 `best_valid_seed` 与 `best_screen_rt` 传给 polish，修复此前误用 `seed=42` 与重复 `pbase` 布线问题。
-  - `T2`（`10 <= n_comp <= 18`）：`sa_max_steps=1000`、`edge_pref`/`prox_rule` 过滤前移至 `[:prop_lim]` 切片之前、`compact_1grid` 优先 `{}`、在 `ok` 下降或 `dec` 增大时立即重排 `trouble`；主循环结束后增加 1-shot **原点锚定 180° 翻转**后置 pass（`C5` 从 `(13,8) r270` 翻至 `r90` 消除 `OK GND`，稳定达到 `70.83, ok=2`）。
-  - `T4`（`n_comp >= 25`）：`sa_max_steps=800`、`n_screen=4`、`reserve_deep=8.0`、`buffer_sec=0.7`；新增 `_fast_polish_large_board`，跳过中间 DRC，对短 OK（`mh <= 4`）/ 敏感网优先的 2-pin 无源器件做 `rr=1` `±1` 微移筛选并由 `rr=4` 复核（避免此前 `rr=1` 与 `rr=4` 混比误拒），稳定拿下 `T4_pad 50.96` 与 `T4_res 50.42`。
+| 基准 | 2026-12-25 较早基线分数 / 状态 | 2026-12-24 前分数 / 状态 | 2026-12-24 前 OK 线 / 跳线 | 3 次稳定性（历史记录） |
+| --- | --- | --- | --- | --- |
+| T1 | 97.57 / pass_clean | 95.10 / pass_clean | 0 / 0 | 记录为不退化 |
+| T2 | 84.27 / pass_clean | 70.83 / pass_with_risk_confirmation | 2 / 2 | 70.83 / 70.83 / 70.83 |
+| T2_NE555 | 88.42 / pass_clean | 81.03 / pass_clean | 2 / 1 | 记录为不退化 |
+| T3 | 79.11 / pass_clean | 61.52 / pass_with_risk_confirmation | 4 / 5 | 记录为不退化 |
+| T4_res | 64.83 / pass_with_risk_confirmation | 50.42 / pass_with_risk_confirmation | 9 / 9 | 50.42 / 50.42 / 49.52 |
+| T4_pad | 61.66 / pass_with_risk_confirmation | 50.96 / pass_with_risk_confirmation | 10 / 8 | 50.96 / 50.96 / 50.96 |
+| T5 | — / blocked_invalid | — / blocked_invalid | — | 锁件冲突 |
+
+### 记录差异与边界说明
+
+- `projects/t2.perfproj.json` 与 `projects/t3.perfproj.json` 中保存的历史候选分数（70.45 / 61.52）早于本轮 2026-12-25 实测，需在后续重新导出工程文件时一并刷新。
+- T2/T3 的打印比例校准、实物焊接、上电测试与同学独立试用均未完成，`prototype_verified` 仍为 `false`；软件测试与 DRC 通过不代表实焊通过。
+
+## 泛化与专项策略
+
+求解器根据器件数量等规模特征调整搜索预算。该做法应作为明确的规模启发式维护，不宣传为完全连续、完全不调参的算法。若启发式影响不同规模的策略选择，应通过未参与调参的电路做验证。精确位号或基准编号专属分支不应新增。

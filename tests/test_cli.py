@@ -144,3 +144,60 @@ def test_cli_import_verification_gate_and_t5_export_blocked(tmp_path: Path) -> N
     assert runner.invoke(app, ["solve", str(t5_file)]).exit_code == 0
     r_t5_export = runner.invoke(app, ["export", str(t5_file), "-w", str(tmp_path)])
     assert r_t5_export.exit_code == 2
+
+
+def test_cli_export_3d_flags_and_preview_3d_command(tmp_path: Path, monkeypatch) -> None:
+    """CLI export respects --include-3d/--no-3d, and preview-3d respects gate, sandbox, and --open."""
+    import perfpilot.cli as cli_mod
+
+    opened_urls: list[str] = []
+    monkeypatch.setattr(cli_mod.webbrowser, "open", lambda url: opened_urls.append(url) or True)
+
+    proj_file = tmp_path / "t1.perfproj.json"
+    assert runner.invoke(app, ["benchmark", "T1", "-o", str(proj_file)]).exit_code == 0
+    assert runner.invoke(app, ["solve", str(proj_file)]).exit_code == 0
+
+    ws_no3d = tmp_path / "ws_no3d"
+    r_no3d = runner.invoke(app, ["export", str(proj_file), "-w", str(ws_no3d), "--no-3d"])
+    assert r_no3d.exit_code == 0, r_no3d.output
+    assert not (ws_no3d / "exports" / "bench-t1" / "board_3d.html").exists()
+
+    ws_with3d = tmp_path / "ws_with3d"
+    r_with3d = runner.invoke(app, ["export", str(proj_file), "-w", str(ws_with3d), "--include-3d"])
+    assert r_with3d.exit_code == 0, r_with3d.output
+    board_html = ws_with3d / "exports" / "bench-t1" / "board_3d.html"
+    assert board_html.exists()
+    assert "board_3d.html" in r_with3d.output
+
+    # preview-3d without --open does NOT invoke webbrowser.open
+    ws_prev = tmp_path / "ws_prev"
+    r_prev = runner.invoke(app, ["preview-3d", str(proj_file), "-w", str(ws_prev)])
+    assert r_prev.exit_code == 0, r_prev.output
+    prev_html = ws_prev / "exports" / "bench-t1" / "board_3d.html"
+    assert prev_html.exists()
+    assert opened_urls == []
+
+    # preview-3d with --open invokes webbrowser.open with file URI
+    r_prev_open = runner.invoke(
+        app,
+        [
+            "preview-3d",
+            str(proj_file),
+            "-w",
+            str(ws_prev),
+            "--overwrite-policy",
+            "overwrite_within_export_dir",
+            "--open",
+        ],
+    )
+    assert r_prev_open.exit_code == 0, r_prev_open.output
+    assert len(opened_urls) == 1
+    assert opened_urls[0].startswith("file:")
+    assert opened_urls[0].endswith("board_3d.html")
+
+    # T5 preview-3d is hard-blocked
+    t5_file = tmp_path / "t5_prev.perfproj.json"
+    assert runner.invoke(app, ["benchmark", "T5", "-o", str(t5_file)]).exit_code == 0
+    assert runner.invoke(app, ["solve", str(t5_file)]).exit_code == 0
+    r_t5_prev = runner.invoke(app, ["preview-3d", str(t5_file), "-w", str(tmp_path)])
+    assert r_t5_prev.exit_code == 2

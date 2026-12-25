@@ -37,12 +37,52 @@ def _build_part_library() -> dict[str, PartDefinition]:
         LogicalPinDef(logical_pin="39", pin_name="GND3", electrical_type="ground"),
         LogicalPinDef(logical_pin="40", pin_name="3V3_2", electrical_type="power"),
     ]
+    stm32_pin_names = {
+        "1": "VBAT",
+        "2": "PC13",
+        "3": "PC14",
+        "4": "PC15",
+        "5": "PA0",
+        "6": "PA1",
+        "7": "PA2",
+        "8": "PA3",
+        "9": "PA4",
+        "10": "PA5",
+        "11": "PA6",
+        "12": "PA7",
+        "13": "PB0",
+        "14": "PB1",
+        "15": "PB10",
+        "16": "PB11",
+        "17": "NRST",
+        "21": "PB12",
+        "22": "PB13",
+        "23": "PB14",
+        "24": "PB15",
+        "25": "PA8",
+        "26": "PA9",
+        "27": "PA10",
+        "28": "PA11",
+        "29": "PA12",
+        "30": "PA15",
+        "31": "PB3",
+        "32": "PB4",
+        "33": "PB5",
+        "34": "PB6",
+        "35": "PB7",
+        "36": "PB8",
+        "37": "PB9",
+    }
     special_pins = {p.logical_pin for p in stm32_pins}
     for i in range(1, 41):
         pid = str(i)
         if pid not in special_pins:
             stm32_pins.append(
-                LogicalPinDef(logical_pin=pid, pin_name=f"IO_{pid}", electrical_type="passive")
+                LogicalPinDef(
+                    logical_pin=pid,
+                    pin_name=stm32_pin_names.get(pid, f"IO_{pid}"),
+                    electrical_type="passive",
+                )
             )
     stm32_pins.sort(key=lambda p: int(p.logical_pin))
 
@@ -165,6 +205,42 @@ def _build_part_library() -> dict[str, PartDefinition]:
             compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
         ),
         PartDefinition(
+            part_def_id="ic_lm324",
+            name="LM324 Quad Operational Amplifier",
+            part_family="opamp",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="OUT1", electrical_type="output"),
+                LogicalPinDef(logical_pin="2", pin_name="IN1-", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="IN1+", electrical_type="input"),
+                LogicalPinDef(logical_pin="4", pin_name="VCC", electrical_type="power"),
+                LogicalPinDef(logical_pin="5", pin_name="IN2+", electrical_type="input"),
+                LogicalPinDef(logical_pin="6", pin_name="IN2-", electrical_type="input"),
+                LogicalPinDef(logical_pin="7", pin_name="OUT2", electrical_type="output"),
+                LogicalPinDef(logical_pin="8", pin_name="OUT3", electrical_type="output"),
+                LogicalPinDef(logical_pin="9", pin_name="IN3-", electrical_type="input"),
+                LogicalPinDef(logical_pin="10", pin_name="IN3+", electrical_type="input"),
+                LogicalPinDef(logical_pin="11", pin_name="GND", electrical_type="ground"),
+                LogicalPinDef(logical_pin="12", pin_name="IN4+", electrical_type="input"),
+                LogicalPinDef(logical_pin="13", pin_name="IN4-", electrical_type="input"),
+                LogicalPinDef(logical_pin="14", pin_name="OUT4", electrical_type="output"),
+            ],
+            is_polarized=True,
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="opamp_quad",
+                    shared_fixed_pins=["4", "11"],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2", "3"]),
+                        SubunitDef(unit_id="B", ordered_pins=["7", "6", "5"]),
+                        SubunitDef(unit_id="C", ordered_pins=["8", "9", "10"]),
+                        SubunitDef(unit_id="D", ordered_pins=["14", "13", "12"]),
+                    ],
+                )
+            ],
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=32.0),
+            compatible_footprint_ids=["dip_14_socket", "dip_14_direct"],
+        ),
+        PartDefinition(
             part_def_id="ic_ne555",
             name="NE555 Precision Timer",
             part_family="timer",
@@ -236,20 +312,35 @@ def _build_part_library() -> dict[str, PartDefinition]:
         ),
         PartDefinition(
             part_def_id="switch_tact",
-            name="Tactile Push Switch",
+            name="6x6mm 4-Pin Tactile Push Switch",
             part_family="generic",
             pins=[
-                LogicalPinDef(logical_pin="1", pin_name="A", electrical_type="passive"),
-                LogicalPinDef(logical_pin="2", pin_name="B", electrical_type="passive"),
+                LogicalPinDef(logical_pin="1", pin_name="A1", electrical_type="passive"),
+                LogicalPinDef(logical_pin="2", pin_name="A2", electrical_type="passive"),
+                LogicalPinDef(logical_pin="3", pin_name="B1", electrical_type="passive"),
+                LogicalPinDef(logical_pin="4", pin_name="B2", electrical_type="passive"),
             ],
             is_polarized=False,
-            swappable_pin_groups=[["1", "2"]],
+            internal_shorted_pin_groups=[["1", "2"], ["3", "4"]],
+            swappable_pin_groups=[["1", "2"], ["3", "4"]],
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="tact_poles",
+                    shared_fixed_pins=[],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2"]),
+                        SubunitDef(unit_id="B", ordered_pins=["3", "4"]),
+                    ],
+                )
+            ],
             compatible_footprint_ids=["tact_switch_6x6"],
         ),
         _make_header_part(2),
         _make_header_part(3),
         _make_header_part(4),
+        _make_header_part(5),
         _make_header_part(6),
+        _make_header_part(8),
         PartDefinition(
             part_def_id="conn_terminal_2p",
             name="2-Pin Power Screw Terminal",

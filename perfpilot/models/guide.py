@@ -21,14 +21,23 @@ SolderingPhase = Literal[
     "bare_signal_trace",
     "bottom_ok_wire",
     "test_point",
+    "final_module_plug_in",
 ]
 
 KeepLeadAction = Literal["keep_untrimmed_defer_fold", "keep_and_fold_now"]
 ContinuityCheckType = Literal["must_be_connected", "must_not_short"]
 
 
-def format_pin_label(refdes: str, physical_pin: str, logical_pin: str) -> str:
-    """Format soldering pin label (AGENTS.md fix #3: always highlight physical pin when swapped)."""
+def format_pin_label(
+    refdes: str,
+    physical_pin: str,
+    logical_pin: str,
+    *,
+    suppress_swap: bool = False,
+) -> str:
+    """Format soldering pin label; omits meaningless swap notices for symmetric 2-pin passives."""
+    if suppress_swap:
+        return f"{refdes} 引脚"
     if physical_pin != logical_pin:
         return f"{refdes} 物理 {physical_pin} 脚（原网表 Pin {logical_pin}）"
     return f"{refdes} 物理 {physical_pin} 脚"

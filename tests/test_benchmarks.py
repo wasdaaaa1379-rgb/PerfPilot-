@@ -1,4 +1,4 @@
-"""Automated tests for T1 ~ T5 NUEDC benchmark circuits."""
+"""Automated tests for the current NUEDC benchmark catalog."""
 
 from __future__ import annotations
 
@@ -18,11 +18,12 @@ from perfpilot.models import ProjectDocument
     [
         ("T1", 5, 5),
         ("T2", 16, 14),
-        ("T3", 20, 35),
-        ("T4", 35, 55),
+        ("T3", 20, 15),
+        ("T4", 35, 24),
+        ("T6", 11, 9),
     ],
 )
-def test_benchmarks_t1_to_t4_scale_and_validity(
+def test_benchmarks_scale_and_validity(
     name: str, expected_comps: int, expected_nets: int
 ) -> None:
     proj = get_benchmark_project(name)
@@ -51,13 +52,13 @@ def test_t2_ne555_counterpart_and_t4_dual_nettie_modes() -> None:
 
     t4_res = build_t4_mixed_signal_board(net_tie_mode="zero_ohm_resistor")
     assert len(t4_res.netlist.components) == 35
-    assert len(t4_res.netlist.nets) == 55
+    assert len(t4_res.netlist.nets) == 24
     assert t4_res.netlist.net_ties[0].implementation == "zero_ohm_resistor"
     assert t4_res.netlist.net_ties[0].bound_resistor_refdes == "R0"
 
     t4_pad = build_t4_mixed_signal_board(net_tie_mode="single_pad_bridge")
     assert len(t4_pad.netlist.components) == 35
-    assert len(t4_pad.netlist.nets) == 55
+    assert len(t4_pad.netlist.nets) == 24
     assert t4_pad.netlist.net_ties[0].implementation == "single_pad_bridge"
     assert t4_pad.netlist.net_ties[0].anchor_pad is not None
 
@@ -66,4 +67,4 @@ def test_t5_adversarial_conflict_fixture() -> None:
     t5 = get_benchmark_project("T5")
     assert t5.board.preset_id == "perf_2x8cm"
     assert len(t5.constraints.locked_placements) == 2
-    assert set(BENCHMARK_BUILDERS) == {"T1", "T2", "T2_NE555", "T3", "T4", "T5"}
+    assert set(BENCHMARK_BUILDERS) == {"T1", "T2", "T2_NE555", "T3", "T4", "T5", "T6"}

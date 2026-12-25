@@ -24,7 +24,12 @@ from perfpilot.models.layout import (
     ViolationSeverity,
 )
 from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetTieDef
-from perfpilot.models.parts import FootprintDef, MountingVariant, PartDefinition
+from perfpilot.models.parts import (
+    FootprintDef,
+    MountingVariant,
+    PartDefinition,
+    is_symmetric_nonpolar_2pin,
+)
 
 
 class _ViolationFactory:
@@ -73,6 +78,27 @@ def _get_placement_variant(
         return None
     fp = footprints[comp.footprint_id]
     return next((v for v in fp.mounting_variants if v.variant_id == pl.variant_id), None)
+
+
+def _effective_clearance_mm(pl: PlacementItem, variant: MountingVariant | None) -> float:
+    if pl.under_body_clearance_mm > 0.0:
+        return pl.under_body_clearance_mm
+    return variant.under_body_clearance_mm if variant is not None else 0.0
+
+
+def _effective_support_rects_mm(
+    pl: PlacementItem,
+    variant: MountingVariant | None,
+    board: BoardSpec,
+) -> list[RectMM]:
+    if pl.occupied_support_rects_mm:
+        return list(pl.occupied_support_rects_mm)
+    if variant is not None and variant.support_rects_mm:
+        return [
+            gk.transform_local_rect_to_board_mm(sr, pl.origin, pl.rotation, board)
+            for sr in variant.support_rects_mm
+        ]
+    return list(pl.occupied_body_rects_mm)
 
 
 def _confirmed_single_pad_ties(
@@ -217,10 +243,13 @@ def run_geometry_drc(
                     )
 
     # 3. Pairwise component body, courtyard, and clearance_keepout_mm overlaps
+    # Strictly planar 2D "one cell, one component" high-wall rule: no 2.5D nesting under socketed modules.
     comp_by_refdes = {c.refdes: c for c in netlist.components}
     keepout_by_refdes: dict[str, RectMM] = {}
+    variant_by_refdes: dict[str, MountingVariant | None] = {}
     for pl in placements:
         variant = _get_placement_variant(pl, comp_by_refdes, footprints)
+        variant_by_refdes[pl.refdes] = variant
         if variant is not None and variant.clearance_keepout_mm is not None:
             keepout_by_refdes[pl.refdes] = gk.transform_local_rect_to_board_mm(
                 variant.clearance_keepout_mm, pl.origin, pl.rotation, board
@@ -230,6 +259,7 @@ def run_geometry_drc(
         for j in range(i + 1, len(placements)):
             pa = placements[i]
             pb = placements[j]
+
             if gk.rect_sets_overlap(pa.occupied_body_rects_mm, pb.occupied_body_rects_mm):
                 violations.append(
                     vf.make(
@@ -384,10 +414,11 @@ def run_geometry_drc(
                 )
 
     # 7. Insulated wire stacking count & total height limits (discrete segment + interval scan)
+    # Top insulated jumpers are strictly planar (max 1 layer: zero crossing or overlapping).
     craft = constraints.craft_preferences
-    for layer_name, max_h in (
-        ("top_insulated", craft.max_top_wire_stack_height_mm),
-        ("bottom_insulated", craft.max_bottom_wire_stack_height_mm),
+    for layer_name, max_h, max_wires in (
+        ("top_insulated", craft.max_top_wire_stack_height_mm, 1),
+        ("bottom_insulated", craft.max_bottom_wire_stack_height_mm, craft.max_stacked_insulated_wires),
     ):
         layer_segs = [s for s in state.segments if s.layer == layer_name]
         if len(layer_segs) < 2:
@@ -398,7 +429,7 @@ def run_geometry_drc(
         )
         for sample_pt, seg_indices, total_h in stacks:
             clique_segs = [layer_segs[k] for k in seg_indices]
-            if len(clique_segs) > craft.max_stacked_insulated_wires:
+            if len(clique_segs) > max_wires:
                 violations.append(
                     vf.make(
                         code="insulated_stack_overload",
@@ -408,8 +439,8 @@ def run_geometry_drc(
                         risk_origin="process_congestion",
                         category="wire_stacking",
                         message=(
-                            f"{layer_name} has {len(clique_segs)} stacked wires at {sample_pt}, "
-                            f"exceeding limit {craft.max_stacked_insulated_wires}"
+                            f"{layer_name} has {len(clique_segs)} stacked/crossing wires at {sample_pt}, "
+                            f"exceeding limit {max_wires}"
                         ),
                         coords=[sample_pt],
                         involved_nets=sorted({s.net_id for s in clique_segs}),
@@ -584,6 +615,18 @@ def run_electrical_drc(
 
     for pt in state.pad_nets:
         conductive_graph.add_node(pt)
+
+    # Add internal shorted pin-group edges inside components (e.g., 4-pin tact switch 1-2 and 3-4)
+    comp_by_refdes_elec = {c.refdes: c for c in netlist.components}
+    for pl in placements:
+        comp_e = comp_by_refdes_elec.get(pl.refdes)
+        if comp_e is None or comp_e.part_def_id not in parts:
+            continue
+        pdef = parts[comp_e.part_def_id]
+        for grp in pdef.internal_shorted_pin_groups:
+            pts = [pl.pin_grid_map[lp] for lp in grp if lp in pl.pin_grid_map]
+            for idx in range(len(pts) - 1):
+                conductive_graph.add_edge(pts[idx], pts[idx + 1])
 
     for tr in routing.bottom_bare_traces:
         exp = gk.expand_ortho_grid_path(tr.path_points)
@@ -899,7 +942,12 @@ def run_soldering_drc(
 
     # 1. Package-inherent adjacent pins (info / advisory only)
     package_high_risk_pairs = 0
+    comp_by_refdes_sold = {c.refdes: c for c in netlist.components}
     for pl in placements:
+        comp_s = comp_by_refdes_sold.get(pl.refdes)
+        pdef_s = parts.get(comp_s.part_def_id) if comp_s else None
+        fp_s = footprints.get(comp_s.footprint_id) if comp_s else None
+        sup_swap = is_symmetric_nonpolar_2pin(pdef_s, fp_s) if pdef_s else False
         pin_items = list(pl.pin_grid_map.items())
         for i in range(len(pin_items)):
             for j in range(i + 1, len(pin_items)):
@@ -911,6 +959,13 @@ def run_soldering_drc(
                 nb = state.pin_net_by_refdes_pin.get((pl.refdes, lpin_b))
                 if not na or not nb or na == nb:
                     continue
+                if (
+                    na in net_by_id
+                    and nb in net_by_id
+                    and net_by_id[na].net_status == "single_pin_floating"
+                    and net_by_id[nb].net_status == "single_pin_floating"
+                ):
+                    continue
                 high_risk = any(
                     net_by_id[nid].net_class in ("power", "ground", "analog_sensitive")
                     for nid in (na, nb)
@@ -920,8 +975,8 @@ def run_soldering_drc(
                     package_high_risk_pairs += 1
                 ppin_a = pl.pin_swap_map.get(lpin_a, lpin_a)
                 ppin_b = pl.pin_swap_map.get(lpin_b, lpin_b)
-                lbl_a = format_pin_label(pl.refdes, ppin_a, lpin_a)
-                lbl_b = format_pin_label(pl.refdes, ppin_b, lpin_b)
+                lbl_a = format_pin_label(pl.refdes, ppin_a, lpin_a, suppress_swap=sup_swap)
+                lbl_b = format_pin_label(pl.refdes, ppin_b, lpin_b, suppress_swap=sup_swap)
                 violations.append(
                     vf.make(
                         code="package_inherent_adjacent_pins",
@@ -1126,46 +1181,57 @@ def run_craft_sequence_drc(
     violations: list[DrcViolation] = []
     comp_by_refdes = {c.refdes: c for c in netlist.components}
 
-    # 1. Top jumper vs flush-mounted / adjustable components and clearance_keepout_mm
+    # 1. Top jumper vs ALL placed components (strict planar high-wall rule: body + pin holes + clearance_keepout_mm)
+    # No exemptions for is_flush_mounted=False or under_body_clearance_mm > 0.
+    pin_guard_half_mm = 0.9
     for jp in routing.top_insulated_jumpers:
-        pts_mm = [gk.grid_to_mm(wp, board) for wp in jp.waypoints]
+        wps = jp.waypoints if len(jp.waypoints) >= 2 else [jp.start_hole, jp.end_hole]
+        pts_mm = [gk.grid_to_mm(wp, board) for wp in wps]
         for pl in placements:
             comp = comp_by_refdes.get(pl.refdes)
-            if comp is None or comp.footprint_id not in footprints:
-                continue
-            fp = footprints[comp.footprint_id]
+            fp = footprints.get(comp.footprint_id) if (comp and comp.footprint_id in footprints) else None
             variant = _get_placement_variant(pl, comp_by_refdes, footprints)
-            has_keepout = variant is not None and variant.clearance_keepout_mm is not None
-            if not (fp.is_flush_mounted or fp.is_adjustable or has_keepout):
-                continue
-            hit = False
-            check_rects: list[RectMM] = []
-            if fp.is_flush_mounted or fp.is_adjustable:
-                check_rects.extend(pl.occupied_body_rects_mm)
-            if has_keepout:
-                assert variant is not None and variant.clearance_keepout_mm is not None
-                check_rects.append(
-                    gk.transform_local_rect_to_board_mm(
-                        variant.clearance_keepout_mm, pl.origin, pl.rotation, board
+
+            wall_rects: list[RectMM] = list(pl.occupied_body_rects_mm)
+            for pin_pt in pl.pin_grid_map.values():
+                pm = gk.grid_to_mm(pin_pt, board)
+                wall_rects.append(
+                    RectMM(
+                        x_min=pm.x_mm - pin_guard_half_mm,
+                        y_min=pm.y_mm - pin_guard_half_mm,
+                        x_max=pm.x_mm + pin_guard_half_mm,
+                        y_max=pm.y_mm + pin_guard_half_mm,
                     )
                 )
+
+            ko_rect: RectMM | None = None
+            if variant is not None and variant.clearance_keepout_mm is not None:
+                ko_rect = gk.transform_local_rect_to_board_mm(
+                    variant.clearance_keepout_mm, pl.origin, pl.rotation, board
+                )
+
+            wall_hit = False
+            ko_hit = False
             for i in range(len(pts_mm) - 1):
-                for rect in check_rects:
-                    if gk.segment_intersects_rect_mm(pts_mm[i], pts_mm[i + 1], rect):
-                        hit = True
-                        break
-                if hit:
+                p1, p2 = pts_mm[i], pts_mm[i + 1]
+                if not wall_hit:
+                    for rect in wall_rects:
+                        if gk.segment_intersects_rect_mm(p1, p2, rect):
+                            wall_hit = True
+                            break
+                if ko_rect is not None and not ko_hit:
+                    if gk.segment_intersects_rect_mm(p1, p2, ko_rect):
+                        ko_hit = True
+                if wall_hit and (ko_rect is None or ko_hit):
                     break
-            if hit:
-                if fp.is_flush_mounted:
-                    code = "jumper_flush_conflict"
-                    msg = f"Top jumper {jp.jumper_id} passes under/over flush component {pl.refdes}"
-                elif fp.is_adjustable:
+
+            if wall_hit:
+                if fp is not None and fp.is_adjustable:
                     code = "jumper_adjustable_conflict"
                     msg = f"Top jumper {jp.jumper_id} passes over adjustable component {pl.refdes}"
                 else:
-                    code = "clearance_keepout_conflict"
-                    msg = f"Top jumper {jp.jumper_id} enters clearance_keepout_mm of {pl.refdes}"
+                    code = "jumper_flush_conflict"
+                    msg = f"Top jumper {jp.jumper_id} collides with component body/pin high wall of {pl.refdes}"
                 violations.append(
                     vf.make(
                         code=code,
@@ -1175,6 +1241,21 @@ def run_craft_sequence_drc(
                         risk_origin="actual_contact",
                         category="jumper_clearance",
                         message=msg,
+                        coords=[jp.start_hole, jp.end_hole],
+                        involved_refdes=[pl.refdes],
+                        involved_nets=[jp.net_id],
+                    )
+                )
+            elif ko_hit:
+                violations.append(
+                    vf.make(
+                        code="clearance_keepout_conflict",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="actual_contact",
+                        category="jumper_clearance",
+                        message=f"Top jumper {jp.jumper_id} enters clearance_keepout_mm of {pl.refdes}",
                         coords=[jp.start_hole, jp.end_hole],
                         involved_refdes=[pl.refdes],
                         involved_nets=[jp.net_id],

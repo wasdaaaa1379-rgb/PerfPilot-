@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 
 from perfpilot import geometry_kernel as gk
@@ -94,17 +95,29 @@ def compute_metrics(
 
     max_attachments = max((len(atts) for atts in state.solder_attachments.values()), default=0)
 
-    # Board area utilization (bounding box of courtyard rects / board area)
+    # Board area utilization & true component packing efficiency
     total_board_area = board.board_size_mm.width_mm * board.board_size_mm.height_mm
     if placements and total_board_area > 0:
         min_x = min(pl.occupied_courtyard_mm.x_min for pl in placements)
         min_y = min(pl.occupied_courtyard_mm.y_min for pl in placements)
         max_x = max(pl.occupied_courtyard_mm.x_max for pl in placements)
         max_y = max(pl.occupied_courtyard_mm.y_max for pl in placements)
-        bbox_area = max(0.0, (max_x - min_x) * (max_y - min_y))
+        bbox_area = max(1e-6, (max_x - min_x) * (max_y - min_y))
         utilization = min(1.0, bbox_area / total_board_area)
+        part_area_sum = sum(
+            max(0.0, (pl.occupied_courtyard_mm.x_max - pl.occupied_courtyard_mm.x_min))
+            * max(0.0, (pl.occupied_courtyard_mm.y_max - pl.occupied_courtyard_mm.y_min))
+            for pl in placements
+        )
+        packing_eff = min(1.0, max(0.05, part_area_sum / max(part_area_sum, bbox_area)))
     else:
         utilization = 0.0
+        packing_eff = 0.5
+
+    active_conns = max(
+        1,
+        sum(max(0, len(n.nodes) - 1) for n in netlist.nets if n.net_status == "normal"),
+    )
 
     return ScoreMetrics(
         top_jumper_count=len(routing.top_insulated_jumpers),
@@ -119,38 +132,49 @@ def compute_metrics(
         package_adjacent_high_risk_pairs=package_adjacent_high_risk_pairs,
         max_solder_joint_attachments=max_attachments,
         board_area_utilization=round(utilization, 4),
+        active_connection_count=active_conns,
+        component_packing_efficiency=round(packing_eff, 4),
     )
 
 
 def compute_sub_scores(metrics: ScoreMetrics) -> SubScores:
-    """Compute 4 normalized heuristic sub-scores in [0, 100].
+    """Compute 4 scale-normalized heuristic sub-scores in [0, 100] with zero 0-score dead zones."""
+    conns = max(1, metrics.active_connection_count)
+    avg_len = metrics.total_wire_length_grids / conns
+    avg_bends = metrics.total_bends / conns
+    fly_ratio = (metrics.bottom_ok_wire_count + 0.6 * metrics.top_jumper_count) / conns
+    lead_ratio = metrics.bent_lead_saved_count / conns
 
-    Note: package_adjacent_high_risk_pairs does NOT penalize solderability (it is
-    handled by info + multimeter_checks); routing_solder_bridge_risk_pairs DOES.
-    """
     solderability = _clamp100(
         100.0
         - 12.0 * metrics.routing_solder_bridge_risk_pairs
-        - 5.0 * metrics.bottom_ok_wire_count
-        - 3.0 * metrics.top_jumper_count
+        - 24.0 * fly_ratio
+        - 1.5 * metrics.bottom_ok_wire_count
+        - 0.8 * metrics.top_jumper_count
         - 4.0 * max(0, metrics.max_solder_joint_attachments - 2)
-        + 2.0 * metrics.bent_lead_saved_count
+        + min(6.0, 8.0 * lead_ratio)
     )
+    sens_scaled = metrics.sensitive_net_length_grids / math.sqrt(conns)
     signal_layout = _clamp100(
         100.0
-        - 4.0 * metrics.max_decoupling_dist_grids
-        - 0.6 * metrics.sensitive_net_length_grids
+        - 3.5 * max(0.0, metrics.max_decoupling_dist_grids - 1.0)
+        - 1.2 * sens_scaled
         - 15.0 * (1.0 - metrics.edge_connector_ratio)
     )
     neatness = _clamp100(
         100.0
-        - 1.5 * metrics.total_bends
-        - 0.4 * metrics.total_wire_length_grids
-        - 4.0 * metrics.top_jumper_count
-        - 6.0 * metrics.bottom_ok_wire_count
+        * math.exp(
+            -0.045 * max(0.0, avg_len - 2.0)
+            - 0.09 * avg_bends
+            - 0.35 * fly_ratio
+        )
+        - 0.5 * metrics.bottom_ok_wire_count
+        - 0.3 * metrics.top_jumper_count
     )
+    eff_packing = min(1.0, metrics.component_packing_efficiency / 0.42)
     compactness = _clamp100(
-        100.0 - 40.0 * metrics.board_area_utilization - 0.3 * metrics.total_wire_length_grids
+        (72.0 + 28.0 * eff_packing)
+        * math.exp(-0.028 * max(0.0, avg_len - 3.0))
     )
     return SubScores(
         solderability=solderability,

@@ -131,6 +131,7 @@ from perfpilot.models.parts import (
     SolderAccessZone,
     SubunitDef,
     SubunitSwapGroup,
+    is_symmetric_nonpolar_2pin,
 )
 from perfpilot.models.project import (
     AuditLogEntry,
@@ -261,5 +262,6 @@ __all__ = [
     "compute_candidate_content_hash",
     "compute_sha256_jcs",
     "format_pin_label",
+    "is_symmetric_nonpolar_2pin",
     "validate_pin_swap_map",
 ]

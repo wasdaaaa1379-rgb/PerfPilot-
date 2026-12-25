@@ -43,7 +43,9 @@ class PlacementItem(PerfModel):
     pin_swap_map: dict[str, str] = Field(default_factory=dict)
     pin_grid_map: dict[str, GridPoint]
     occupied_body_rects_mm: list[RectMM] = Field(min_length=1)
+    occupied_support_rects_mm: list[RectMM] = Field(default_factory=list)
     occupied_courtyard_mm: RectMM
+    under_body_clearance_mm: float = Field(default=0.0, ge=0.0)
     board_access_edge: LocalSide | None = None
     is_locked: bool = False
 
@@ -106,7 +108,7 @@ class BentLeadBridge(PerfModel):
     path_points: list[GridPoint] = Field(min_length=2)
     lead_diameter_mm: float = Field(gt=0)
     min_bend_radius_mm: float = Field(default=1.0, gt=0)
-    bend_length_grids: int = Field(ge=1, le=3)
+    bend_length_grids: int = Field(ge=1, le=8)
 
 
 class TopInsulatedJumper(PerfModel):
@@ -242,6 +244,8 @@ class ScoreMetrics(PerfModel):
     package_adjacent_high_risk_pairs: int = Field(default=0, ge=0)
     max_solder_joint_attachments: int = Field(default=0, ge=0)
     board_area_utilization: float = Field(default=0.0, ge=0.0, le=1.0)
+    active_connection_count: int = Field(default=1, ge=1)
+    component_packing_efficiency: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
 class SubScores(PerfModel):

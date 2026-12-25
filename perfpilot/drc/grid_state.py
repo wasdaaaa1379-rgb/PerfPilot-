@@ -267,16 +267,26 @@ def project_board_state(
         if comp is None or comp.footprint_id not in footprints:
             continue
         fp = footprints[comp.footprint_id]
+        part_def = parts.get(comp.part_def_id)
         variant = next((v for v in fp.mounting_variants if v.variant_id == pl.variant_id), None)
         if variant is None:
             continue
         phys_spec_by_id = {p.physical_pin: p for p in variant.pins}
 
-        # Map each physical pin to its logical pins (for LeadTerminal & net attribution)
-        lpins_for_ppin: dict[str, list[str]] = {}
+        # Propagate net attribution across internal_shorted_pin_groups (e.g., 4-pin tact switch 1-2, 3-4)
+        internal_nets_by_lpin: dict[str, set[str]] = {}
         for lpin in pl.pin_grid_map:
-            ppin = pl.pin_swap_map.get(lpin, lpin)
-            lpins_for_ppin.setdefault(ppin, []).append(lpin)
+            direct_nid = pin_net_map.get((pl.refdes, lpin))
+            if direct_nid:
+                internal_nets_by_lpin.setdefault(lpin, set()).add(direct_nid)
+        if part_def is not None:
+            for grp in part_def.internal_shorted_pin_groups:
+                grp_nets: set[str] = set()
+                for gp in grp:
+                    grp_nets.update(internal_nets_by_lpin.get(gp, set()))
+                if grp_nets:
+                    for gp in grp:
+                        internal_nets_by_lpin.setdefault(gp, set()).update(grp_nets)
 
         for lpin, coord in pl.pin_grid_map.items():
             ppin = pl.pin_swap_map.get(lpin, lpin)
@@ -300,10 +310,12 @@ def project_board_state(
                 hole_occupants.setdefault(coord, []).append(lead)
                 solder_attachments.setdefault(coord, []).append(lead)
 
-            net_id = pin_net_map.get((pl.refdes, lpin))
-            if net_id:
+            eff_nets = internal_nets_by_lpin.get(lpin, set())
+            for net_id in eff_nets:
                 pin_pad_nets.setdefault(coord, set()).add(net_id)
                 pad_nets.setdefault(coord, set()).add(net_id)
+                if (pl.refdes, lpin) not in pin_net_map:
+                    pin_net_map[(pl.refdes, lpin)] = net_id
 
     for tr in routing.bottom_bare_traces:
         for pt in gk.expand_ortho_grid_path(tr.path_points):

@@ -36,9 +36,12 @@ def _candidate_variants(
     allow_upright: bool,
     prefer_compact_cap: bool = True,
 ) -> list[MountingVariant]:
+    def _is_upright(v: MountingVariant) -> bool:
+        return v.mounting_style == "axial_upright" or v.variant_id.startswith("axial_upright")
+
     if comp.preferred_variant_id:
         match = [v for v in fp.mounting_variants if v.variant_id == comp.preferred_variant_id]
-        if match:
+        if match and (allow_upright or not _is_upright(match[0])):
             return match
     if fp.category == "axial":
         if strategy_profile == "compact" and allow_upright:
@@ -48,8 +51,11 @@ def _candidate_variants(
         else:
             order = ["axial_flat_3", "axial_flat_4"]
         by_id = {v.variant_id: v for v in fp.mounting_variants}
-        res = [by_id[vid] for vid in order if vid in by_id]
-        return res or list(fp.mounting_variants)
+        res = [by_id[vid] for vid in order if vid in by_id and (allow_upright or not _is_upright(by_id[vid]))]
+        if res:
+            return res
+        flat_fallback = [v for v in fp.mounting_variants if allow_upright or not _is_upright(v)]
+        return flat_fallback or list(fp.mounting_variants)
     if fp.footprint_id == "radial_cap_ceramic":
         by_id = {v.variant_id: v for v in fp.mounting_variants}
         order = ("compact_1grid", "standard") if prefer_compact_cap else ("standard", "compact_1grid")
@@ -623,6 +629,21 @@ def place_components(
     comp_neighbors: dict[int, set[int]] = {m.idx: set() for m in metas}
     sig_mult = 2.2 if strategy_profile == "signal_layout_first" else 1.0
 
+    est_area_grids = sum(
+        (m.variants[0].courtyard_mm.x_max - m.variants[0].courtyard_mm.x_min)
+        * (m.variants[0].courtyard_mm.y_max - m.variants[0].courtyard_mm.y_min)
+        for m in metas
+        if m.variants
+    ) / max(1e-6, board.pitch_mm ** 2)
+    board_area_grids = max(1.0, float(board.cols * board.rows))
+    area_fill_ratio = est_area_grids / board_area_grids
+    spacious_large = (
+        len(metas) >= 22
+        and board_area_grids >= 900.0
+        and area_fill_ratio <= 0.30
+        and strategy_profile != "compact"
+    )
+
     for n_idx, net in enumerate(netlist.nets):
         for node in net.nodes:
             m = meta_by_refdes.get(node.refdes)
@@ -632,13 +653,13 @@ def place_components(
             continue
         rule = net_rule_by_id.get(net.net_id)
         if net.net_class in ("analog_sensitive", "high_freq"):
-            w = (14.0 if len(metas) <= 22 else 18.0) * sig_mult
+            w = (14.0 if len(metas) <= 22 else (13.0 if spacious_large else 18.0)) * sig_mult
         elif net.net_class in ("digital", "signal"):
-            w = 4.5 if len(metas) <= 22 else 5.0
+            w = 4.5 if len(metas) <= 22 else (3.8 if spacious_large else 5.0)
         elif net.net_class in ("power", "ground") and len(net.nodes) >= 6:
-            w = 5.5 if 10 <= len(metas) <= 18 else (3.8 if len(metas) <= 18 else (1.8 if len(metas) <= 22 else 1.4))
+            w = 5.5 if 10 <= len(metas) <= 18 else (3.8 if len(metas) <= 18 else (1.8 if len(metas) <= 22 else (1.0 if spacious_large else 1.4)))
         elif net.net_class in ("power", "ground"):
-            w = 5.5 if 10 <= len(metas) <= 18 else (3.8 if len(metas) <= 18 else (3.0 if len(metas) <= 22 else 3.2))
+            w = 5.5 if 10 <= len(metas) <= 18 else (3.8 if len(metas) <= 18 else (3.0 if len(metas) <= 22 else (2.4 if spacious_large else 3.2)))
         else:
             w = 3.0 if len(metas) <= 22 else 2.2
         if rule is not None:
@@ -741,6 +762,10 @@ def place_components(
         and pr.source_refdes in meta_by_refdes
         and pr.target_refdes in meta_by_refdes
     ]
+    prox_pair_set: set[tuple[int, int]] = set()
+    for pr in prox_rules:
+        prox_pair_set.add((pr[0], pr[1]))
+        prox_pair_set.add((pr[1], pr[0]))
     prox_by_src: dict[int, list] = {}
     for pr in prox_rules:
         prox_by_src.setdefault(pr[0], []).append(pr)
@@ -806,12 +831,14 @@ def place_components(
     multipin3_set = {m.idx for m in metas if len(m.part.pins) >= 4 and len(comp_nets[m.idx]) > 0}
     multipin3_list = sorted(multipin3_set)
     large_board = (board.cols * board.rows) > 600
-    ic_diag_weight = 5.5 if strategy_profile == "easy_solder" else 3.5
-    passive_diag_weight = 1.0 if strategy_profile == "easy_solder" else 0.4
-    ic_ortho2_weight = 1.5 if strategy_profile == "easy_solder" else 0.8
-    passive_ortho2_weight = 0.0
-    mp_min_cheb = 3
-    mp_cheb_pen = 45.0
+    ic_diag_weight = (16.0 if spacious_large else 9.0) if strategy_profile == "easy_solder" else (10.0 if spacious_large else 4.5)
+    passive_diag_weight = (3.0 if spacious_large else 1.0) if strategy_profile == "easy_solder" else (1.5 if spacious_large else 0.4)
+    ic_ortho2_weight = (18.0 if spacious_large else 4.5) if strategy_profile == "easy_solder" else (10.0 if spacious_large else 1.5)
+    passive_ortho2_weight = (2.0 if spacious_large else 0.0) if strategy_profile == "easy_solder" else (1.0 if spacious_large else 0.0)
+    mp_min_cheb = 6 if spacious_large else 3
+    mp_cheb_pen = 65.0 if spacious_large else 45.0
+    breathing_pad_mm = 2.6 if spacious_large else 0.0
+    breathing_weight = 4.5 if spacious_large else 0.0
     _diag_offsets = ((1, 1), (1, -1), (-1, 1), (-1, -1))
     _ortho2_offsets = ((2, 0), (-2, 0), (0, 2), (0, -2))
 
@@ -963,7 +990,8 @@ def place_components(
                         if u in g_spring and v in g_spring:
                             w_prev = g_spring[u][v]["weight"] if g_spring.has_edge(u, v) else 0.0
                             g_spring.add_edge(u, v, weight=w_prev + 1.5)
-            # Soft virtual bridge across single_pad_bridge tied net domains so spring_layout stays cohesive
+            # Soft virtual bridge across single_pad_bridge tied net domains so spring_layout stays cohesive,
+            # while strictly respecting isolation_rules (never pull isolated functional groups together).
             for tnets, _ in single_pad_anchors:
                 dom_reps: list[list[int]] = []
                 for nid_t in sorted(tnets):
@@ -980,7 +1008,10 @@ def place_components(
                     for ib in range(ia + 1, len(dom_reps)):
                         for u in dom_reps[ia]:
                             for v in dom_reps[ib]:
-                                if u != v:
+                                if u != v and not any(
+                                    (u in ga and v in gb) or (u in gb and v in ga)
+                                    for ga, gb, _ in isolation_rules
+                                ):
                                     w_prev = g_spring[u][v]["weight"] if g_spring.has_edge(u, v) else 0.0
                                     g_spring.add_edge(u, v, weight=w_prev + 0.6)
             # Multi-hop signal-graph balance between edge connectors and non-edge >=6-pin ICs
@@ -1048,7 +1079,14 @@ def place_components(
                 "top": (-0.35 if (has_left_ep and not has_right_ep) else (0.35 if (has_right_ep and not has_left_ep) else 0.0), -1.0),
                 "bottom": (-0.35 if (has_left_ep and not has_right_ep) else (0.35 if (has_right_ep and not has_left_ep) else 0.0), 1.0),
             }
-            for ni in active_nodes:
+            tall_iso_split = (
+                spacious_large
+                and bool(isolation_rules)
+                and board.rows > board.cols * 1.15
+                and not has_top_ep
+                and not has_bot_ep
+            )
+            for idx_n, ni in enumerate(active_nodes):
                 ep = edge_pref_by_idx.get(ni)
                 if ep is not None and ep.preferred_edge != "any":
                     pos_init[ni] = edge_pos_map[ep.preferred_edge]
@@ -1056,12 +1094,21 @@ def place_components(
                 elif isolation_rules:
                     da_i = iso_dist_a.get(ni, 99)
                     db_i = iso_dist_b.get(ni, 99)
-                    if ni in isolation_rules[0][0] or (da_i < db_i):
-                        pos_init[ni] = (-0.25 - 0.25 * min(6, db_i), 0.0)
-                    elif ni in isolation_rules[0][1] or (db_i < da_i):
-                        pos_init[ni] = (0.25 + 0.25 * min(6, da_i), 0.0)
+                    x_j = (((idx_n % 7) - 3.0) / 3.0) * 0.65
+                    if tall_iso_split:
+                        if ni in isolation_rules[0][0] or (da_i < db_i):
+                            pos_init[ni] = (x_j, -0.25 - 0.20 * min(5, db_i))
+                        elif ni in isolation_rules[0][1] or (db_i < da_i):
+                            pos_init[ni] = (x_j, 0.25 + 0.20 * min(5, da_i))
+                        else:
+                            pos_init[ni] = (x_j, 0.0)
                     else:
-                        pos_init[ni] = (0.0, 0.0)
+                        if ni in isolation_rules[0][0] or (da_i < db_i):
+                            pos_init[ni] = (-0.25 - 0.25 * min(6, db_i), 0.0)
+                        elif ni in isolation_rules[0][1] or (db_i < da_i):
+                            pos_init[ni] = (0.25 + 0.25 * min(6, da_i), 0.0)
+                        else:
+                            pos_init[ni] = (0.0, 0.0)
                 else:
                     pos_init[ni] = (0.0, 0.0)
 
@@ -1073,10 +1120,16 @@ def place_components(
                 ga = [ni for ni in isolation_rules[0][0] if ni in pos]
                 gb = [ni for ni in isolation_rules[0][1] if ni in pos]
                 if ga and gb:
-                    mean_a = sum(pos[ni][0] for ni in ga) / len(ga)
-                    mean_b = sum(pos[ni][0] for ni in gb) / len(gb)
-                    if mean_a > mean_b:
-                        pos = {ni: (-float(xy[0]), float(xy[1])) for ni, xy in pos.items()}
+                    if tall_iso_split:
+                        mean_a = sum(pos[ni][1] for ni in ga) / len(ga)
+                        mean_b = sum(pos[ni][1] for ni in gb) / len(gb)
+                        if mean_a > mean_b:
+                            pos = {ni: (float(xy[0]), -float(xy[1])) for ni, xy in pos.items()}
+                    else:
+                        mean_a = sum(pos[ni][0] for ni in ga) / len(ga)
+                        mean_b = sum(pos[ni][0] for ni in gb) / len(gb)
+                        if mean_a > mean_b:
+                            pos = {ni: (-float(xy[0]), float(xy[1])) for ni, xy in pos.items()}
 
             xs_raw = [float(xy[0]) for xy in pos.values()]
             ys_raw = [float(xy[1]) for xy in pos.values()]
@@ -1089,18 +1142,17 @@ def place_components(
             has_top = any(ep.preferred_edge == "top" for ep in edge_pref_by_idx.values())
             has_bot = any(ep.preferred_edge == "bottom" for ep in edge_pref_by_idx.values())
 
-            est_area = sum(
-                (m.variants[0].courtyard_mm.x_max - m.variants[0].courtyard_mm.x_min)
-                * (m.variants[0].courtyard_mm.y_max - m.variants[0].courtyard_mm.y_min)
-                for m in metas
-                if m.variants
-            ) / max(1e-6, board.pitch_mm ** 2)
-            target_side = max(10.0, math.sqrt(est_area * 2.4))
+            est_area = est_area_grids
+            target_side = max(10.0, math.sqrt(est_area * (3.8 if spacious_large else 2.4)))
             cx_pref = board.cols / 2.0
             cy_pref = board.rows / 2.0
 
             if has_lr:
                 bx0, bx1 = 2.0, float(max(3, board.cols - 3))
+            elif spacious_large:
+                bw = float(min(board.cols - 6, max(target_side * 1.15, board.cols * 0.72)))
+                bx0 = max(3.0, min(float(board.cols - 4) - bw, cx_pref - bw / 2.0))
+                bx1 = min(float(board.cols - 4), bx0 + bw)
             else:
                 bw = float(min(board.cols - 4, target_side * 1.15))
                 bx0 = max(2.0, min(float(board.cols - 3) - bw, cx_pref - bw / 2.0))
@@ -1118,6 +1170,10 @@ def place_components(
                 bh = float(min(board.rows - 4, max(12.0, target_side * 1.15)))
                 by1 = float(board.rows - 3)
                 by0 = max(2.0, by1 - bh)
+            elif spacious_large:
+                bh = float(min(board.rows - 8, max(target_side * 1.30, board.rows * 0.72)))
+                by0 = max(4.0, min(float(board.rows - 5) - bh, cy_pref - bh / 2.0))
+                by1 = min(float(board.rows - 5), by0 + bh)
             else:
                 bh = float(min(board.rows - 4, target_side * 1.15))
                 by0 = max(2.0, min(float(board.rows - 3) - bh, cy_pref - bh / 2.0))
@@ -1241,7 +1297,17 @@ def place_components(
                     return None
                 phys_pts_xy, body_tuples, court_tuple, keepout_tuple = chk
                 court_hits = gk.count_rect_overlaps_array(court_tuple, placed_courtyard_arr)
-                base_cost = channel_weight * rep_factor * 12.0 * court_hits
+                base_cost = channel_weight * rep_factor * (18.0 if spacious_large else 12.0) * court_hits
+                if spacious_large and breathing_pad_mm > 0.0 and placed_courtyard_arr.size:
+                    exp_court = (
+                        court_tuple[0] - breathing_pad_mm,
+                        court_tuple[1] - breathing_pad_mm,
+                        court_tuple[2] + breathing_pad_mm,
+                        court_tuple[3] + breathing_pad_mm,
+                    )
+                    breath_hits = gk.count_rect_overlaps_array(exp_court, placed_courtyard_arr)
+                    if breath_hits > court_hits:
+                        base_cost += breathing_weight * (breath_hits - court_hits)
                 ep = edge_pref_by_idx.get(comp_idx)
                 if ep is None and board.cols >= 14 and board.rows >= 14:
                     pxs = [pt[0] for pt in phys_pts_xy.values()]
@@ -1366,7 +1432,11 @@ def place_components(
                         is_anc = meta.fp.category == "module" or len(meta.part.pins) >= 8 or not any(
                             slots[nb] is not None for nb in comp_neighbors[comp_idx]
                         )
-                        sp_w = (12.0 if damp_edge_ic else 2.8) if is_anc else (0.5 if placed_pin_centroid is None else 0.0)
+                        sp_w = (
+                            (12.0 if damp_edge_ic else (6.5 if spacious_large else 2.8))
+                            if is_anc
+                            else (0.5 if placed_pin_centroid is None else (0.6 if spacious_large else 0.0))
+                        )
                         if sp_w > 0.0:
                             cost += sp_w * (abs(ox - tx) + abs(oy - ty))
 
@@ -1389,7 +1459,8 @@ def place_components(
                                 oc = int(pin_comp_grid[ny_, nx_])
                                 if onet >= 0 and onet != my_n and oc >= 0 and oc != comp_idx:
                                     rm = rep_mult[comp_idx] if rep_mult[comp_idx] >= rep_mult[oc] else rep_mult[oc]
-                                    d2_pen += rm * (ic_diag_weight if (me_multi or is_multipin[oc]) else passive_diag_weight)
+                                    w_d = (min(ic_diag_weight, 5.5) if (comp_idx, oc) in prox_pair_set else ic_diag_weight) if (me_multi or is_multipin[oc]) else passive_diag_weight
+                                    d2_pen += rm * w_d
                         for dx, dy in _ortho2_offsets:
                             nx_, ny_ = px + dx, py + dy
                             if 0 <= nx_ < board.cols and 0 <= ny_ < board.rows:
@@ -1397,7 +1468,8 @@ def place_components(
                                 oc = int(pin_comp_grid[ny_, nx_])
                                 if onet >= 0 and onet != my_n and oc >= 0 and oc != comp_idx:
                                     rm = rep_mult[comp_idx] if rep_mult[comp_idx] >= rep_mult[oc] else rep_mult[oc]
-                                    d2_pen += rm * (ic_ortho2_weight if (me_multi or is_multipin[oc]) else passive_ortho2_weight)
+                                    w_o = (min(ic_ortho2_weight, 1.5) if (comp_idx, oc) in prox_pair_set else ic_ortho2_weight) if (me_multi or is_multipin[oc]) else passive_ortho2_weight
+                                    d2_pen += rm * w_o
                     cost += adj_weight * adj_cnt + d2_pen
 
                     # Corner-escape & trapped-pin guards
@@ -1539,11 +1611,11 @@ def place_components(
                 elif placed_pin_centroid is not None:
                     win_target = placed_pin_centroid
                     stride = 2
-                    win_rad = 6
+                    win_rad = 10 if spacious_large else 6
                 else:
                     win_target = spring_targets.get(comp_idx)
                     stride = 3
-                    win_rad = 10
+                    win_rad = 14 if spacious_large else 10
             elif board.cols * board.rows >= 250:
                 win_target = None
                 stride = 2
@@ -1834,12 +1906,25 @@ def place_components(
                 )
                 np.fill_diagonal(ov, False)
                 hit_counts = np.count_nonzero(ov, axis=1)
-                court_w = 1.5 if len(metas) <= 20 else 1.0
+                court_w = 4.5 if spacious_large else (1.5 if len(metas) <= 20 else 1.0)
                 for ci_h in range(len(sl_list)):
                     hc = int(hit_counts[ci_h])
                     if hc:
                         rep = 1.0 + repulsion.get(metas[ci_h].comp.refdes, 0.0)
                         energy += channel_weight * rep * court_w * hc
+                if spacious_large and breathing_pad_mm > 0.0:
+                    b_ov = (
+                        (cx1[:, None] + breathing_pad_mm > cx0[None, :] + 1e-9)
+                        & (cx1[None, :] + breathing_pad_mm > cx0[:, None] + 1e-9)
+                        & (cy1[:, None] + breathing_pad_mm > cy0[None, :] + 1e-9)
+                        & (cy1[None, :] + breathing_pad_mm > cy0[:, None] + 1e-9)
+                    )
+                    np.fill_diagonal(b_ov, False)
+                    if prox_pair_set:
+                        for pa_i, pb_i in prox_pair_set:
+                            b_ov[pa_i, pb_i] = False
+                    b_only = b_ov & (~ov)
+                    energy += 0.5 * breathing_weight * float(np.count_nonzero(b_only))
             for sl in sl_list:
                 vid = metas[sl.comp_idx].variants[sl.var_idx].variant_id
                 if vid == "axial_flat_4" and not large_board and len(metas) > 18:
@@ -2038,8 +2123,14 @@ def place_components(
                 all_y1 = max(sl.court_tuple[3] for sl in sl_list)
                 board_area = max(1.0, board.board_size_mm.width_mm * board.board_size_mm.height_mm)
                 bbox_ratio = max(0.0, (all_x1 - all_x0) * (all_y1 - all_y0)) / board_area
-                comp_w = 45.0 if strategy_profile == "compact" else (50.0 if 10 <= len(metas) <= 18 else (38.0 if len(metas) <= 18 else 28.0))
-                energy += comp_w * bbox_ratio
+                if spacious_large:
+                    if bbox_ratio < 0.52:
+                        energy += 160.0 * (0.52 - bbox_ratio)
+                    elif bbox_ratio > 0.78:
+                        energy += 15.0 * (bbox_ratio - 0.78)
+                else:
+                    comp_w = 45.0 if strategy_profile == "compact" else (50.0 if 10 <= len(metas) <= 18 else (38.0 if len(metas) <= 18 else 28.0))
+                    energy += comp_w * bbox_ratio
 
             return energy
 
@@ -2064,7 +2155,8 @@ def place_components(
                         oc = int(pin_comp_grid[ay, ax])
                         if on >= 0 and on != my_n and oc >= 0 and oc != sl.comp_idx:
                             rm = rep_mult[sl.comp_idx] if rep_mult[sl.comp_idx] >= rep_mult[oc] else rep_mult[oc]
-                            d2_c += rm * (ic_diag_weight if (me_multi or is_multipin[oc]) else passive_diag_weight)
+                            w_d = (min(ic_diag_weight, 5.5) if (sl.comp_idx, oc) in prox_pair_set else ic_diag_weight) if (me_multi or is_multipin[oc]) else passive_diag_weight
+                            d2_c += rm * w_d
                 for dx, dy in _ortho2_offsets:
                     ax, ay = px + dx, py + dy
                     if 0 <= ax < board.cols and 0 <= ay < board.rows:
@@ -2072,7 +2164,8 @@ def place_components(
                         oc = int(pin_comp_grid[ay, ax])
                         if on >= 0 and on != my_n and oc >= 0 and oc != sl.comp_idx:
                             rm = rep_mult[sl.comp_idx] if rep_mult[sl.comp_idx] >= rep_mult[oc] else rep_mult[oc]
-                            d2_c += rm * (ic_ortho2_weight if (me_multi or is_multipin[oc]) else passive_ortho2_weight)
+                            w_o = (min(ic_ortho2_weight, 1.5) if (sl.comp_idx, oc) in prox_pair_set else ic_ortho2_weight) if (me_multi or is_multipin[oc]) else passive_ortho2_weight
+                            d2_c += rm * w_o
             return adj_c, d2_c
 
         cur_adj_pairs = 0
@@ -2216,13 +2309,14 @@ def place_components(
                     if w_tot > 0.0:
                         new_r = rng.randrange(4)
                         nrd = meta.rot_data[new_v][new_r]
-                        rad_c = 4 if len(meta.part.pins) >= 4 else 2
+                        rad_c = (6 if spacious_large else 4) if len(meta.part.pins) >= 4 else (4 if spacious_large else 2)
                         new_ox = round(wx_sum / w_tot - nrd.center_dx) + rng.randint(-rad_c, rad_c)
                         new_oy = round(wy_sum / w_tot - nrd.center_dy) + rng.randint(-rad_c, rad_c)
                 elif roll < 0.54:
                     # Local shift
-                    new_ox += rng.randint(-3, 3)
-                    new_oy += rng.randint(-3, 3)
+                    shift_r = 4 if spacious_large else 3
+                    new_ox += rng.randint(-shift_r, shift_r)
+                    new_oy += rng.randint(-shift_r, shift_r)
                 elif roll < 0.58:
                     # Global jump
                     rd = meta.rot_data[new_v][new_r]

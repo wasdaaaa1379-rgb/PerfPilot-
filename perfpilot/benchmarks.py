@@ -8,6 +8,7 @@ from perfpilot.ingestion import apply_confirm_verified
 from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
 from perfpilot.models.common import SCHEMA_VERSION, GridPoint
 from perfpilot.models.constraints import (
+    CraftPreferences,
     DesignConstraints,
     EdgePreference,
     FunctionalGroup,
@@ -82,7 +83,7 @@ def build_t1_divider_led() -> ProjectDocument:
                     part_def_id="res_generic",
                     footprint_id="axial_0.25w",
                     value="1kΩ",
-                    preferred_variant_id="axial_upright_2",
+                    preferred_variant_id="axial_flat_3",
                 ),
                 ComponentInstance(
                     refdes="D1",
@@ -274,8 +275,12 @@ def build_t2_ne555_counterpart() -> ProjectDocument:
 
 
 def build_t3_stm32_oled_system() -> ProjectDocument:
-    """T3: STM32 BluePill + OLED + keys + power (20 components, 35 nets)."""
+    """T3: STM32 BluePill (socketed) + OLED + 4-pin tact keys + power (20 components, 15 real nets, 0 padding)."""
     board = get_board_preset("perf_7x9cm")
+    unused_stm32_pins = [
+        "1", "3", "4", "5", "6", "7", "8", "9", "12", "13",
+        "14", "15", "16", "21", "22", "23", "24", "29", "32", "33", "36", "37",
+    ]
     comps = [
         ComponentInstance(
             refdes="MOD1",
@@ -283,7 +288,7 @@ def build_t3_stm32_oled_system() -> ProjectDocument:
             footprint_id="mod_stm32_bluepill",
             value="STM32F103C8T6",
             role_hint="mcu",
-            nc_pins=["36", "37"],
+            nc_pins=unused_stm32_pins,
         ),
         ComponentInstance(
             refdes="MOD2",
@@ -302,8 +307,8 @@ def build_t3_stm32_oled_system() -> ProjectDocument:
         ComponentInstance(refdes="J1", part_def_id="conn_terminal_2p", footprint_id="terminal_2p_5mm", value="DC_5V", role_hint="connector"),
         ComponentInstance(refdes="J2", part_def_id="conn_header_4p", footprint_id="header_1x4", value="SWD", role_hint="connector"),
         ComponentInstance(refdes="J3", part_def_id="conn_header_4p", footprint_id="header_1x4", value="UART1", role_hint="connector"),
-        ComponentInstance(refdes="SW1", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY1"),
-        ComponentInstance(refdes="SW2", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY2"),
+        ComponentInstance(refdes="SW1", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY1", nc_pins=["2", "3"]),
+        ComponentInstance(refdes="SW2", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY2", nc_pins=["2", "3"]),
         ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="PWR_LED"),
         ComponentInstance(refdes="D2", part_def_id="led_generic", footprint_id="led_5mm", value="USR_LED"),
         *[ComponentInstance(refdes=f"R{i}", part_def_id="res_generic", footprint_id="axial_0.25w", value="4.7kΩ") for i in range(1, 7)],
@@ -312,8 +317,9 @@ def build_t3_stm32_oled_system() -> ProjectDocument:
 
     nets = [
         _make_net("VIN_5V", "power", [("J1", "1"), ("U1", "1"), ("MOD1", "38"), ("C1", "1")]),
-        _make_net("VCC_3V3", "power", [("U1", "3"), ("MOD1", "20"), ("MOD1", "40"), ("MOD2", "2"), ("J2", "1"), ("J3", "1"), ("R1", "1"), ("R2", "1"), ("R3", "1"), ("R4", "1"), ("R5", "1"), ("C2", "1"), ("C3", "1"), ("C4", "1")]),
-        _make_net("GND", "ground", [("J1", "2"), ("U1", "2"), ("MOD1", "18"), ("MOD1", "19"), ("MOD1", "39"), ("MOD2", "1"), ("J2", "4"), ("J3", "4"), ("SW1", "2"), ("SW2", "2"), ("D1", "2"), ("D2", "2"), ("C1", "2"), ("C2", "2"), ("C3", "2"), ("C4", "2")]),
+        _make_net("VCC_3V3", "power", [("U1", "3"), ("MOD1", "20"), ("MOD1", "40"), ("MOD2", "2"), ("J2", "1"), ("J3", "1"), ("R1", "1"), ("R2", "1"), ("R3", "1"), ("R4", "1"), ("R5", "1"), ("C2", "1"), ("C3", "1")]),
+        _make_net("GND", "ground", [("J1", "2"), ("U1", "2"), ("MOD1", "18"), ("MOD1", "19"), ("MOD1", "39"), ("MOD2", "1"), ("J2", "4"), ("J3", "4"), ("SW1", "4"), ("SW2", "4"), ("D1", "2"), ("D2", "2"), ("C1", "2"), ("C2", "2"), ("C3", "2"), ("C4", "2")]),
+        _make_net("NRST_RC", "signal", [("MOD1", "17"), ("C4", "1")]),
         _make_net("I2C_SCL", "high_freq", [("MOD1", "25"), ("MOD2", "3"), ("R1", "2")]),
         _make_net("I2C_SDA", "high_freq", [("MOD1", "26"), ("MOD2", "4"), ("R2", "2")]),
         _make_net("SWDIO", "high_freq", [("MOD1", "27"), ("J2", "2")]),
@@ -326,13 +332,6 @@ def build_t3_stm32_oled_system() -> ProjectDocument:
         _make_net("USR_LED_DRV", "digital", [("MOD1", "2"), ("R6", "1")]),
         _make_net("USR_LED_A", "signal", [("R6", "2"), ("D2", "1")]),
     ]
-    # 21 single-pin GPIO/test-point expansion nets -> total 35 nets
-    gpio_pins = [
-        "1", "3", "4", "5", "6", "7", "8", "9", "12", "13",
-        "14", "15", "16", "17", "21", "22", "23", "24", "29", "32", "33",
-    ]
-    for idx, pin in enumerate(gpio_pins, start=1):
-        nets.append(_make_net(f"GPIO_TP_{idx}", "signal", [("MOD1", pin)]))
 
     netlist = apply_confirm_verified(
         CanonicalNetlist(source_type="manual", components=comps, nets=nets)
@@ -361,7 +360,7 @@ def build_t3_stm32_oled_system() -> ProjectDocument:
 def build_t4_mixed_signal_board(
     net_tie_mode: Literal["zero_ohm_resistor", "single_pad_bridge"] = "zero_ohm_resistor",
 ) -> ProjectDocument:
-    """T4: Mixed-signal conditioning board (35 components, 55 nets, dual-mode NetTie)."""
+    """T4: Mixed-signal conditioning board (35 components, 24 multi-pin nets, dual-mode NetTie)."""
     board = get_board_preset("perf_9x15cm")
     comps = [
         ComponentInstance(refdes="U1", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="NE5532", role_hint="opamp"),
@@ -369,7 +368,7 @@ def build_t4_mixed_signal_board(
         ComponentInstance(refdes="MOD1", part_def_id="mod_ads1115", footprint_id="mod_adc_ads1115", value="ADS1115", role_hint="module"),
         ComponentInstance(refdes="J_SMA", part_def_id="conn_sma", footprint_id="sma_edge_th", value="SMA_IN", role_hint="connector"),
         ComponentInstance(refdes="J_PWR", part_def_id="conn_header_4p", footprint_id="header_1x4", value="PWR_ANA_DIG", role_hint="connector"),
-        ComponentInstance(refdes="J_I2C", part_def_id="conn_header_6p", footprint_id="header_1x6", value="I2C_HOST", role_hint="connector"),
+        ComponentInstance(refdes="J_I2C", part_def_id="conn_header_6p", footprint_id="header_1x6", value="I2C_HOST", role_hint="connector", nc_pins=["6"]),
         ComponentInstance(refdes="RV1", part_def_id="trimmer_pot", footprint_id="trimmer_3296", value="10k_TRIM"),
         ComponentInstance(refdes="D1", part_def_id="diode_1n4148", footprint_id="axial_diode_do35", value="1N4148"),
         ComponentInstance(
@@ -380,12 +379,28 @@ def build_t4_mixed_signal_board(
         ),
         *[ComponentInstance(refdes=f"R{i}", part_def_id="res_generic", footprint_id="axial_0.25w", value="10kΩ") for i in range(1, 15)],
         *[ComponentInstance(refdes=f"C{i}", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap") for i in range(1, 9)],
-        *[ComponentInstance(refdes=f"J_TP{i}", part_def_id="conn_header_6p", footprint_id="header_1x6", value=f"TP_HDR_{i}", role_hint="connector") for i in range(1, 5)],
+        *[
+            ComponentInstance(
+                refdes=f"J_TP{i}",
+                part_def_id="conn_header_2p",
+                footprint_id="header_1x2",
+                value=f"TP_HDR_{i}",
+                role_hint="connector",
+            )
+            for i in range(1, 5)
+        ],
     ]  # 9 + 14 + 8 + 4 = 35 components
 
     ana_spec = ElectricalSpec(sensitivity="high", min_clearance_mm=0.5, attribute_source="user_defined")
-    agnd_pairs = [("J_PWR", "2"), ("J_SMA", "2"), ("J_SMA", "3"), ("J_SMA", "4"), ("J_SMA", "5"), ("RV1", "3"), ("C1", "2"), ("C2", "2"), ("C3", "2"), ("C4", "2"), ("C5", "2"), ("C6", "2"), ("D1", "1")]
-    dgnd_pairs = [("J_PWR", "4"), ("J_I2C", "4"), ("MOD1", "2"), ("MOD1", "5"), ("C7", "2"), ("C8", "2")]
+    agnd_pairs = [
+        ("J_PWR", "2"), ("J_SMA", "2"), ("J_SMA", "3"), ("J_SMA", "4"), ("J_SMA", "5"),
+        ("RV1", "3"), ("C1", "2"), ("C2", "2"), ("C3", "2"), ("C4", "2"), ("C5", "2"), ("C6", "2"),
+        ("D1", "1"), ("R3", "2"), ("J_TP1", "2"), ("J_TP2", "2"),
+    ]
+    dgnd_pairs = [
+        ("J_PWR", "4"), ("J_I2C", "4"), ("MOD1", "2"), ("MOD1", "5"), ("C7", "2"), ("C8", "2"),
+        ("J_TP3", "2"), ("J_TP4", "2"),
+    ]
 
     if net_tie_mode == "zero_ohm_resistor":
         agnd_pairs.append(("R0", "1"))
@@ -399,9 +414,7 @@ def build_t4_mixed_signal_board(
                 confirmed_by_user=True,
             )
         ]
-        extra_r0_nets: list[NetDef] = []
     else:
-        # In single_pad_bridge mode, R0 bridges ADC_CH0 to ADC_A1 as a series resistor
         net_ties = [
             NetTieDef(
                 tie_id="tie_agnd_dgnd",
@@ -411,59 +424,42 @@ def build_t4_mixed_signal_board(
                 confirmed_by_user=True,
             )
         ]
-        extra_r0_nets = []
 
     nets: list[NetDef] = [
-        _make_net("AVCC_5V", "power", [("J_PWR", "1"), ("U1", "8"), ("U2", "8"), ("C1", "1"), ("C2", "1")]),
+        _make_net("AVCC_5V", "power", [("J_PWR", "1"), ("U1", "8"), ("U2", "8"), ("C1", "1"), ("C2", "1"), ("R14", "2")]),
         _make_net("AGND", "ground", agnd_pairs),
-        _make_net("DVCC_3V3", "power", [("J_PWR", "3"), ("J_I2C", "1"), ("MOD1", "1"), ("C7", "1"), ("C8", "1"), ("R11", "2"), ("R12", "2")]),
+        _make_net("DVCC_3V3", "power", [("J_PWR", "3"), ("J_I2C", "1"), ("MOD1", "1"), ("C7", "1"), ("C8", "1"), ("R11", "2"), ("R12", "2"), ("R13", "2")]),
         _make_net("DGND", "ground", dgnd_pairs),
         _make_net("AVEE_N5V", "power", [("U1", "4"), ("U2", "4"), ("C3", "1"), ("C4", "1")]),
         _make_net("AIN_RAW", "analog_sensitive", [("J_SMA", "1"), ("R1", "1"), ("D1", "2")], ana_spec),
         _make_net("AIN_PROT", "analog_sensitive", [("R1", "2"), ("R2", "1"), ("C5", "1")], ana_spec),
         _make_net("U1A_P", "analog_sensitive", [("R2", "2"), ("U1", "3"), ("C6", "1")], ana_spec),
         _make_net("U1A_N", "analog_sensitive", [("U1", "2"), ("R3", "1"), ("R4", "1")], ana_spec),
-        _make_net("U1A_OUT", "analog_sensitive", [("U1", "1"), ("R4", "2"), ("R5", "1")], ana_spec),
+        _make_net("U1A_OUT", "analog_sensitive", [("U1", "1"), ("R4", "2"), ("R5", "1"), ("J_TP1", "1")], ana_spec),
         _make_net("U1B_P", "analog_sensitive", [("R5", "2"), ("U1", "5"), ("RV1", "2")], ana_spec),
         _make_net("U1B_N", "analog_sensitive", [("U1", "6"), ("R6", "1")], ana_spec),
-        _make_net("U1B_OUT", "analog_sensitive", [("U1", "7"), ("R6", "2"), ("R7", "1")], ana_spec),
+        _make_net("U1B_OUT", "analog_sensitive", [("U1", "7"), ("R6", "2"), ("R7", "1"), ("J_TP2", "1")], ana_spec),
         _make_net("U2A_P", "analog_sensitive", [("R7", "2"), ("U2", "3")], ana_spec),
         _make_net("U2A_N", "analog_sensitive", [("U2", "2"), ("R8", "1")], ana_spec),
-        _make_net("U2A_OUT", "analog_sensitive", [("U2", "1"), ("R8", "2"), ("R9", "1")], ana_spec),
+        _make_net("U2A_OUT", "analog_sensitive", [("U2", "1"), ("R8", "2"), ("R9", "1"), ("MOD1", "9")], ana_spec),
         _make_net("U2B_P", "analog_sensitive", [("R9", "2"), ("U2", "5")], ana_spec),
         _make_net("U2B_N", "analog_sensitive", [("U2", "6"), ("R10", "1")], ana_spec),
         _make_net(
             "ADC_CH0",
             "analog_sensitive",
-            [("U2", "7"), ("R10", "2"), ("MOD1", "7")] + ([("R0", "1")] if net_tie_mode == "single_pad_bridge" else []),
+            [("U2", "7"), ("R10", "2"), ("MOD1", "7"), ("J_TP3", "1")] + ([("R0", "1")] if net_tie_mode == "single_pad_bridge" else []),
             ana_spec,
         ),
         _make_net("I2C_SCL", "high_freq", [("J_I2C", "2"), ("MOD1", "3"), ("R11", "1")]),
         _make_net("I2C_SDA", "high_freq", [("J_I2C", "3"), ("MOD1", "4"), ("R12", "1")]),
-        _make_net("ADC_ALRT", "digital", [("MOD1", "6"), ("R13", "1")]),
-        _make_net("BIAS_DIV", "analog_sensitive", [("RV1", "1"), ("R14", "1")]),
+        _make_net("ADC_ALRT", "digital", [("MOD1", "6"), ("R13", "1"), ("J_I2C", "5")]),
+        _make_net("BIAS_DIV", "analog_sensitive", [("RV1", "1"), ("R14", "1"), ("MOD1", "10")]),
         _make_net(
             "ADC_A1",
             "analog_sensitive",
-            [("MOD1", "8")] + ([("R0", "2")] if net_tie_mode == "single_pad_bridge" else []),
+            [("MOD1", "8"), ("J_TP4", "1")] + ([("R0", "2")] if net_tie_mode == "single_pad_bridge" else []),
         ),
-        _make_net("ADC_A2", "analog_sensitive", [("MOD1", "9")]),
-        _make_net("ADC_A3", "analog_sensitive", [("MOD1", "10")]),
-        _make_net("REF_NODE_1", "signal", [("R3", "2")]),
-        _make_net("REF_NODE_2", "signal", [("R13", "2")]),
-        _make_net("REF_NODE_3", "signal", [("R14", "2")]),
-        *extra_r0_nets,
     ]
-    # Pad to exactly 55 nets with single-pin test/probe points on dedicated header pins
-    tp_pins: list[tuple[str, str]] = [
-        ("J_I2C", "5"),
-        ("J_I2C", "6"),
-        *[(f"J_TP{i}", str(p)) for i in range(1, 5) for p in range(1, 7)],
-    ]
-    probe_idx = 0
-    while len(nets) < 55:
-        nets.append(_make_net(f"TP_PROBE_{probe_idx + 1}", "signal", [tp_pins[probe_idx]]))
-        probe_idx += 1
 
     netlist = apply_confirm_verified(
         CanonicalNetlist(source_type="manual", components=comps, nets=nets, net_ties=net_ties)
@@ -532,6 +528,73 @@ def build_t5_conflict_adversarial() -> ProjectDocument:
     )
 
 
+def build_t6_socketed_underpack_board() -> ProjectDocument:
+    """T6: Compact 5x7cm STM32 socketed module + under-socket passives + 4-pin tact key + OLED."""
+    board = get_board_preset("perf_5x7cm")
+    used_stm32 = {"2", "10", "17", "18", "19", "20", "25", "26", "34", "35", "38", "39", "40"}
+    nc_stm32 = [str(i) for i in range(1, 41) if str(i) not in used_stm32]
+    comps = [
+        ComponentInstance(
+            refdes="MOD1",
+            part_def_id="mod_stm32_bluepill",
+            footprint_id="mod_stm32_bluepill",
+            value="STM32F103C8T6",
+            preferred_variant_id="socketed",
+            role_hint="mcu",
+            nc_pins=nc_stm32,
+        ),
+        ComponentInstance(
+            refdes="MOD2",
+            part_def_id="mod_oled_i2c",
+            footprint_id="mod_oled_096_4p",
+            value="OLED_096",
+            preferred_variant_id="socketed",
+            role_hint="module",
+        ),
+        ComponentInstance(refdes="J1", part_def_id="conn_header_3p", footprint_id="header_1x3", value="PWR_UART", role_hint="connector"),
+        ComponentInstance(refdes="SW1", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY_START", nc_pins=["2", "3"]),
+        ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="STATUS_LED"),
+        ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="4.7kΩ"),
+        ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", value="4.7kΩ"),
+        ComponentInstance(refdes="R3", part_def_id="res_generic", footprint_id="axial_0.25w", value="10kΩ"),
+        ComponentInstance(refdes="R4", part_def_id="res_generic", footprint_id="axial_0.25w", value="1kΩ"),
+        ComponentInstance(refdes="C1", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
+        ComponentInstance(refdes="C2", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
+    ]
+    nets = [
+        _make_net("VIN_5V", "power", [("J1", "1"), ("MOD1", "38")]),
+        _make_net("VCC_3V3", "power", [("MOD1", "20"), ("MOD1", "40"), ("MOD2", "2"), ("R1", "1"), ("R2", "1"), ("R3", "1"), ("C1", "1"), ("C2", "1")]),
+        _make_net("GND", "ground", [("J1", "2"), ("MOD1", "18"), ("MOD1", "19"), ("MOD1", "39"), ("MOD2", "1"), ("SW1", "4"), ("D1", "2"), ("C1", "2"), ("C2", "2")]),
+        _make_net("I2C1_SCL", "high_freq", [("MOD1", "34"), ("MOD2", "3"), ("R1", "2")]),
+        _make_net("I2C1_SDA", "high_freq", [("MOD1", "35"), ("MOD2", "4"), ("R2", "2")]),
+        _make_net("KEY_IN", "digital", [("MOD1", "10"), ("SW1", "1"), ("R3", "2")]),
+        _make_net("UART_TX", "digital", [("MOD1", "26"), ("J1", "3")]),
+        _make_net("LED_DRV", "digital", [("MOD1", "2"), ("R4", "1")]),
+        _make_net("LED_A", "signal", [("R4", "2"), ("D1", "1")]),
+    ]
+    netlist = apply_confirm_verified(CanonicalNetlist(source_type="manual", components=comps, nets=nets))
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    constraints = DesignConstraints(
+        craft_preferences=CraftPreferences(allow_low_components_under_socketed_modules=True),
+        proximity_rules=[
+            ProximityRule(source_refdes="C1", target_refdes="MOD1", target_pins=["20"], max_manhattan_dist=3),
+            ProximityRule(source_refdes="C2", target_refdes="MOD1", target_pins=["40"], max_manhattan_dist=3),
+        ],
+    )
+    return ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="bench-t6",
+        name="T6 Compact Socketed STM32 + Under-Socket Passives",
+        created_at=_NOW,
+        updated_at=_NOW,
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=constraints,
+    )
+
+
 BENCHMARK_BUILDERS = {
     "T1": build_t1_divider_led,
     "T2": build_t2_ne5532_filter,
@@ -539,11 +602,12 @@ BENCHMARK_BUILDERS = {
     "T3": build_t3_stm32_oled_system,
     "T4": build_t4_mixed_signal_board,
     "T5": build_t5_conflict_adversarial,
+    "T6": build_t6_socketed_underpack_board,
 }
 
 
 def get_benchmark_project(name: str) -> ProjectDocument:
-    """Build and return one of the standard T1..T5 benchmark ProjectDocuments."""
+    """Build and return one of the standard T1..T6 benchmark ProjectDocuments."""
     key = name.upper()
     if key not in BENCHMARK_BUILDERS:
         raise KeyError(f"Unknown benchmark {name!r}; available: {sorted(BENCHMARK_BUILDERS)}")

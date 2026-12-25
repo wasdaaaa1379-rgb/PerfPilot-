@@ -112,6 +112,9 @@ class CraftPreferences(PerfModel):
     max_stacked_insulated_wires: int = Field(default=2, ge=1)
     max_top_wire_stack_height_mm: float = Field(default=2.5, gt=0)
     max_bottom_wire_stack_height_mm: float = Field(default=1.5, gt=0)
+    allow_low_components_under_socketed_modules: bool = False
+    max_under_socket_component_height_mm: float = Field(default=5.0, gt=0)
+    max_bent_lead_grids_override: int | None = Field(default=None, ge=0, le=8)
 
 
 class DesignConstraints(PerfModel):

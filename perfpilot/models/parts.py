@@ -104,6 +104,7 @@ class PartDefinition(PerfModel):
     is_polarized: bool
     swappable_pin_groups: list[list[str]] = Field(default_factory=list)
     allow_shared_physical_pin_groups: list[list[str]] = Field(default_factory=list)
+    internal_shorted_pin_groups: list[list[str]] = Field(default_factory=list)
     swappable_subunits: list[SubunitSwapGroup] = Field(default_factory=list)
     default_electrical_ratings: ElectricalRatings | None = None
     compatible_footprint_ids: list[str] = Field(min_length=1)
@@ -128,6 +129,13 @@ class PartDefinition(PerfModel):
             for p in grp:
                 if p not in valid_pins:
                     raise ValueError(f"allow_shared_physical_pin_groups references unknown logical_pin {p!r}")
+
+        for grp in self.internal_shorted_pin_groups:
+            if len(grp) < 2:
+                raise ValueError("Each internal_shorted_pin_groups entry must have at least 2 pins")
+            for p in grp:
+                if p not in valid_pins:
+                    raise ValueError(f"internal_shorted_pin_groups references unknown logical_pin {p!r}")
 
         for sg in self.swappable_subunits:
             for p in sg.shared_fixed_pins:
@@ -175,8 +183,11 @@ class MountingVariant(PerfModel):
     span_grids: int | None = Field(default=None, gt=0)
     pins: list[PhysicalPinSpec] = Field(min_length=1)
     body_rects_mm: list[RectMM] = Field(min_length=1)
+    support_rects_mm: list[RectMM] = Field(default_factory=list)
     courtyard_mm: RectMM
     height_mm: float = Field(gt=0)
+    under_body_clearance_mm: float = Field(default=0.0, ge=0.0)
+    socket_bom_spec: str | None = None
     clearance_keepout_mm: RectMM | None = None
     solder_access_zones: list[SolderAccessZone] = Field(default_factory=list)
 
@@ -202,7 +213,7 @@ class FootprintDef(PerfModel):
     polarity_marker: PolarityMarker | None = None
     is_flush_mounted: bool
     allow_bent_lead: bool
-    max_bent_lead_grids: int | None = Field(default=2, ge=0, le=3)
+    max_bent_lead_grids: int | None = Field(default=2, ge=0, le=8)
     min_lead_bend_radius_mm: float | None = Field(default=1.0, gt=0)
     is_adjustable: bool
     access_keepout_side: LocalSide | None = None
@@ -223,3 +234,15 @@ class FootprintDef(PerfModel):
                         f"not found in variant {v.variant_id!r}"
                     )
         return self
+
+
+def is_symmetric_nonpolar_2pin(
+    part_def: PartDefinition,
+    footprint_def: FootprintDef | None = None,
+) -> bool:
+    """Return True for non-polarized symmetric 2-pin passives (resistors, non-polar ceramic caps)."""
+    if part_def.is_polarized or len(part_def.pins) != 2:
+        return False
+    if footprint_def is not None and footprint_def.orientation_sensitive:
+        return False
+    return True

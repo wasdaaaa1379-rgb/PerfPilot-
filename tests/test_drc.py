@@ -77,7 +77,7 @@ def _clean_t1_placements_and_routing() -> tuple[ProjectDocument, list[PlacementI
     j1 = _place(proj, "J1", GridPoint(x=0, y=2), rotation=90)  # pins (0,2), (0,3)
     r1 = _place(proj, "R1", GridPoint(x=3, y=2), rotation=0)   # pins (3,2), (6,2)
     r2 = _place(proj, "R2", GridPoint(x=6, y=5), rotation=0)   # pins (6,5), (9,5)
-    r3 = _place(proj, "R3", GridPoint(x=3, y=8), rotation=0)   # pins (3,8), (5,8)
+    r3 = _place(proj, "R3", GridPoint(x=3, y=8), rotation=0)   # pins (3,8), (6,8) (axial_flat_3)
     d1 = _place(proj, "D1", GridPoint(x=8, y=8), rotation=0)   # pins (8,8), (9,8)
 
     routing = RoutingSolution(
@@ -133,13 +133,13 @@ def _clean_t1_placements_and_routing() -> tuple[ProjectDocument, list[PlacementI
                 trace_width_mm=0.6,
                 wire_diameter_mm=0.6,
             ),
-            # LED_A: R3.2(5,8) -> D1.1(8,8)
+            # LED_A: R3.2(6,8) -> D1.1(8,8)
             BottomBareTrace(
                 trace_id="tr_led",
                 net_id="LED_A",
                 start_pad=r3.pin_grid_map["2"],
                 end_pad=d1.pin_grid_map["1"],
-                path_points=[GridPoint(x=5, y=8), GridPoint(x=8, y=8)],
+                path_points=[r3.pin_grid_map["2"], d1.pin_grid_map["1"]],
                 routing_method="tinned_copper_wire",
                 trace_width_mm=0.6,
                 wire_diameter_mm=0.6,
@@ -245,7 +245,7 @@ def test_cat3_physical_conflicts() -> None:
                     target_refdes_pin="D1.1",
                     path_points=[r3_pin2, d1_pin1],
                     lead_diameter_mm=0.6,
-                    bend_length_grids=3,
+                    bend_length_grids=2,
                 )
             ],
         }
@@ -327,7 +327,7 @@ def test_cat4_insulated_and_bare_crossings() -> None:
     assert rep_bare.software_solderable is False
     assert any(v.code == "bare_conductor_crossing" for v in rep_bare.violations)
 
-    # 2. Two top insulated jumpers crossing cleanly (<=2 layers, <=2.5mm) -> allowed
+    # 2. Two top insulated jumpers crossing at (13, 12) -> hard-blocked under single-layer planar top-jumper rule
     two_jumpers = routing.model_copy(
         update={
             "top_insulated_jumpers": [
@@ -353,7 +353,11 @@ def test_cat4_insulated_and_bare_crossings() -> None:
         }
     )
     rep_2jp = evaluate_candidate(proj, pls, two_jumpers)
-    assert not any("insulated_stack" in v.code for v in rep_2jp.violations)
+    assert rep_2jp.software_solderable is False
+    assert any(
+        v.code == "insulated_stack_overload" and v.action_level == "blocking_error"
+        for v in rep_2jp.violations
+    )
 
     # 3. Three top jumpers crossing at (13, 12) -> insulated_stack_overload
     three_jumpers = two_jumpers.model_copy(
@@ -1300,4 +1304,277 @@ def test_top_jumper_blocked_by_non_flush_clearance_keepout() -> None:
         and v.severity == "error"
         and "R1" in v.involved_refdes
         for v in rep.violations
+    )
+
+
+def test_high_wall_top_jumper_blocked_by_any_component_body_and_pins() -> None:
+    """Every component (including non-flush flat resistors and ceramic caps) blocks top jumpers across body and pins."""
+    board = get_board_preset("perf_5x7cm")
+    netlist = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(
+                refdes="R1",
+                part_def_id="res_generic",
+                footprint_id="axial_0.25w",
+                value="10k",
+                preferred_variant_id="axial_flat_3",
+            ),
+            ComponentInstance(
+                refdes="C1",
+                part_def_id="cap_ceramic",
+                footprint_id="radial_cap_ceramic",
+                value="100nF",
+                preferred_variant_id="standard",
+            ),
+        ],
+        nets=[
+            NetDef(
+                net_id="SIG_A",
+                name="SIG_A",
+                net_class="signal",
+                nodes=[NetNode(refdes="R1", logical_pin="1"), NetNode(refdes="C1", logical_pin="1")],
+                verified_by_user=True,
+            ),
+            NetDef(
+                net_id="GND",
+                name="GND",
+                net_class="ground",
+                nodes=[NetNode(refdes="R1", logical_pin="2"), NetNode(refdes="C1", logical_pin="2")],
+                verified_by_user=True,
+            ),
+        ],
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    assert fps["axial_0.25w"].is_flush_mounted is False
+    assert fps["radial_cap_ceramic"].is_flush_mounted is False
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-high-wall-body-pins",
+        name="High-Wall Body and Pin Blocking",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+    # R1 pins (4, 4) and (7, 4), body spans x=4..7 along y=4.
+    # C1 pins (4, 10) and (6, 10), body spans x=4..6 along y=10.
+    r1 = _place(proj, "R1", GridPoint(x=4, y=4), rotation=0, variant_id="axial_flat_3")
+    c1 = _place(proj, "C1", GridPoint(x=4, y=10), rotation=0, variant_id="standard")
+    base_bare = [
+        BottomBareTrace(
+            trace_id="tr_sig",
+            net_id="SIG_A",
+            start_pad=GridPoint(x=4, y=4),
+            end_pad=GridPoint(x=4, y=10),
+            path_points=[GridPoint(x=4, y=4), GridPoint(x=2, y=4), GridPoint(x=2, y=10), GridPoint(x=4, y=10)],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+        BottomBareTrace(
+            trace_id="tr_gnd",
+            net_id="GND",
+            start_pad=GridPoint(x=7, y=4),
+            end_pad=GridPoint(x=6, y=10),
+            path_points=[GridPoint(x=7, y=4), GridPoint(x=9, y=4), GridPoint(x=9, y=10), GridPoint(x=6, y=10)],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+    ]
+
+    # 1. Top jumper crossing R1's body vertically at x=5, y=2..6 -> hard-blocked
+    rt_res_body = RoutingSolution(
+        bottom_bare_traces=base_bare,
+        top_insulated_jumpers=[
+            TopInsulatedJumper(
+                jumper_id="jp_over_r1_body",
+                net_id="SIG_A",
+                start_hole=GridPoint(x=5, y=2),
+                end_hole=GridPoint(x=5, y=6),
+                waypoints=[GridPoint(x=5, y=2), GridPoint(x=5, y=6)],
+                height_mm=1.0,
+                length_mm=10.16,
+            )
+        ],
+    )
+    rep_rb = evaluate_candidate(proj, [r1, c1], rt_res_body)
+    assert rep_rb.software_solderable is False
+    assert any(
+        v.code == "jumper_flush_conflict" and v.action_level == "blocking_error" and "R1" in v.involved_refdes
+        for v in rep_rb.violations
+    )
+
+    # 2. Top jumper passing directly over R1 pin 1 at (4, 4) vertically (clear of axial body x_min=0.9mm) -> hard-blocked
+    rt_res_pin = RoutingSolution(
+        bottom_bare_traces=base_bare,
+        top_insulated_jumpers=[
+            TopInsulatedJumper(
+                jumper_id="jp_over_r1_pin",
+                net_id="SIG_A",
+                start_hole=GridPoint(x=4, y=2),
+                end_hole=GridPoint(x=4, y=6),
+                waypoints=[GridPoint(x=4, y=2), GridPoint(x=4, y=6)],
+                height_mm=1.0,
+                length_mm=10.16,
+            )
+        ],
+    )
+    rep_rp = evaluate_candidate(proj, [r1, c1], rt_res_pin)
+    assert rep_rp.software_solderable is False
+    assert any(
+        v.code == "jumper_flush_conflict" and v.action_level == "blocking_error" and "R1" in v.involved_refdes
+        for v in rep_rp.violations
+    )
+
+    # 3. Top jumper crossing C1's ceramic capacitor body at x=5, y=8..12 -> hard-blocked
+    rt_cap_body = RoutingSolution(
+        bottom_bare_traces=base_bare,
+        top_insulated_jumpers=[
+            TopInsulatedJumper(
+                jumper_id="jp_over_c1_body",
+                net_id="GND",
+                start_hole=GridPoint(x=5, y=8),
+                end_hole=GridPoint(x=5, y=12),
+                waypoints=[GridPoint(x=5, y=8), GridPoint(x=5, y=12)],
+                height_mm=1.0,
+                length_mm=10.16,
+            )
+        ],
+    )
+    rep_cb = evaluate_candidate(proj, [r1, c1], rt_cap_body)
+    assert rep_cb.software_solderable is False
+    assert any(
+        v.code == "jumper_flush_conflict" and v.action_level == "blocking_error" and "C1" in v.involved_refdes
+        for v in rep_cb.violations
+    )
+
+    # 4. Disjoint top jumpers routed cleanly in open corridors (no component overlap, no crossing) -> pass
+    rt_clean_jps = RoutingSolution(
+        bottom_bare_traces=base_bare,
+        top_insulated_jumpers=[
+            TopInsulatedJumper(
+                jumper_id="jp_open_1",
+                net_id="SIG_A",
+                start_hole=GridPoint(x=12, y=4),
+                end_hole=GridPoint(x=15, y=4),
+                waypoints=[GridPoint(x=12, y=4), GridPoint(x=15, y=4)],
+                height_mm=1.0,
+                length_mm=7.62,
+            ),
+            TopInsulatedJumper(
+                jumper_id="jp_open_2",
+                net_id="GND",
+                start_hole=GridPoint(x=12, y=7),
+                end_hole=GridPoint(x=15, y=7),
+                waypoints=[GridPoint(x=12, y=7), GridPoint(x=15, y=7)],
+                height_mm=1.0,
+                length_mm=7.62,
+            ),
+        ],
+    )
+    rep_clean = evaluate_candidate(proj, [r1, c1], rt_clean_jps)
+    assert not any(
+        v.code in ("jumper_flush_conflict", "insulated_stack_overload", "insulated_stack_height_exceeded")
+        for v in rep_clean.violations
+    )
+
+
+def test_no_25d_under_socket_nesting_or_top_jumper_under_module() -> None:
+    """2.5D layout is abolished: low components or top jumpers under a socketed elevated module are hard-blocked."""
+    from perfpilot.models.constraints import CraftPreferences
+
+    board = get_board_preset("perf_7x9cm")
+    netlist = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(
+                refdes="MOD1",
+                part_def_id="mod_stm32_bluepill",
+                footprint_id="mod_stm32_bluepill",
+                value="STM32F103C8T6",
+                preferred_variant_id="socketed",
+                nc_pins=[str(i) for i in range(1, 41) if i not in (18, 20)],
+            ),
+            ComponentInstance(
+                refdes="R1",
+                part_def_id="res_generic",
+                footprint_id="axial_0.25w",
+                value="10k",
+                preferred_variant_id="axial_flat_3",
+            ),
+        ],
+        nets=[
+            NetDef(
+                net_id="VCC_3V3",
+                name="VCC_3V3",
+                net_class="power",
+                nodes=[NetNode(refdes="MOD1", logical_pin="20"), NetNode(refdes="R1", logical_pin="1")],
+                verified_by_user=True,
+            ),
+            NetDef(
+                net_id="GND",
+                name="GND",
+                net_class="ground",
+                nodes=[NetNode(refdes="MOD1", logical_pin="18"), NetNode(refdes="R1", logical_pin="2")],
+                verified_by_user=True,
+            ),
+        ],
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    # Even if legacy CraftPreferences.allow_low_components_under_socketed_modules=True is passed,
+    # DRC must still hard-block under-module nesting and under-module top jumpers.
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-no-25d-socket",
+        name="No 2.5D Under-Socket Nesting or Top Jumper",
+        created_at="2026-12-25T00:00:00+08:00",
+        updated_at="2026-12-25T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            craft_preferences=CraftPreferences(allow_low_components_under_socketed_modules=True),
+        ),
+    )
+    # MOD1 socketed at (4, 3) rot=0 -> pin rows at x=4 and x=10, y=3..22; middle x=5..9 is under module body.
+    mod1 = _place(proj, "MOD1", GridPoint(x=4, y=3), rotation=0, variant_id="socketed")
+    # 1. Placing flat resistor R1 underneath MOD1's body at (6, 8) -> hard-blocked with body_overlap
+    r1_under = _place(proj, "R1", GridPoint(x=6, y=8), rotation=0, variant_id="axial_flat_3")
+    rep_nest = evaluate_candidate(proj, [mod1, r1_under], RoutingSolution())
+    assert rep_nest.software_solderable is False
+    assert any(
+        v.code == "body_overlap"
+        and v.action_level == "blocking_error"
+        and set(v.involved_refdes) == {"MOD1", "R1"}
+        for v in rep_nest.violations
+    )
+
+    # 2. Placing R1 cleanly outside MOD1, but running a top jumper under MOD1's body at x=6..8, y=10 -> hard-blocked
+    r1_outside = _place(proj, "R1", GridPoint(x=14, y=8), rotation=0, variant_id="axial_flat_3")
+    rt_under_jp = RoutingSolution(
+        top_insulated_jumpers=[
+            TopInsulatedJumper(
+                jumper_id="jp_under_mod1",
+                net_id="VCC_3V3",
+                start_hole=GridPoint(x=6, y=10),
+                end_hole=GridPoint(x=8, y=10),
+                waypoints=[GridPoint(x=6, y=10), GridPoint(x=8, y=10)],
+                height_mm=1.0,
+                length_mm=5.08,
+            )
+        ]
+    )
+    rep_jp = evaluate_candidate(proj, [mod1, r1_outside], rt_under_jp)
+    assert rep_jp.software_solderable is False
+    assert any(
+        v.code in ("jumper_flush_conflict", "jumper_adjustable_conflict")
+        and v.action_level == "blocking_error"
+        and "MOD1" in v.involved_refdes
+        for v in rep_jp.violations
     )

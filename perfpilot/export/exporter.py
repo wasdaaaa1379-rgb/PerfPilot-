@@ -12,6 +12,7 @@ from typing import Literal
 from perfpilot import geometry_kernel as gk
 from perfpilot.export.guide_builder import build_soldering_guide, resolve_candidate
 from perfpilot.export.svg_renderer import render_back_mirror_svg, render_front_svg
+from perfpilot.export.viewer_3d import render_3d_viewer_html
 from perfpilot.models.guide import SolderingGuide, format_pin_label
 from perfpilot.models.layout import LayoutCandidate
 from perfpilot.models.project import ProjectDocument
@@ -37,6 +38,7 @@ class ExportBundleResult:
     back_mirror_svg_path: Path
     guide_md_path: Path
     guide_json_path: Path
+    viewer_3d_html_path: Path | None = None
 
 
 def _validate_safe_project_id(project_id: str) -> str:
@@ -190,13 +192,30 @@ def render_soldering_guide_markdown(
     return "\n".join(lines)
 
 
+def export_3d_viewer_file(
+    project: ProjectDocument,
+    workspace_root: Path | str,
+    candidate_id: str | None = None,
+    overwrite_policy: OverwritePolicy = "versioned_filename",
+) -> tuple[SolderingGuide, Path]:
+    """Build gated SolderingGuide and atomically write offline board_3d.html inside sandbox."""
+    cand = resolve_candidate(project, candidate_id=candidate_id)
+    guide = build_soldering_guide(project, candidate_id=cand.candidate_id)
+    export_dir = resolve_sandboxed_export_dir(workspace_root, project.project_id)
+    viewer_html = render_3d_viewer_html(project, cand, guide)
+    viewer_path = _resolve_output_file(export_dir, "board_3d.html", overwrite_policy)
+    _atomic_write_text(viewer_path, viewer_html)
+    return guide, viewer_path
+
+
 def export_manufacturing_package(
     project: ProjectDocument,
     workspace_root: Path | str,
     candidate_id: str | None = None,
     overwrite_policy: OverwritePolicy = "versioned_filename",
+    include_3d_viewer: bool = True,
 ) -> ExportBundleResult:
-    """Build SolderingGuide and export 1:1 front/back SVGs, Markdown, and JSON into sandbox."""
+    """Build SolderingGuide and export 1:1 front/back SVGs, Markdown, JSON, and optional 3D viewer into sandbox."""
     cand = resolve_candidate(project, candidate_id=candidate_id)
     guide = build_soldering_guide(project, candidate_id=cand.candidate_id)
     export_dir = resolve_sandboxed_export_dir(workspace_root, project.project_id)
@@ -205,16 +224,24 @@ def export_manufacturing_package(
     back_svg = render_back_mirror_svg(project, cand, guide)
     guide_md = render_soldering_guide_markdown(project, cand, guide)
     guide_json = guide.model_dump_json(indent=2)
+    viewer_html = render_3d_viewer_html(project, cand, guide) if include_3d_viewer else None
 
     front_path = _resolve_output_file(export_dir, "front_top_1to1.svg", overwrite_policy)
     back_path = _resolve_output_file(export_dir, "back_mirror_1to1.svg", overwrite_policy)
     md_path = _resolve_output_file(export_dir, "soldering_guide.md", overwrite_policy)
     json_path = _resolve_output_file(export_dir, "soldering_guide.json", overwrite_policy)
+    viewer_path = (
+        _resolve_output_file(export_dir, "board_3d.html", overwrite_policy)
+        if include_3d_viewer
+        else None
+    )
 
     _atomic_write_text(front_path, front_svg)
     _atomic_write_text(back_path, back_svg)
     _atomic_write_text(md_path, guide_md)
     _atomic_write_text(json_path, guide_json)
+    if viewer_path is not None and viewer_html is not None:
+        _atomic_write_text(viewer_path, viewer_html)
 
     return ExportBundleResult(
         guide=guide,
@@ -223,4 +250,5 @@ def export_manufacturing_package(
         back_mirror_svg_path=back_path,
         guide_md_path=md_path,
         guide_json_path=json_path,
+        viewer_3d_html_path=viewer_path,
     )
