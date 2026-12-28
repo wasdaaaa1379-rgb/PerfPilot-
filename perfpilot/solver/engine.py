@@ -148,6 +148,54 @@ def _fast_count_routing_bridge_risks(
     return len(risk_pairs)
 
 
+def _dip_orient_consistent(
+    project: ProjectDocument,
+    placements: Sequence[PlacementItem],
+) -> bool:
+    """Return True if all non-locked DIP ICs on the board share a uniform rotation."""
+    locked_refs = {lp.refdes for lp in project.constraints.locked_placements}
+    comp_by_ref = {c.refdes: c for c in project.netlist.components}
+    rots: set[int] = set()
+    for pl in placements:
+        if pl.refdes in locked_refs:
+            continue
+        comp = comp_by_ref.get(pl.refdes)
+        if comp is not None and comp.footprint_id in project.footprints:
+            if project.footprints[comp.footprint_id].category == "dip":
+                rots.add(pl.rotation)
+    return len(rots) <= 1
+
+
+def _count_multi_bend_top_jumpers(routing: RoutingSolution) -> int:
+    """Count top jumpers with >=2 bends (multi-bend Dupont style flying wires)."""
+    return sum(1 for jp in routing.top_insulated_jumpers if count_path_bends(jp.waypoints) >= 2)
+
+
+def _bare_trace_bend_stats(routing: RoutingSolution) -> tuple[int, int]:
+    """Return (micro_stair_bends, total_bends) across all bottom bare traces."""
+    micro = 0
+    total = 0
+    for tr in routing.bottom_bare_traces:
+        pts = tr.path_points
+        if len(pts) < 3:
+            continue
+        arms = [abs(pts[i].x - pts[i - 1].x) + abs(pts[i].y - pts[i - 1].y) for i in range(1, len(pts))]
+        total += len(arms) - 1
+        for k in range(1, len(arms) - 1):
+            if arms[k] <= 1:
+                micro += 1
+    return micro, total
+
+
+def _small_board_craft_score(cand: LayoutCandidate) -> float:
+    """Mild hand-solderability tie preference for small/medium boards (fewer jumpers & straighter bare traces)."""
+    sc = cand.evaluation.overall_score if cand.evaluation.overall_score is not None else -1.0
+    jp_cnt = cand.evaluation.metrics.top_jumper_count if cand.evaluation.metrics else 999
+    multi_jp = _count_multi_bend_top_jumpers(cand.routing)
+    bare_micro, bare_bends = _bare_trace_bend_stats(cand.routing)
+    return sc - 1.45 * jp_cnt - 1.6 * multi_jp - 0.22 * bare_bends - 0.60 * bare_micro
+
+
 def _fast_estimate_routing_score(
     project: ProjectDocument,
     placements: Sequence[PlacementItem],
@@ -166,6 +214,7 @@ def _fast_estimate_routing_score(
     )
     ok_c = len(routing.bottom_insulated_wires)
     jp_c = len(routing.top_insulated_jumpers)
+    multi_jp_c = _count_multi_bend_top_jumpers(routing)
     bent_c = len(routing.bent_lead_bridges)
 
     sens_net_ids = {
@@ -377,8 +426,13 @@ def solve_project(
                 best_repulsion = _compute_repulsion(cand_obj)
             return
 
-        def _valid_key(c_o: LayoutCandidate) -> tuple[int, int, float]:
+        def _valid_key(c_o: LayoutCandidate) -> tuple[int, int, int, float]:
             is_clean = 1 if c_o.evaluation.solderability_status == "pass_clean" else 0
+            zero_br = (
+                1
+                if (c_o.evaluation.metrics is not None and c_o.evaluation.metrics.routing_solder_bridge_risk_pairs == 0)
+                else 0
+            )
             zero_fly = (
                 1
                 if (
@@ -389,10 +443,10 @@ def solve_project(
                 )
                 else 0
             )
-            return (is_clean, zero_fly, c_o.evaluation.overall_score or 0.0)
+            return (zero_br, is_clean, zero_fly, c_o.evaluation.overall_score or 0.0)
 
         c_key = _valid_key(cand_obj)
-        b_key = _valid_key(best_valid_cand) if best_valid_cand is not None else (-1, -1, -1.0)
+        b_key = _valid_key(best_valid_cand) if best_valid_cand is not None else (-1, -1, -1, -1.0)
         if c_key > b_key:
             best_valid_cand = cand_obj
             best_valid_seed = cand_seed
@@ -406,16 +460,19 @@ def solve_project(
             n_screen = 5
             base_sa_b = 0.65
         elif n_comp <= 24:
-            reserve_deep = 0.2
+            reserve_deep = 1.6
             n_screen = 12
-            base_sa_b = 0.28
-        else:
-            reserve_deep = 7.8 if timeout_sec < 25.0 else 8.0
-            n_screen = 2 if timeout_sec < 25.0 else 4
             base_sa_b = 0.65
+        else:
+            high_net_lg = routable_cnt >= 45
+            reserve_deep = (
+                6.2 if (high_net_lg and timeout_sec < 25.0) else (5.5 if timeout_sec < 25.0 else 8.0)
+            )
+            n_screen = 2 if timeout_sec < 25.0 else 4
+            base_sa_b = 0.65 if high_net_lg else 1.2
         screen_deadline = hard_deadline - reserve_deep
         screened: list[tuple[LayoutCandidate, int]] = []
-        screened_raw: list[tuple[tuple[int, int, float], float, list[PlacementItem], RoutingSolution, int, int]] = []
+        screened_raw: list[tuple[tuple[int, int, int, float], float, list[PlacementItem], RoutingSolution, int, int]] = []
         blocked_early = False
         best_raw_ok = 999
 
@@ -437,6 +494,21 @@ def solve_project(
                 has_lr_ep = any(ep.preferred_edge == "left" for ep in project.constraints.edge_preferences) and any(
                     ep.preferred_edge == "right" for ep in project.constraints.edge_preferences
                 )
+                has_multi_dip_or_rail = (
+                    sum(
+                        1
+                        for c in project.netlist.components
+                        if c.footprint_id in project.footprints
+                        and project.footprints[c.footprint_id].category == "dip"
+                    )
+                    >= 2
+                    or sum(
+                        1
+                        for n in project.netlist.nets
+                        if n.net_class == "power" and len(n.nodes) >= 4
+                    )
+                    >= 2
+                )
                 pl_prof = (
                     strategy_profile,
                     strategy_profile,
@@ -446,7 +518,11 @@ def solve_project(
                     "signal_layout_first",
                 )[k] if k < 6 else strategy_profile
                 rot_hint = (
-                    ((1, 1, 0, 1, 1, 2)[k] if has_lr_ep else (1, 0, 0, 1, 2, None)[k])
+                    (
+                        (3, 3, 3, 3, 1, 0)[k]
+                        if (has_lr_ep and has_multi_dip_or_rail)
+                        else ((1, 3, 0, 1, 1, 2)[k] if has_lr_ep else (3, 1, 0, 3, 2, None)[k])
+                    )
                     if k < 6
                     else None
                 )
@@ -484,7 +560,15 @@ def solve_project(
                     strategy_profile,
                     strategy_profile,
                 )[k] if k < 7 else strategy_profile
-                rot_hint = (1, 2, 0, None, None, None, 1)[k] if k < 7 else None
+                has_lr_lg = any(
+                    ep.preferred_edge in ("left", "right") for ep in project.constraints.edge_preferences
+                )
+                horiz_lg = has_lr_lg or (project.board.cols >= project.board.rows)
+                rot_hint = (
+                    ((3, 1, 2, 0, None, None, 3)[k] if horiz_lg else (0, 3, 1, 2, None, None, 1)[k])
+                    if k < 7
+                    else None
+                )
                 jitter = (0.25, 0.25, 0.0, 0.25, 0.45, 0.65, 0.10)[k] if k < 7 else 0.35
                 sa_b = base_sa_b
                 scr_rr = 5
@@ -495,9 +579,13 @@ def solve_project(
                 warm_pls = None
                 iter_rep = {}
             pl_dl = (
-                min(hard_deadline - 2.5, now + 3.0)
+                (
+                    min(hard_deadline - 5.0, now + 2.2)
+                    if routable_cnt >= 45
+                    else min(hard_deadline - 3.0, now + 4.8)
+                )
                 if n_comp >= 25
-                else min(screen_deadline, now + sa_b + 0.9)
+                else min(screen_deadline, now + sa_b + 1.1)
             )
             pl_res = place_components(
                 project,
@@ -509,7 +597,7 @@ def solve_project(
                 initial_placements=warm_pls,
                 sa_budget_sec=sa_b,
                 anchor_rot_hint=rot_hint,
-                sa_max_steps=1100 if n_comp >= 25 else (1000 if n_comp <= 18 else None),
+                sa_max_steps=1100 if n_comp >= 25 else (1000 if n_comp <= 18 else 300),
             )
             if pl_res.failure_reasons:
                 failed_cand = _make_candidate(
@@ -527,7 +615,11 @@ def solve_project(
                     break
                 continue
             rt_scr_dl = (
-                min(hard_deadline - 2.0, time.monotonic() + 3.5)
+                (
+                    min(hard_deadline - 4.5, time.monotonic() + 2.8)
+                    if routable_cnt >= 45
+                    else min(hard_deadline - 2.0, time.monotonic() + 3.5)
+                )
                 if n_comp >= 25
                 else min(screen_deadline, time.monotonic() + 2.5)
             )
@@ -553,11 +645,11 @@ def solve_project(
                 est_sc, br_c = _fast_est_score(pl_res.placements, rt_scr)
                 ok_c = len(rt_scr.bottom_insulated_wires)
                 if not rt_scr.unrouted_nets:
-                    rank_k = (1, 1 if br_c == 0 else 0, est_sc - 2.0 * max(0, ok_c - 8))
+                    rank_k = (1, 1 if br_c == 0 else 0, 1 if ok_c <= 10 else 0, est_sc - 2.0 * max(0, ok_c - 8))
                     screened_raw.append((rank_k, est_sc, pl_res.placements, rt_scr, iter_seed, k))
                     best_raw_ok = min(best_raw_ok, ok_c)
-                elif not screened_raw:
-                    rank_k = (0, 0, -1000.0 - len(rt_scr.unrouted_nets))
+                elif not any(item[0][0] == 1 for item in screened_raw):
+                    rank_k = (0, 0, 0, -1000.0 - len(rt_scr.unrouted_nets))
                     screened_raw.append((rank_k, est_sc, pl_res.placements, rt_scr, iter_seed, k))
                 continue
             if (
@@ -614,10 +706,24 @@ def solve_project(
                     chosen_rt = pol_rt
                     chosen_id = f"cand_{strategy_profile}_polish_final"
 
+            # Deep retry for partial high-density layouts if spare budget remains before final DRC reserve
+            partial_drc_reserve = 6.5 if routable_cnt >= 45 else 1.8
+            if chosen_rt.unrouted_nets and time.monotonic() < hard_deadline - partial_drc_reserve:
+                rt_deep_un = route_board(
+                    project,
+                    chosen_pls,
+                    strategy_profile=strategy_profile,
+                    seed=sc_seed,
+                    deadline=min(hard_deadline - (5.8 if routable_cnt >= 45 else 1.0), time.monotonic() + 2.2),
+                    max_rr_rounds=8,
+                )
+                if len(rt_deep_un.unrouted_nets) < len(chosen_rt.unrouted_nets):
+                    chosen_rt = rt_deep_un
+
             if (
                 not chosen_rt.unrouted_nets
-                and len(chosen_rt.bottom_insulated_wires) > 10
-                and time.monotonic() < hard_deadline - 0.6
+                and len(chosen_rt.bottom_insulated_wires) > 9
+                and time.monotonic() < hard_deadline - 1.1
             ):
                 rt_deep_lg = route_board(
                     project,
@@ -661,12 +767,39 @@ def solve_project(
             _update_best_valid(cand_deep, sc_seed)
             best_screen_rt = sc_rt
         elif not blocked_early and screened:
+            prox_max_req = (
+                max(pr.max_manhattan_dist for pr in project.constraints.proximity_rules)
+                if project.constraints.proximity_rules
+                else None
+            )
+            ok_target_scr = 2 if n_comp <= 18 else (4 if n_comp <= 24 else 10)
             screened.sort(
                 key=lambda item: (
                     item[0].evaluation.software_solderable,
+                    1 if (item[0].evaluation.metrics is not None and item[0].evaluation.metrics.routing_solder_bridge_risk_pairs == 0) else 0,
                     1 if item[0].evaluation.solderability_status == "pass_clean" else 0,
-                    item[0].evaluation.overall_score or -1.0,
-                    -(item[0].evaluation.metrics.bottom_ok_wire_count if item[0].evaluation.metrics else 999),
+                    1 if _dip_orient_consistent(project, item[0].placements) else 0,
+                    1
+                    if (
+                        item[0].evaluation.metrics is not None
+                        and item[0].evaluation.metrics.bottom_ok_wire_count <= ok_target_scr
+                    )
+                    else 0,
+                    1
+                    if (
+                        prox_max_req is None
+                        or (
+                            item[0].evaluation.metrics is not None
+                            and item[0].evaluation.metrics.max_decoupling_dist_grids <= prox_max_req
+                        )
+                    )
+                    else 0,
+                    _small_board_craft_score(item[0]) if n_comp <= 18 else (item[0].evaluation.overall_score or -1.0),
+                    -(
+                        (item[0].evaluation.metrics.bottom_ok_wire_count + item[0].evaluation.metrics.top_jumper_count)
+                        if item[0].evaluation.metrics
+                        else 999
+                    ),
                 ),
                 reverse=True,
             )
@@ -674,7 +807,10 @@ def solve_project(
                 screened,
                 key=lambda item: (
                     0 if item[0].evaluation.software_solderable else 1,
+                    0 if (item[0].evaluation.metrics is not None and item[0].evaluation.metrics.routing_solder_bridge_risk_pairs == 0) else 1,
+                    0 if _dip_orient_consistent(project, item[0].placements) else 1,
                     item[0].evaluation.metrics.bottom_ok_wire_count if item[0].evaluation.metrics else 999,
+                    item[0].evaluation.metrics.top_jumper_count if item[0].evaluation.metrics else 999,
                     -(item[0].evaluation.overall_score or -1.0),
                 ),
             )
@@ -904,17 +1040,58 @@ def solve_project(
             c
             for c in candidates
             if c.evaluation.software_solderable
+            and c.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
             and c.evaluation.metrics.bottom_ok_wire_count <= 2
             and (c.evaluation.overall_score or 0.0) >= 65.0
         ]
         if low_ok_cands:
+            dip_cons_cands = [c for c in low_ok_cands if _dip_orient_consistent(project, c.placements)]
+            pool = dip_cons_cands if dip_cons_cands else low_ok_cands
+            prox_max_fin = (
+                max(pr.max_manhattan_dist for pr in project.constraints.proximity_rules)
+                if project.constraints.proximity_rules
+                else None
+            )
+
+            def _pick_cleanest_small(c_list: list[LayoutCandidate]) -> LayoutCandidate:
+                return max(
+                    c_list,
+                    key=lambda c: (
+                        1 if c.evaluation.solderability_status == "pass_clean" else 0,
+                        1
+                        if (
+                            prox_max_fin is None
+                            or (
+                                c.evaluation.metrics is not None
+                                and c.evaluation.metrics.max_decoupling_dist_grids <= prox_max_fin
+                            )
+                        )
+                        else 0,
+                        _small_board_craft_score(c),
+                        -(c.evaluation.metrics.bottom_ok_wire_count if c.evaluation.metrics else 999),
+                        -(c.evaluation.metrics.top_jumper_count if c.evaluation.metrics else 999),
+                        -_bare_trace_bend_stats(c.routing)[1],
+                        c.evaluation.overall_score or -1.0,
+                    ),
+                )
+
             if project.constraints.proximity_rules:
                 tight_low_ok = [
-                    c for c in low_ok_cands if c.evaluation.metrics.max_decoupling_dist_grids <= 1.0
+                    c for c in pool if c.evaluation.metrics.max_decoupling_dist_grids <= 1.0
                 ]
                 if tight_low_ok:
-                    return rank_candidates(tight_low_ok)[0]
-            return rank_candidates(low_ok_cands)[0]
+                    return _pick_cleanest_small(tight_low_ok)
+            return _pick_cleanest_small(pool)
+        zero_br_cands = [
+            c
+            for c in candidates
+            if c.evaluation.software_solderable
+            and c.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
+            and _dip_orient_consistent(project, c.placements)
+        ]
+        if zero_br_cands:
+            clean_zbr = [c for c in zero_br_cands if c.evaluation.solderability_status == "pass_clean"]
+            return rank_candidates(clean_zbr if clean_zbr else zero_br_cands)[0]
     elif 19 <= n_comp <= 24:
         low_ok_t3 = [
             c
@@ -973,7 +1150,7 @@ def _fast_polish_large_board(
     cur_est, cur_br = fast_est_fn(cur_pls, cur_rt)
     cur_ok = len(cur_rt.bottom_insulated_wires)
     improved_any = False
-    stop_dl = hard_deadline - 3.2
+    stop_dl = hard_deadline - 2.0
     max_trials = 14
     trials_used = 0
 
@@ -1224,7 +1401,7 @@ def _polish_placement_by_routing(
     locked_set = {lp.refdes for lp in project.constraints.locked_placements}
     allow_upright = project.constraints.craft_preferences.allow_upright_axial
     routable_nets = [n for n in netlist.nets if n.net_status != "single_pin_floating" and len(n.nodes) >= 2]
-    ok_target = 2 if len(netlist.components) <= 16 else (4 if len(netlist.components) <= 24 else 6)
+    ok_target = 2 if len(netlist.components) <= 18 else (4 if len(netlist.components) <= 24 else 6)
 
     forbidden_holes: set[tuple[int, int]] = {(mh.x, mh.y) for mh in board.mounting_holes}
     for kz in board.keepout_zones:
@@ -1242,14 +1419,39 @@ def _polish_placement_by_routing(
             prox_rule_map.setdefault(pr.source_refdes, []).append(pr)
             prox_by_target.setdefault(pr.target_refdes, []).append(pr)
 
-    def _cand_rank_key(c: LayoutCandidate) -> tuple[bool, int, int, int, int, float, int]:
+    non_locked_dip_refs = {
+        c.refdes
+        for c in netlist.components
+        if c.refdes not in locked_set
+        and c.footprint_id in project.footprints
+        and project.footprints[c.footprint_id].category == "dip"
+    }
+
+    prox_max_req_p = (
+        max(pr.max_manhattan_dist for prs in prox_rule_map.values() for pr in prs)
+        if prox_rule_map
+        else None
+    )
+
+    def _cand_rank_key(c: LayoutCandidate) -> tuple[bool, int, int, int, int, int, int, int, float, int, int]:
         ev = c.evaluation
+        br_cnt = ev.metrics.routing_solder_bridge_risk_pairs if ev.metrics else 999
+        zero_br = 1 if br_cnt == 0 else 0
         is_clean = 1 if (len(routable_nets) <= 8 and ev.solderability_status == "pass_clean") else 0
+        dip_cons = 1 if (len(non_locked_dip_refs) < 2 or _dip_orient_consistent(project, c.placements)) else 0
         ok_cnt = ev.metrics.bottom_ok_wire_count if ev.metrics else 999
         jp_cnt = ev.metrics.top_jumper_count if ev.metrics else 999
         zero_fly = (
             1
             if (len(routable_nets) <= 8 and strategy_profile == "easy_solder" and ok_cnt == 0 and jp_cnt == 0)
+            else 0
+        )
+        prox_within = (
+            1
+            if (
+                prox_max_req_p is None
+                or (ev.metrics is not None and ev.metrics.max_decoupling_dist_grids <= prox_max_req_p)
+            )
             else 0
         )
         dec_tight = (
@@ -1259,7 +1461,24 @@ def _polish_placement_by_routing(
         )
         ok_pen = -max(0, ok_cnt - ok_target) if len(netlist.components) <= 24 else 0
         sc = ev.overall_score if ev.overall_score is not None else -1.0
-        return (ev.software_solderable, is_clean, zero_fly, dec_tight, ok_pen, sc, -ok_cnt)
+        if len(netlist.components) <= 18 and ok_cnt <= ok_target:
+            # Soft tie-prefer minimal top jumpers and straighter low-bend bare traces once OK wires meet target
+            sc_adj = _small_board_craft_score(c)
+        else:
+            sc_adj = sc
+        return (
+            ev.software_solderable,
+            zero_br,
+            is_clean,
+            dip_cons,
+            zero_fly,
+            prox_within,
+            dec_tight,
+            ok_pen,
+            sc_adj,
+            -ok_cnt,
+            -jp_cnt,
+        )
 
     def _fast_est_p(pls_obj: Sequence[PlacementItem], rt_obj: RoutingSolution) -> float:
         return _fast_estimate_routing_score(
@@ -1332,6 +1551,15 @@ def _polish_placement_by_routing(
         pass_improved = False
         rerank_now = False
         trouble: dict[str, float] = {c.refdes: 0.0 for c in netlist.components if c.refdes not in locked_set}
+        for viol in best_cand.evaluation.violations:
+            if viol.code == "routing_solder_bridge_risk":
+                for ref in viol.involved_refdes:
+                    if ref in trouble:
+                        trouble[ref] += 28.0
+                for nid in viol.involved_nets:
+                    for ref in net_comps.get(nid, ()):
+                        if ref in trouble:
+                            trouble[ref] += 20.0
         ok_end_coords: list[tuple[int, int]] = []
         ok_w_boost = 12.0 if (len(netlist.components) <= 18 and len(best_cand.routing.bottom_insulated_wires) > 2) else 4.0
         for okw in best_cand.routing.bottom_insulated_wires:
@@ -1357,13 +1585,27 @@ def _polish_placement_by_routing(
                 if best_oxy is not None:
                     trouble[pl_t.refdes] += blk_w_boost
                     ok_blocker_nearest[pl_t.refdes] = best_oxy
+        jp_end_coords: list[tuple[int, int]] = []
         for jp in best_cand.routing.top_insulated_jumpers:
             j_pts = jp.waypoints
+            jp_end_coords.append((jp.start_hole.x, jp.start_hole.y))
+            jp_end_coords.append((jp.end_hole.x, jp.end_hole.y))
             j_len = sum(abs(j_pts[k].x - j_pts[k + 1].x) + abs(j_pts[k].y - j_pts[k + 1].y) for k in range(len(j_pts) - 1))
-            jw = 3.0 if j_len >= 6 else 2.0
+            j_bends = count_path_bends(j_pts)
+            jw = (4.5 if j_bends >= 2 else 3.0) if j_len >= 6 else (3.5 if j_bends >= 2 else 2.0)
             for ref in net_comps.get(jp.net_id, ()):
                 if ref in trouble:
                     trouble[ref] += jw
+        if jp_end_coords and len(netlist.components) <= 18:
+            for pl_t in best_cand.placements:
+                if pl_t.refdes not in trouble:
+                    continue
+                if any(
+                    abs(pt_t.x - jx_) + abs(pt_t.y - jy_) <= 2
+                    for pt_t in pl_t.pin_grid_map.values()
+                    for jx_, jy_ in jp_end_coords
+                ):
+                    trouble[pl_t.refdes] += 6.0
         net_tot_len: dict[str, int] = {}
         for tr in best_cand.routing.bottom_bare_traces:
             pts = tr.path_points
@@ -1382,6 +1624,10 @@ def _polish_placement_by_routing(
                 for ref in net_comps.get(tr.net_id, ()):
                     if ref in trouble:
                         trouble[ref] += 1.5
+            if len(netlist.components) <= 18 and tbends >= 2:
+                for ref in net_comps.get(tr.net_id, ()):
+                    if ref in trouble:
+                        trouble[ref] += 0.8 * tbends
         if len(netlist.components) < 10 and best_cand.placements:
             min_bx = min(p.occupied_courtyard_mm.x_min for p in best_cand.placements)
             max_bx = max(p.occupied_courtyard_mm.x_max for p in best_cand.placements)
@@ -1412,8 +1658,10 @@ def _polish_placement_by_routing(
                         t_pts = [t_pl.pin_grid_map[tp] for tp in pr_t.target_pins if tp in t_pl.pin_grid_map] or list(t_pl.pin_grid_map.values())
                         if s_pts and t_pts:
                             d_cur = min(gk.manhattan_distance(a, b) for a in s_pts for b in t_pts)
-                            if d_cur > 1:
-                                trouble[src_r] += 30.0 * (d_cur - 1)
+                            if d_cur > pr_t.max_manhattan_dist:
+                                trouble[src_r] += 30.0 * (d_cur - pr_t.max_manhattan_dist)
+                            elif d_cur > 1:
+                                trouble[src_r] += 6.0
 
         # Prioritize <=8-pin troublemakers (resistors, caps, DIP-8, headers)
         if len(netlist.components) >= 25:
@@ -1528,19 +1776,26 @@ def _polish_placement_by_routing(
                         if len(proposals) >= 3:
                             break
             # 2. Center-preserving alternative rotations (180-deg flip first!)
+            # Preserve uniform orientation across multi-DIP boards: do not rotate a single DIP out of sync
+            preserve_dip_rot = (
+                ref in non_locked_dip_refs
+                and len(non_locked_dip_refs) >= 2
+                and _dip_orient_consistent(project, cur_pls)
+            )
             alt_swap = next((sm for sm in cand_swaps if sm != pl_old.pin_swap_map), None)
-            for dr in (180, 90, 270):
-                nrot: RotationDeg = ((pl_old.rotation + dr) % 360)  # type: ignore[assignment]
-                new_cx, new_cy = _var_rot_center(cur_var, nrot)
-                ox_rot = pl_old.origin.x + round(old_cx - new_cx)
-                oy_rot = pl_old.origin.y + round(old_cy - new_cy)
-                cand_it = _try_build_item(pl_old.variant_id, ox_rot, oy_rot, nrot, pl_old.pin_swap_map)
-                if cand_it is not None:
-                    proposals.append(cand_it)
-                if len(logical_pins) >= 4 and alt_swap is not None:
-                    cand_it2 = _try_build_item(pl_old.variant_id, ox_rot, oy_rot, nrot, alt_swap)
-                    if cand_it2 is not None:
-                        proposals.append(cand_it2)
+            if not preserve_dip_rot:
+                for dr in (180, 90, 270):
+                    nrot: RotationDeg = ((pl_old.rotation + dr) % 360)  # type: ignore[assignment]
+                    new_cx, new_cy = _var_rot_center(cur_var, nrot)
+                    ox_rot = pl_old.origin.x + round(old_cx - new_cx)
+                    oy_rot = pl_old.origin.y + round(old_cy - new_cy)
+                    cand_it = _try_build_item(pl_old.variant_id, ox_rot, oy_rot, nrot, pl_old.pin_swap_map)
+                    if cand_it is not None:
+                        proposals.append(cand_it)
+                    if len(logical_pins) >= 4 and alt_swap is not None:
+                        cand_it2 = _try_build_item(pl_old.variant_id, ox_rot, oy_rot, nrot, alt_swap)
+                        if cand_it2 is not None:
+                            proposals.append(cand_it2)
             # 3. Alternative mounting variants (center-preserving; for violating decoupling caps, try compact offsets too)
             has_prox_viol = False
             if prox_rule_map.get(ref):
@@ -1780,15 +2035,24 @@ def _polish_placement_by_routing(
                         break
                     continue
                 if len(netlist.components) <= 18:
+                    cur_best_br = best_cand.evaluation.metrics.routing_solder_bridge_risk_pairs if best_cand.evaluation.metrics else 999
                     cur_best_ok = best_cand.evaluation.metrics.bottom_ok_wire_count if best_cand.evaluation.metrics else 999
+                    cur_best_jp = best_cand.evaluation.metrics.top_jumper_count if best_cand.evaluation.metrics else 999
                     trial_ok = len(trial_rt.bottom_insulated_wires)
-                    if trial_ok > cur_best_ok:
+                    trial_jp = len(trial_rt.top_insulated_jumpers)
+                    if cur_best_br == 0 and trial_ok > max(cur_best_ok, ok_target):
                         continue
-                    if trial_ok == cur_best_ok and len(netlist.components) >= 10:
-                        t_fast = _fast_est_p(trial_pls, trial_rt)
-                        cur_sc_ref = best_cand.evaluation.overall_score or 0.0
-                        if t_fast < cur_sc_ref - 0.5:
-                            continue
+                    if cur_best_br == 0 and trial_ok > cur_best_ok and trial_jp >= cur_best_jp:
+                        continue
+                    if cur_best_br == 0 and trial_ok == cur_best_ok and len(netlist.components) >= 10:
+                        if cur_best_ok > ok_target or trial_jp >= cur_best_jp:
+                            cur_bm, cur_bb = _bare_trace_bend_stats(best_cand.routing)
+                            tri_bm, tri_bb = _bare_trace_bend_stats(trial_rt)
+                            if tri_bm >= cur_bm and tri_bb >= cur_bb - 2:
+                                t_fast = _fast_est_p(trial_pls, trial_rt)
+                                cur_sc_ref = best_cand.evaluation.overall_score or 0.0
+                                if t_fast < cur_sc_ref - 0.5:
+                                    continue
                 trial_cand = _make_candidate(
                     project=project,
                     candidate_id=f"cand_{strategy_profile}_polish",

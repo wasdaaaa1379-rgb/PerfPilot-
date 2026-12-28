@@ -1,6 +1,14 @@
 # PerfPilot 开发进度
 
-> 状态记录日期为 2026-12-25。当天已重跑全量默认回归、`-m slow` 专项压测与 6 组求解器基准，结果见“当前验证状态”和“求解器基准记录”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，软件自动化测试通过与样机实焊通过分开表述。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
+> 状态记录日期为 2026-12-27。当天已在 `CMD-024` 收口基线上重跑全量默认回归、`-m slow` 专项压测与 6 组求解器基准，结果见“当前验证状态”和“求解器基准记录”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，软件自动化测试通过与样机实焊通过严格分开表述。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
+
+## 三维度状态总览（实现 / 软件验证 / 实物验证）
+
+| 维度 | 当前状态 | 证据与边界说明 |
+| --- | --- | --- |
+| **实现** | 本地 CLI 原型核心链路已完整实现 | 覆盖网表导入与人工核对门禁、模拟/数字常用器件库、SA 布局与 PathFinder 布线、四层 DRC、4 类权威走线单一真相源（实时重建 `physical_segments`）、SVG 纸模、Markdown/JSON 指南与离线 3D 视图 `board_3d.html` |
+| **软件验证** | 全量 93 项自动化测试通过 | 2026-12-27 实测默认回归 `91 passed, 2 deselected`（`303.62s`），`-m slow` 压测 `2 passed, 91 deselected`（`155.94s`）；其中 50 组随机压测为固定种子（`20261214..+49`）随机回归样本，不代表独立真实 EDA 泛化证明 |
+| **实物验证** | `prototype_verified = false`（未完成） | 1:1 纸模打印比例校准、实焊样机、通断与上电验收与同学独立试用均尚未开展（3D 视图已定案保留 3D 杜邦胶壳醒目示意外观，并在 3D 界面与文档中显式注明实物焊接、物料表与 DRC 均按 30AWG OK 细线（0.55 mm，无胶壳）执行）；软件 DRC 与测试通过不等于实物可焊通过 |
 
 ## 当前阶段
 
@@ -18,11 +26,12 @@
 
 - Python 3.11+、uv 管理依赖，命令入口为 python -m perfpilot
 - JSON、CSV、KiCad 风格 .net 网表导入，含器件映射和人工核对门禁
-- 常用洞洞板、器件和封装模型
-- 四层 DRC 和基于规则的候选评分
-- 模拟退火布局、PathFinder 协商拥塞布线以及相关启发式优化
+- 常用洞洞板、器件和封装模型（含 2026-12-26/27 扩充的模拟器件库：`ic_lm311` 比较器、`ic_opa2140` 精密运放等）
+- 导入器防错增强（2026-12-26/27）：KiCad `.net` 中 SMD 封装与同型号/复用 IC 映射强制进入人工核对门禁，修复 `RV` 电位器前缀识别
+- 四层 DRC 和基于规则的候选评分；正式导出阶段启用实时 DRC 门禁，并以 4 类原始走线作为几何单一真相源（DRC 与导出实时重建派生 `physical_segments`）
+- 模拟退火布局、PathFinder 协商拥塞布线以及相关启发式优化（2026-12-26/27 增强：多级模拟电路方向一致/单向信号流布局、背面直轨与防 1 格楼梯微折布线、30×40 高密度布线能力恢复及压测能力/预算防线）
 - .perfproj.json 工程保存、revision 检查、快照、迁移和回滚
-- 正面/镜像背面 1:1 SVG、Markdown 焊接指南、JSON 指南数据，以及 100% 离线单文件 Three.js + ArcballControls 3D 视图 `board_3d.html`（含哑光黑胶壳「杜邦飞线」与背面银包铜线/背面弯脚/正面跨线四类线材展示、多弯/微折正面跨线自动呈现为正面杜邦飞线、顶栏 X 光透视滑块、默认 2.4× 旋转速度与 1.4×/2.4×/3.4× 三档灵敏度、球面轨道翻转动画与严格排除 advisory/info 的 3D DRC 风险锥过滤）
+- 正面/镜像背面 1:1 SVG、Markdown 焊接指南、JSON 指南数据，以及 100% 离线单文件 Three.js + ArcballControls 3D 视图 `board_3d.html`（含哑光黑胶壳「杜邦飞线」与背面银包铜线/背面弯脚/正面跨线四类线材展示、多弯/微折正面跨线自动呈现为正面杜邦飞线、顶栏 X 光透视滑块、默认 2.4× 旋转速度与 1.4×/2.4×/3.4× 三档灵敏度、球面轨道翻转动画与严格排除 advisory/info 的 3D DRC 风险锥过滤；注：已定案保留 3D 杜邦胶壳醒目示意外观，并在 3D 界面与文档中显式注明实物焊接、物料表与 DRC 均按 30AWG OK 细线（0.55 mm，无胶壳）执行）
 - 平面高墙物理布线约束（正面跨线不得跨越任何器件本体与焊盘，禁止 2.5D 叠放/模块下穿线；正面跨线写实化：优先直线与规整大直角，多弯/微折自动呈现为正面杜邦飞线）
 - T1 至 T6 合成基准电路及测试矩阵
 
@@ -40,22 +49,21 @@
 
 ## 当前验证状态
 
-2026-12-25 在 CMD-012（平面高墙物理规则）、CMD-013（3D 杜邦飞线外观、相机球面翻转与去 advisory 黄锥精修）与 CMD-015（正面跨线写实化：优先直线与规整大直角、多弯/微折自动呈现为正面杜邦飞线；3D 视图默认 2.4× 旋转速度与 1.4×/2.4×/3.4× 三档灵敏度）后的同一份代码基线上完成以下自动化验证（仅代表软件自动化测试与软件 DRC 结果，不代表实物打印、焊接、上电或桌面浏览器实机手感验收通过）：
+2026-12-27 在软件收口基线（`CMD-024`，含 2026-12-26/27 模拟器件库扩充、方向一致/单向信号流布局、背面直轨与防 1 格楼梯微折布线、正式导出实时 DRC 门禁、以 4 类原始走线作为几何单一真相源（DRC 与导出实时重建派生 `physical_segments`）、导入器 SMD/型号复用强制确认与 `RV` 电位器识别修复、30×40 高密度能力恢复与压测防线）上完成以下自动化验证（仅代表软件自动化测试与软件 DRC 结果，不代表实物打印、焊接、上电或桌面浏览器实机手感验收通过）：
 
 1. **全量默认回归**：
-   - 命令：`uv run pytest -v --tb=short`
-   - 结果：`81 passed, 0 failed, 2 deselected`，耗时 `285.76s`（0:04:45）。
-   - 说明：当前测试集共 83 项，默认选择 81 项，跳过 2 项 `slow` 压测；软件默认回归全绿。
+   - 命令：`uv run pytest -v --tb=short`（退出码：`0`）
+   - 结果：`91 passed, 0 failed, 2 deselected`，耗时 `303.62s`（0:05:03）。
+   - 说明：当前测试集共 93 项，默认选择 91 项，跳过 2 项 `slow` 压测；软件默认回归全绿。
 2. **专项压测（`-m slow`）**：
-   - 命令：`uv run pytest -m slow -v -s`
-   - 结果：`2 passed, 0 failed, 81 deselected`，耗时 `150.77s`（0:02:30）。
-   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`status=partial`，`time=13.889s`，`drc=False`，`unrouted=8`，`score=None`（硬件环境：AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB）。
-   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`success_rate=100.0% (50/50)`，`partial_rate=0.0% (0/50)`，`failed=0/50`，`crash_rate=0.0%`，`p50=2.535s`，`p95=3.255s`，`drc_consistency=100.0%`。该统计仅描述平面高墙与正面跨线写实化约束下的合成随机网表分布，不代表真实电赛工程成功率或用户采用意愿。
-3. **4 份 3D 预览导出与内联脚本校验**（CMD-013 基线记录）：
-   - 已刷新 `exports/preview-t1/board_3d.html`、`exports/preview-t2/board_3d.html`、`exports/preview-t3/board_3d.html`、`exports/preview-t4-res/board_3d.html`，4 份文件均满足零 `http://` / `https://` 外部引用，所有内联 `<script>` 通过 `node --check`（退出码 `0`）。
-   - 风险锥 / 参考提示计数：`preview-t1`（0 风险锥 / 4 提示）、`preview-t2`（0 风险锥 / 23 提示，含 2 根杜邦飞线）、`preview-t3`（1 风险锥 / 28 提示，含 4 根杜邦飞线）、`preview-t4-res`（2 风险锥 / 43 提示，含 9 根杜邦飞线）。
+   - 命令：`uv run pytest -m slow -v -s`（退出码：`0`）
+   - 结果：`2 passed, 0 failed, 91 deselected`，耗时 `155.94s`（0:02:35）。
+   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`[Cat2 30x40] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | status=partial time=13.984s drc=False unrouted=6 score=None`。
+   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`[Cat7 50-Random] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | success_rate=100.0% (50/50) partial_rate=0.0% (0/50) failed=0/50 crash_rate=0.0% p50=2.570s p95=3.230s drc_consistency=100.0%`。该统计为固定种子（`20261214..+49`）随机回归样本下的合成网表结果，不作为独立真实 EDA 泛化证明或用户采用意愿依据。
 
 ### 历史记录（旧测试记录）
+
+- **2026-12-25 CMD-015 基线**：默认回归 `81 passed, 0 failed, 2 deselected`（`285.76s`，总计 83 项）；`-m slow` 专项压测 `2 passed, 0 failed, 81 deselected`（`150.77s`，30×40 `partial` `unrouted=8` `13.889s`，50 组随机 `100.0% (50/50)`、`p50=2.535s`、`p95=3.255s`、`drc_consistency=100.0%`）；4 份 3D 预览导出（`preview-t1` 0 风险锥 / 4 提示、`preview-t2` 0 风险锥 / 23 提示、`preview-t3` 1 风险锥 / 28 提示、`preview-t4-res` 2 风险锥 / 43 提示）零外链且内联 `<script>` 通过 `node --check`。
 
 - **2026-12-25 CMD-012+CMD-013 基线**：默认回归 `79 passed, 0 failed, 2 deselected`（`259.31s`，总计 81 项）；`-m slow` 专项压测 `2 passed, 79 deselected`（`143.33s`，30×40 `partial` `unrouted=7` `10.687s`，50 组随机 `96.0% (48/50)`、`partial_rate=4.0% (2/50)`、`p50=2.459s`、`p95=3.006s`）。
 
@@ -65,20 +73,22 @@
 
 ## 求解器基准记录
 
-2026-12-25 在 CMD-015 基线（正面跨线写实化）上采集的 6 组默认参数（`easy_solder`）求解基准最新实测分数：
+2026-12-27 在 `CMD-024` 收口基线上采用 `solve_project(..., strategy_profile='easy_solder', timeout_sec=15.0)` 实测采集的 6 组求解基准完整指标：
 
-| 基准 | 分数（CMD-015 实测） | 备注 |
-| --- | ---: | --- |
-| T1 | 98.00 | CMD-015 最新实测 |
-| T2 | 84.10 | CMD-015 最新实测 |
-| T2_NE555 | 89.94 | CMD-015 最新实测 |
-| T3 | 80.11 | CMD-015 最新实测 |
-| T4_res | 61.14 | CMD-015 最新实测 |
-| T4_pad | 62.46 | CMD-015 最新实测 |
+| 基准 | 求解状态 | DRC 状态 | 分数（2026-12-27） | 桥连风险 | 正面跨线 | 杜邦飞线/OK线 | 背面弯折数 | 耗时 | 备注 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| T1 | success | pass_clean | 98.98 | 0 | 0 | 0 | 1 | 1.20s | `easy_solder`, `timeout_sec=15.0` |
+| T2 | success | pass_clean | 83.17 | 0 | 6 | 2 | 17 | 13.06s | `easy_solder`, `timeout_sec=15.0` |
+| T2_NE555 | success | pass_clean | 90.14 | 0 | 1 | 1 | 4 | 6.97s | `easy_solder`, `timeout_sec=15.0` |
+| T3 | success | pass_with_risk_confirmation | 82.65 | 0 | 7 | 4 | 34 | 12.39s | `easy_solder`, `timeout_sec=15.0` |
+| T4_res | success | pass_with_risk_confirmation | 67.30 | 0 | 17 | 9 | 50 | 13.95s | `easy_solder`, `timeout_sec=15.0` |
+| T4_pad | success | pass_with_risk_confirmation | 59.34 | 0 | 23 | 10 | 58 | 15.34s | `easy_solder`, `timeout_sec=15.0` |
 
 ### 历史记录（早期求解器基准）
 
-以下为 2026-12-25 CMD-012 基线完整指标表、较早基线（平面高墙规则前）与 2026-12-24 之前历史对照表，已被上表 CMD-015 最新实测分数取代，仅留作趋势参考：
+- **2026-12-25 CMD-015 基线实测分数（`easy_solder`）**：`T1=98.00`、`T2=84.10`、`T2_NE555=89.94`、`T3=80.11`、`T4_res=61.14`、`T4_pad=62.46`。
+
+以下为 2026-12-25 CMD-012 基线完整指标表、较早基线（平面高墙规则前）与 2026-12-24 之前历史对照表，已被上表 2026-12-27 最新实测取代，仅留作趋势参考：
 
 ```powershell
 uv run python -c "import time; from perfpilot.benchmarks import get_benchmark_project, build_t4_mixed_signal_board; from perfpilot.solver import solve_project; cases = [('T1', get_benchmark_project('T1')), ('T2', get_benchmark_project('T2')), ('T2_NE555', get_benchmark_project('T2_NE555')), ('T3', get_benchmark_project('T3')), ('T4_res', build_t4_mixed_signal_board('zero_ohm_resistor')), ('T4_pad', build_t4_mixed_signal_board('single_pad_bridge'))]; [print(f'{name}: status={c.solve_status} drc={c.evaluation.solderability_status} score={c.evaluation.overall_score} bridge={c.evaluation.metrics.routing_solder_bridge_risk_pairs} jp={c.evaluation.metrics.top_jumper_count} ok={c.evaluation.metrics.bottom_ok_wire_count} att={c.evaluation.metrics.max_solder_joint_attachments} dec={c.evaluation.metrics.max_decoupling_dist_grids} t={time.monotonic()-t0:.2f}s') for name, p in cases for t0 in [time.monotonic()] for c in [solve_project(p)]]"
@@ -107,8 +117,9 @@ uv run python -c "import time; from perfpilot.benchmarks import get_benchmark_pr
 
 ### 记录差异与边界说明
 
-- `projects/t2.perfproj.json` 与 `projects/t3.perfproj.json` 中保存的历史候选分数（70.45 / 61.52）早于本轮 2026-12-25 实测，需在后续重新导出工程文件时一并刷新。
-- T2/T3 的打印比例校准、实物焊接、上电测试与同学独立试用均未完成，`prototype_verified` 仍为 `false`；软件测试与 DRC 通过不代表实焊通过。
+- `projects/t2.perfproj.json` 与 `projects/t3.perfproj.json` 中保存的历史候选分数（70.45 / 61.52）早于本轮 2026-12-27 实测，需在后续重新导出工程文件时一并刷新。
+- 已定案保留 3D 杜邦胶壳醒目示意外观，并在 3D 界面与文档中显式注明实物焊接、物料表与 DRC 均按 30AWG OK 细线（0.55 mm，无胶壳）执行。
+- T2/T3 的打印比例校准、实物焊接、通断/上电测试与同学独立试用均未完成，`prototype_verified` 仍为 `false`；软件测试与 DRC 通过不代表实焊通过。
 
 ## 泛化与专项策略
 

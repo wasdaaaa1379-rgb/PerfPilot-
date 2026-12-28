@@ -579,6 +579,365 @@ def run_pathfinder_routing(
                     arr[c] = 1
         static_pad_ok[nid] = arr
 
+    # Precompute generic Trunk-and-Branch suggested straight bus rails for multi-node power/ground nets
+    def _static_pin_bridge_risk(cell: int, nid: str) -> int:
+        exempt_here = single_pad_exempt.get(cell)
+        sc_nb = same_comp_nb[cell]
+        risk = 0
+        for nc in cell_neighbors[cell]:
+            if sc_nb and nc in sc_nb:
+                continue
+            fnets = pin_nets_at[nc]
+            if not fnets:
+                continue
+            exempt_nb = single_pad_exempt.get(nc)
+            for other in fnets:
+                if other == nid:
+                    continue
+                if (exempt_here and nid in exempt_here and other in exempt_here) or (
+                    exempt_nb and nid in exempt_nb and other in exempt_nb
+                ):
+                    continue
+                risk += 1
+        return risk
+
+    bus_rail_mask: dict[str, bytearray] = {}
+    bus_rail_info: dict[str, tuple[str, tuple[int, ...]]] = {}
+    _ic_centers: list[tuple[float, float]] = []
+    for pl in placements:
+        pts_pl = [pt for pt in pl.pin_grid_map.values() if gk.is_in_bounds(pt, board)]
+        if len(pts_pl) >= 6:
+            _ic_centers.append(
+                (sum(p.x for p in pts_pl) / len(pts_pl), sum(p.y for p in pts_pl) / len(pts_pl))
+            )
+    _board_bus_axis: str | None = None
+    if len(_ic_centers) >= 2:
+        _ic_dx = max(p[0] for p in _ic_centers) - min(p[0] for p in _ic_centers)
+        _ic_dy = max(p[1] for p in _ic_centers) - min(p[1] for p in _ic_centers)
+        if _ic_dx > _ic_dy + 1.0:
+            _board_bus_axis = "h"
+        elif _ic_dy > _ic_dx + 1.0:
+            _board_bus_axis = "v"
+
+    _bus_candidates: list[tuple[int, int, int, str, NetDef, str, list[list[int]]]] = []
+    for n in routable_nets:
+        if n.net_class not in ("power", "ground"):
+            continue
+        groups_b = net_terminal_groups[n.net_id]
+        if len(groups_b) < 4:
+            continue
+        t_all = [c for g in groups_b for c in g]
+        sp_x = max(cell_x[c] for c in t_all) - min(cell_x[c] for c in t_all)
+        sp_y = max(cell_y[c] for c in t_all) - min(cell_y[c] for c in t_all)
+        b_axis = _board_bus_axis if _board_bus_axis is not None else ("h" if sp_x >= sp_y else "v")
+        t_spread = sp_y if b_axis == "h" else sp_x
+        # Localized buses (small transverse spread) claim their local corridor first without stealing outer perimeter rails;
+        # among wide buses, the largest multi-node bus claims primary outer rails first.
+        loc_tier = 0 if t_spread <= 6 else 1
+        _bus_candidates.append(
+            (loc_tier, -len(groups_b), t_spread, n.net_id, n, b_axis, groups_b)
+        )
+    _bus_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+
+    _claimed_h_rows: list[tuple[int, int, int]] = []  # (row_y, x_lo, x_hi)
+    _claimed_v_cols: list[tuple[int, int, int]] = []  # (col_x, y_lo, y_hi)
+    for _loc_tier, _neg_g, t_spread, nid, _n_obj, b_axis, groups_b in _bus_candidates:
+        pad_ok_b = static_pad_ok[nid]
+        t_all = [c for g in groups_b for c in g]
+        pad_margin = 2 if t_spread <= 6 else 4
+        if b_axis == "h":
+            u_min = min(cell_x[c] for c in t_all)
+            u_max = max(cell_x[c] for c in t_all)
+            v_min = min(cell_y[c] for c in t_all)
+            v_max = max(cell_y[c] for c in t_all)
+            u0 = max(0, u_min - 1)
+            u1 = min(cols - 1, u_max + 1)
+            v_lo = max(0, v_min - pad_margin)
+            v_hi = min(rows - 1, v_max + pad_margin)
+            span_u = u1 - u0 + 1
+            if span_u < 4:
+                continue
+
+            def _h_conflicts(ry: int) -> bool:
+                return any(
+                    abs(ry - uy) < 2 and u0 <= ux1 + 1 and ux0 <= u1 + 1
+                    for uy, ux0, ux1 in _claimed_h_rows
+                )
+
+            def _score_h_row(ry: int, target_groups: Sequence[list[int]]) -> tuple[float, int, int, int, int]:
+                ill = 0
+                rsk = 0
+                cln = 0
+                cur_run = 0
+                max_run = 0
+                own_h = 0
+                for rx in range(u0, u1 + 1):
+                    cc = ry * cols + rx
+                    if not pad_ok_b[cc]:
+                        ill += 1
+                        cur_run = 0
+                    else:
+                        sr = _static_pin_bridge_risk(cc, nid)
+                        if sr > 0:
+                            rsk += 1
+                            cur_run = 0
+                        else:
+                            cln += 1
+                            cur_run += 1
+                            if cur_run > max_run:
+                                max_run = cur_run
+                            if nid in pin_nets_at[cc]:
+                                own_h += 1
+                if max_run < max(3, int(0.45 * span_u)) or cln < max(3, int(0.55 * span_u)):
+                    return (-1e9, cln, ill, rsk, 0)
+                drops = 0
+                d_sum = 0.0
+                for g in target_groups:
+                    d_sum += min(abs(cell_y[tc] - ry) for tc in g)
+                    for tc in g:
+                        tx, ty = cell_x[tc], cell_y[tc]
+                        step_y = 1 if ry >= ty else -1
+                        ok_drop = True
+                        yy = ty
+                        while True:
+                            cc_d = yy * cols + tx
+                            if yy != ty and (not pad_ok_b[cc_d] or _static_pin_bridge_risk(cc_d, nid) > 0):
+                                ok_drop = False
+                                break
+                            if yy == ry:
+                                if not pad_ok_b[cc_d] or _static_pin_bridge_risk(cc_d, nid) > 0:
+                                    ok_drop = False
+                                break
+                            yy += step_y
+                        if ok_drop:
+                            drops += 1
+                            break
+                avg_d = d_sum / max(1, len(target_groups))
+                perf = 10.0 if (ill == 0 and rsk == 0 and (drops >= 2 or own_h >= 2)) else (4.0 if (ill == 0 and rsk == 0 and drops >= 1) else 0.0)
+                sc = (
+                    perf
+                    + 8.0 * (cln / span_u)
+                    + 6.0 * (max_run / span_u)
+                    + 2.4 * drops
+                    + 1.8 * own_h
+                    - 2.2 * ill
+                    - 1.6 * rsk
+                    - 0.45 * avg_d
+                )
+                return (sc, cln, ill, rsk, drops)
+
+            best_y1 = -1
+            best_sc1 = -1e8
+            for ry in range(v_lo, v_hi + 1):
+                if _h_conflicts(ry):
+                    continue
+                sc_y, _cln_y, _ill_y, _rsk_y, _drp_y = _score_h_row(ry, groups_b)
+                if sc_y > best_sc1:
+                    best_sc1 = sc_y
+                    best_y1 = ry
+            if best_y1 < 0:
+                continue
+            chosen_rows = [best_y1]
+            _claimed_h_rows.append((best_y1, u0, u1))
+            if t_spread >= 6:
+                far_groups = [g for g in groups_b if min(abs(cell_y[tc] - best_y1) for tc in g) >= 5]
+                if len(far_groups) >= 2:
+                    best_y2 = -1
+                    best_sc2 = 2.0
+                    for ry in range(v_lo, v_hi + 1):
+                        if abs(ry - best_y1) < 4 or _h_conflicts(ry):
+                            continue
+                        sc_y2, cln_y2, ill_y2, _rsk_y2, drp_y2 = _score_h_row(ry, far_groups)
+                        if cln_y2 >= int(0.65 * span_u) and ill_y2 <= 1 and drp_y2 >= 1 and sc_y2 > best_sc2:
+                            best_sc2 = sc_y2
+                            best_y2 = ry
+                    if best_y2 >= 0:
+                        chosen_rows.append(best_y2)
+                        _claimed_h_rows.append((best_y2, u0, u1))
+            mask_b = bytearray(n_cells)
+            x_lo = max(0, u0 - 1)
+            x_hi = min(cols - 1, u1 + 1)
+            for ry in chosen_rows:
+                for rx in range(x_lo, x_hi + 1):
+                    cc = ry * cols + rx
+                    if pad_ok_b[cc] and _static_pin_bridge_risk(cc, nid) == 0:
+                        mask_b[cc] |= 1
+            if t_spread >= 6:
+                r_y_lo = min(min(chosen_rows), v_min)
+                r_y_hi = max(max(chosen_rows), v_max)
+                span_v = r_y_hi - r_y_lo + 1
+                if span_v >= 5:
+                    side_xs = [
+                        rx
+                        for rx in (*range(max(0, u_min - 2), min(cols, u_min + 2)), *range(max(0, u_max - 1), min(cols, u_max + 3)))
+                        if all(abs(rx - ux) >= 2 or r_y_hi + 1 < uy0 or uy1 + 1 < r_y_lo for ux, uy0, uy1 in _claimed_v_cols)
+                    ]
+                    best_sx = -1
+                    best_s_cln = int(0.80 * span_v)
+                    for rx in sorted(set(side_xs)):
+                        cln_v = sum(
+                            1
+                            for ry in range(r_y_lo, r_y_hi + 1)
+                            if pad_ok_b[ry * cols + rx] and _static_pin_bridge_risk(ry * cols + rx, nid) == 0
+                        )
+                        if cln_v >= best_s_cln:
+                            best_s_cln = cln_v
+                            best_sx = rx
+                    if best_sx >= 0:
+                        _claimed_v_cols.append((best_sx, r_y_lo, r_y_hi))
+                        for ry in range(r_y_lo, r_y_hi + 1):
+                            cc = ry * cols + best_sx
+                            if pad_ok_b[cc] and _static_pin_bridge_risk(cc, nid) == 0:
+                                mask_b[cc] |= 2
+            bus_rail_mask[nid] = mask_b
+            bus_rail_info[nid] = ("h", tuple(chosen_rows))
+        else:
+            u_min = min(cell_y[c] for c in t_all)
+            u_max = max(cell_y[c] for c in t_all)
+            v_min = min(cell_x[c] for c in t_all)
+            v_max = max(cell_x[c] for c in t_all)
+            u0 = max(0, u_min - 1)
+            u1 = min(rows - 1, u_max + 1)
+            v_lo = max(0, v_min - pad_margin)
+            v_hi = min(cols - 1, v_max + pad_margin)
+            span_u = u1 - u0 + 1
+            if span_u < 4:
+                continue
+
+            def _v_conflicts(rx: int) -> bool:
+                return any(
+                    abs(rx - ux) < 2 and u0 <= uy1 + 1 and uy0 <= u1 + 1
+                    for ux, uy0, uy1 in _claimed_v_cols
+                )
+
+            def _score_v_col(rx: int, target_groups: Sequence[list[int]]) -> tuple[float, int, int, int, int]:
+                ill = 0
+                rsk = 0
+                cln = 0
+                cur_run = 0
+                max_run = 0
+                own_h = 0
+                for ry in range(u0, u1 + 1):
+                    cc = ry * cols + rx
+                    if not pad_ok_b[cc]:
+                        ill += 1
+                        cur_run = 0
+                    else:
+                        sr = _static_pin_bridge_risk(cc, nid)
+                        if sr > 0:
+                            rsk += 1
+                            cur_run = 0
+                        else:
+                            cln += 1
+                            cur_run += 1
+                            if cur_run > max_run:
+                                max_run = cur_run
+                            if nid in pin_nets_at[cc]:
+                                own_h += 1
+                if max_run < max(3, int(0.45 * span_u)) or cln < max(3, int(0.55 * span_u)):
+                    return (-1e9, cln, ill, rsk, 0)
+                drops = 0
+                d_sum = 0.0
+                for g in target_groups:
+                    d_sum += min(abs(cell_x[tc] - rx) for tc in g)
+                    for tc in g:
+                        tx, ty = cell_x[tc], cell_y[tc]
+                        step_x = 1 if rx >= tx else -1
+                        ok_drop = True
+                        xx = tx
+                        while True:
+                            cc_d = ty * cols + xx
+                            if xx != tx and (not pad_ok_b[cc_d] or _static_pin_bridge_risk(cc_d, nid) > 0):
+                                ok_drop = False
+                                break
+                            if xx == rx:
+                                if not pad_ok_b[cc_d] or _static_pin_bridge_risk(cc_d, nid) > 0:
+                                    ok_drop = False
+                                break
+                            xx += step_x
+                        if ok_drop:
+                            drops += 1
+                            break
+                avg_d = d_sum / max(1, len(target_groups))
+                perf = 10.0 if (ill == 0 and rsk == 0 and (drops >= 2 or own_h >= 2)) else (4.0 if (ill == 0 and rsk == 0 and drops >= 1) else 0.0)
+                sc = (
+                    perf
+                    + 8.0 * (cln / span_u)
+                    + 6.0 * (max_run / span_u)
+                    + 2.4 * drops
+                    + 1.8 * own_h
+                    - 2.2 * ill
+                    - 1.6 * rsk
+                    - 0.45 * avg_d
+                )
+                return (sc, cln, ill, rsk, drops)
+
+            best_x1 = -1
+            best_sc1 = -1e8
+            for rx in range(v_lo, v_hi + 1):
+                if _v_conflicts(rx):
+                    continue
+                sc_x, _cln_x, _ill_x, _rsk_x, _drp_x = _score_v_col(rx, groups_b)
+                if sc_x > best_sc1:
+                    best_sc1 = sc_x
+                    best_x1 = rx
+            if best_x1 < 0:
+                continue
+            chosen_cols = [best_x1]
+            _claimed_v_cols.append((best_x1, u0, u1))
+            if t_spread >= 6:
+                far_groups = [g for g in groups_b if min(abs(cell_x[tc] - best_x1) for tc in g) >= 5]
+                if len(far_groups) >= 2:
+                    best_x2 = -1
+                    best_sc2 = 2.0
+                    for rx in range(v_lo, v_hi + 1):
+                        if abs(rx - best_x1) < 4 or _v_conflicts(rx):
+                            continue
+                        sc_x2, cln_x2, ill_x2, _rsk_x2, drp_x2 = _score_v_col(rx, far_groups)
+                        if cln_x2 >= int(0.65 * span_u) and ill_x2 <= 1 and drp_x2 >= 1 and sc_x2 > best_sc2:
+                            best_sc2 = sc_x2
+                            best_x2 = rx
+                    if best_x2 >= 0:
+                        chosen_cols.append(best_x2)
+                        _claimed_v_cols.append((best_x2, u0, u1))
+            mask_b = bytearray(n_cells)
+            y_lo = max(0, u0 - 1)
+            y_hi = min(rows - 1, u1 + 1)
+            for rx in chosen_cols:
+                for ry in range(y_lo, y_hi + 1):
+                    cc = ry * cols + rx
+                    if pad_ok_b[cc] and _static_pin_bridge_risk(cc, nid) == 0:
+                        mask_b[cc] |= 2
+            if t_spread >= 6:
+                r_x_lo = min(min(chosen_cols), v_min)
+                r_x_hi = max(max(chosen_cols), v_max)
+                span_v = r_x_hi - r_x_lo + 1
+                if span_v >= 5:
+                    side_ys = [
+                        ry
+                        for ry in (*range(max(0, u_min - 2), min(rows, u_min + 2)), *range(max(0, u_max - 1), min(rows, u_max + 3)))
+                        if all(abs(ry - uy) >= 2 or r_x_hi + 1 < ux0 or ux1 + 1 < r_x_lo for uy, ux0, ux1 in _claimed_h_rows)
+                    ]
+                    best_sy = -1
+                    best_s_cln = int(0.80 * span_v)
+                    for ry in sorted(set(side_ys)):
+                        cln_v = sum(
+                            1
+                            for rx in range(r_x_lo, r_x_hi + 1)
+                            if pad_ok_b[ry * cols + rx] and _static_pin_bridge_risk(ry * cols + rx, nid) == 0
+                        )
+                        if cln_v >= best_s_cln:
+                            best_s_cln = cln_v
+                            best_sy = ry
+                    if best_sy >= 0:
+                        _claimed_h_rows.append((best_sy, r_x_lo, r_x_hi))
+                        for rx in range(r_x_lo, r_x_hi + 1):
+                            cc = best_sy * cols + rx
+                            if pad_ok_b[cc] and _static_pin_bridge_risk(cc, nid) == 0:
+                                mask_b[cc] |= 1
+            bus_rail_mask[nid] = mask_b
+            bus_rail_info[nid] = ("v", tuple(chosen_cols))
+
     def _apply_plan(plan: _NetRoutePlan, delta: int) -> None:
         nid = plan.net_id
         for seg in plan.segments:
@@ -720,6 +1079,32 @@ def run_pathfinder_routing(
                     pairs.add((other, lo, hi))
         return len(pairs)
 
+    pin_density = len(pin_holes) / max(1, n_cells)
+    dense_board = (
+        len(routable_nets) >= 15
+        or pin_density >= 0.12
+        or n_cells >= 1000
+    )
+    spacious_bus = (not dense_board) and pin_density < 0.085
+    # Precompute courtesy table for reserved clean bus rails on spacious boards so earlier nets stay clear of bus trunks
+    _bus_court_tmp: list[dict[str, float]] = [{} for _ in range(n_cells)]
+    if spacious_bus and bus_rail_mask:
+        for b_nid, b_mask in bus_rail_mask.items():
+            for cc in range(n_cells):
+                if b_mask[cc] == 0:
+                    continue
+                d_cc = _bus_court_tmp[cc]
+                if 3.2 > d_cc.get(b_nid, 0.0):
+                    d_cc[b_nid] = 3.2
+                for nb_c in cell_neighbors[cc]:
+                    if nb_c in pin_holes:
+                        continue
+                    d_nb = _bus_court_tmp[nb_c]
+                    if 2.4 > d_nb.get(b_nid, 0.0):
+                        d_nb[b_nid] = 2.4
+    bus_rail_courtesy: list[tuple[tuple[str, float], ...]] = [
+        tuple(d.items()) if d else () for d in _bus_court_tmp
+    ]
     # Prioritize bottom bare silver-plated copper wires (Layer 0) strongly over top plastic-insulated
     # jumpers (Layer 1), while keeping solder-bridge risk strictly above a clean planar top jumper.
     top_base_via = 7.0 if strategy_profile == "easy_solder" else 5.8
@@ -734,6 +1119,36 @@ def run_pathfinder_routing(
         if resulting_att > max_att:
             pen += pres_fac_val * 4.0 * (resulting_att - max_att)
         return pen
+
+    def _step_dir(c_from: int, c_to: int) -> int:
+        dx = cell_x[c_to] - cell_x[c_from]
+        if dx == 1:
+            return 0
+        if dx == -1:
+            return 1
+        dy = cell_y[c_to] - cell_y[c_from]
+        return 2 if dy == 1 else 3
+
+    def _record_bare_end_dirs(
+        cells: Sequence[int],
+        local_end_dir: dict[int, int],
+        local_end_arm1: set[int],
+    ) -> None:
+        if len(cells) < 2:
+            return
+        c0, c1 = cells[0], cells[-1]
+        d_out0 = _step_dir(c0, cells[1])
+        local_end_dir[c0] = d_out0 ^ 1
+        if len(cells) >= 3 and _step_dir(cells[1], cells[2]) != d_out0:
+            local_end_arm1.add(c0)
+        else:
+            local_end_arm1.discard(c0)
+        d_in1 = _step_dir(cells[-2], c1)
+        local_end_dir[c1] = d_in1
+        if len(cells) >= 3 and _step_dir(cells[-3], cells[-2]) != d_in1:
+            local_end_arm1.add(c1)
+        else:
+            local_end_arm1.discard(c1)
 
     def _astar_2layer_connect(
         nid: str,
@@ -753,8 +1168,11 @@ def run_pathfinder_routing(
         use_bridge_hist: bool = False,
         h_weight: float = 1.0,
         local_bare_ends: Mapping[int, int] | None = None,
+        local_end_dir: Mapping[int, int] | None = None,
+        local_end_arm1: set[int] | None = None,
         top_via_cost: float | None = None,
         prefer_clean_top_jumper: bool = False,
+        prefer_straight_bare: bool = False,
     ) -> list[_NetSegmentPlan] | None:
         nonlocal _astar_gen
         _astar_gen += 1
@@ -765,6 +1183,16 @@ def run_pathfinder_routing(
         pdir_arr = _astar_pdir
 
         pad_ok = static_pad_ok[nid]
+        rail_arr = bus_rail_mask.get(nid)
+        if prefer_straight_bare:
+            l0_bend_base = 2.3
+            l0_micro_pen = 3.2
+        elif not dense_board:
+            l0_bend_base = 1.30
+            l0_micro_pen = 2.6
+        else:
+            l0_bend_base = 0.55
+            l0_micro_pen = 1.2
         target_set0 = set(target_grp)
         single_tgt = len(target_grp) == 1
         if single_tgt:
@@ -781,6 +1209,25 @@ def run_pathfinder_routing(
                 v = _cell_bridge_risk_count(c, nid)
                 risk_cache[c] = v
             return v
+
+        def _bare_seg_bends(st: int) -> int:
+            d0 = pdir_arr[st]
+            if d0 < 0 or d0 >= 4:
+                return 0
+            bends = 0
+            prev_d = d0
+            cur_s = par_arr[st]
+            while cur_s != -1 and cur_s < n_cells:
+                cd = pdir_arr[cur_s]
+                if cd < 0 or cd >= 4:
+                    break
+                if cd != prev_d:
+                    bends += 1
+                    prev_d = cd
+                    if bends >= 5:
+                        break
+                cur_s = par_arr[cur_s]
+            return bends
 
         def _top_seg_stats(st: int) -> tuple[int, int]:
             """Trace current contiguous Layer 1 top-jumper segment along par_arr.
@@ -848,7 +1295,11 @@ def run_pathfinder_routing(
             seen[tc] = gen
             g_arr[tc] = src_pen
             par_arr[tc] = -1
-            pdir_arr[tc] = -1
+            pdir_arr[tc] = (
+                local_end_dir[tc]
+                if (can_merge_src and local_end_dir is not None and tc in local_end_dir)
+                else -1
+            )
             h_val = (
                 abs(cell_x[tc] - tx0) + abs(cell_y[tc] - ty0)
                 if single_tgt
@@ -915,10 +1366,52 @@ def run_pathfinder_routing(
                         for ch_nid, ch_w in ch_items:
                             if ch_nid != nid:
                                 choke_pen += ch_w
+                    if not strict or prefer_straight_bare:
+                        bc_items = bus_rail_courtesy[nc]
+                        if bc_items:
+                            for bc_nid, bc_w in bc_items:
+                                if bc_nid != nid:
+                                    choke_pen += bc_w
 
                     pres = 1.0 + pres_fac * foreign
-                    bend_pen = 0.22 if (pdir != -1 and pdir != d_idx and pdir < 4) else 0.0
-                    step_c = (1.0 + hist_pad[nc]) * pres + bend_pen + adj_pen + choke_pen + att_soft
+                    base_step = 1.0
+                    is_rail_junction = False
+                    if rail_arr is not None and (not dense_board or prefer_straight_bare):
+                        r_c = rail_arr[cell]
+                        r_nc = rail_arr[nc]
+                        rail_step = 0.55 if not dense_board else 0.78
+                        if d_idx < 2:
+                            if (r_c & 1) and (r_nc & 1):
+                                base_step = rail_step
+                                if 2 <= pdir < 4:
+                                    is_rail_junction = True
+                            elif (r_c & 2) and 2 <= pdir < 4:
+                                is_rail_junction = True
+                        else:
+                            if (r_c & 2) and (r_nc & 2):
+                                base_step = rail_step
+                                if 0 <= pdir < 2:
+                                    is_rail_junction = True
+                            elif (r_c & 1) and 0 <= pdir < 2:
+                                is_rail_junction = True
+                    if pdir != -1 and pdir != d_idx and pdir < 4:
+                        bend_pen = l0_bend_base
+                        par_s = par_arr[state]
+                        if par_s != -1 and par_s < n_cells:
+                            prev_pdir = pdir_arr[par_s]
+                            if prev_pdir != -1 and prev_pdir < 4 and prev_pdir != pdir:
+                                bend_pen += l0_micro_pen
+                        elif par_s == -1 and local_end_arm1 is not None and state in local_end_arm1:
+                            bend_pen += l0_micro_pen
+                        if prefer_straight_bare:
+                            bb = _bare_seg_bends(state)
+                            if bb >= 1:
+                                bend_pen += 1.45 * bb
+                        if is_rail_junction:
+                            bend_pen *= 0.35
+                    else:
+                        bend_pen = 0.0
+                    step_c = (base_step + hist_pad[nc]) * pres + bend_pen + adj_pen + choke_pen + att_soft
                     ng = cur_g + step_c
                     if seen[nc] != gen or ng + 1e-9 < g_arr[nc]:
                         seen[nc] = gen
@@ -948,7 +1441,12 @@ def run_pathfinder_routing(
                         over_hole = max(0, hole_occ_cnt) + (1 if tot_att > max_att else 0)
                         over_top = max(0, top_occ + 1 - max_top_stack)
                         pres_v = 1.0 + pres_fac * (over_hole + over_top)
-                        via_base = top_via_cost if top_via_cost is not None else top_base_via
+                        if top_via_cost is not None:
+                            via_base = top_via_cost
+                        elif rail_arr is not None and not dense_board:
+                            via_base = top_base_via * 1.45
+                        else:
+                            via_base = top_base_via
                         via_c = (via_base + hist_hole[cell] + hist_top[cell]) * pres_v + (
                             crit_att_penalty if tot_att >= crit_att else 0.0
                         )
@@ -981,9 +1479,9 @@ def run_pathfinder_routing(
                             if cur_arm_len <= 1:
                                 bend_pen += 3.5
                         else:
-                            bend_pen = 0.65 + (1.1 * top_bends if top_bends >= 1 else 0.0)
+                            bend_pen = 0.85 + (2.0 * top_bends if top_bends >= 1 else 0.0)
                             if cur_arm_len <= 1:
-                                bend_pen += 0.8
+                                bend_pen += 1.0
                     else:
                         bend_pen = 0.0
                     step_c = (top_step_cost + hist_top[nc]) * pres_t + bend_pen
@@ -1061,15 +1559,21 @@ def run_pathfinder_routing(
         use_bridge_hist: bool = False,
         top_via_override: float | None = None,
         prefer_clean_top_jumper: bool = False,
+        prefer_straight_bare: bool = False,
+        allow_top_override: bool | None = None,
+        bus_seed_mode: int = 0,
     ) -> _NetRoutePlan:
         nid = net.net_id
         rule = net_rules.get(nid)
         allow_top = not (rule and rule.forbid_top_jumper)
+        if allow_top_override is not None:
+            allow_top = allow_top and allow_top_override
         max_len_budget = rule.max_length_grids if (rule and rule.max_length_grids) else None
         pad_ok = static_pad_ok[nid]
         adj_w = adj_risk_override if adj_risk_override is not None else adj_risk_weight
         risk_cache = [-1] * n_cells
-        h_w = 1.0 if n_cells <= 350 else (1.05 if hard_zero_bridge_risk else 1.25)
+        has_bus_rail = nid in bus_rail_mask
+        h_w = 1.0 if (n_cells <= 450 or prefer_straight_bare) else (1.05 if hard_zero_bridge_risk else 1.25)
 
         def _get_r(c: int) -> int:
             v = risk_cache[c]
@@ -1105,6 +1609,52 @@ def run_pathfinder_routing(
             if not hard_zero_bridge_risk or _get_r(sc_hint) == 0:
                 raw_groups.insert(0, [sc_hint])
 
+        if (
+            has_bus_rail
+            and sc_hint is None
+            and max_len_budget is None
+            and len(raw_groups) >= 4
+        ):
+            b_ax, b_coords = bus_rail_info[nid]
+            r0 = b_coords[bus_seed_mode % len(b_coords)]
+            # Seed Prim tree at a terminal closest to the selected rail so the trunk establishes naturally
+            if b_ax == "h":
+                if bus_seed_mode % 2 == 0:
+                    seed_i = min(
+                        range(len(raw_groups)),
+                        key=lambda gi: (
+                            min(abs(cell_y[c] - r0) for c in raw_groups[gi]),
+                            min(cell_x[c] for c in raw_groups[gi]),
+                        ),
+                    )
+                else:
+                    seed_i = min(
+                        range(len(raw_groups)),
+                        key=lambda gi: (
+                            min(abs(cell_y[c] - r0) for c in raw_groups[gi]),
+                            -max(cell_x[c] for c in raw_groups[gi]),
+                        ),
+                    )
+            else:
+                if bus_seed_mode % 2 == 0:
+                    seed_i = min(
+                        range(len(raw_groups)),
+                        key=lambda gi: (
+                            min(abs(cell_x[c] - r0) for c in raw_groups[gi]),
+                            min(cell_y[c] for c in raw_groups[gi]),
+                        ),
+                    )
+                else:
+                    seed_i = min(
+                        range(len(raw_groups)),
+                        key=lambda gi: (
+                            min(abs(cell_x[c] - r0) for c in raw_groups[gi]),
+                            -max(cell_y[c] for c in raw_groups[gi]),
+                        ),
+                    )
+            if seed_i != 0:
+                raw_groups[0], raw_groups[seed_i] = raw_groups[seed_i], raw_groups[0]
+
         remaining = raw_groups[1:]
         tree_layer0: set[int] = set(raw_groups[0])
         bare_cells_in_tree: set[int] = set()
@@ -1114,6 +1664,8 @@ def run_pathfinder_routing(
         local_via_holes: set[int] = set()
         local_att: dict[int, int] = {}
         local_bare_ends: dict[int, int] = {}
+        local_end_dir: dict[int, int] = {}
+        local_end_arm1: set[int] = set()
         local_top_cells: set[int] = set()
 
         while remaining:
@@ -1146,8 +1698,11 @@ def run_pathfinder_routing(
                 use_bridge_hist=use_bridge_hist,
                 h_weight=h_w,
                 local_bare_ends=local_bare_ends,
+                local_end_dir=local_end_dir,
+                local_end_arm1=local_end_arm1,
                 top_via_cost=top_via_override,
                 prefer_clean_top_jumper=prefer_clean_top_jumper,
+                prefer_straight_bare=prefer_straight_bare,
             )
             if new_segs is None:
                 disc = [list(target_grp), *[list(g) for g in remaining]]
@@ -1178,6 +1733,7 @@ def run_pathfinder_routing(
                     local_att[s.cells[-1]] = local_att.get(s.cells[-1], 0) + 1
                     local_bare_ends[s.cells[0]] = local_bare_ends.get(s.cells[0], 0) + 1
                     local_bare_ends[s.cells[-1]] = local_bare_ends.get(s.cells[-1], 0) + 1
+                    _record_bare_end_dirs(s.cells, local_end_dir, local_end_arm1)
                 else:
                     tree_layer0.add(s.cells[0])
                     tree_layer0.add(s.cells[-1])
@@ -1249,11 +1805,15 @@ def run_pathfinder_routing(
             if not conflicted_nids:
                 break
 
-            # Rip-up & reroute conflicted nets (skip bridge-only nets whose risk already cleared)
-            for net in routable_nets:
+            # Rip-up & reroute conflicted nets: on non-dense boards let lower-priority intruders yield first
+            # so constrained sensitive nets hold clean straight tracks without bridge dead-ends.
+            ripup_nets = [n for n in routable_nets if n.net_id in conflicted_nids]
+            if spacious_bus:
+                ripup_nets.sort(
+                    key=lambda n: (0 if n.net_id in hard_conflicted_nids else 1, -net_order_index[n.net_id])
+                )
+            for net in ripup_nets:
                 nid = net.net_id
-                if nid not in conflicted_nids:
-                    continue
                 if phase1_hard_deadline is not None and time.monotonic() >= phase1_hard_deadline:
                     break
                 if nid not in hard_conflicted_nids and _net_bridge_risk_pairs(nid, plans[nid]) == 0:
@@ -1497,11 +2057,21 @@ def run_pathfinder_routing(
                         return None
         return path
 
-    def _route_net_zero_risk_hybrid(net: NetDef, pres_fac_val: float) -> _NetRoutePlan | None:
+    def _route_net_zero_risk_hybrid(
+        net: NetDef,
+        pres_fac_val: float,
+        *,
+        top_via_override: float | None = None,
+        prefer_clean_top_jumper: bool = False,
+        prefer_straight_bare: bool = False,
+        allow_top_override: bool | None = None,
+    ) -> _NetRoutePlan | None:
         """Build a maximal zero-bridge-risk 2-layer forest and bridge only trapped terminals via OK wires."""
         nid = net.net_id
         rule = net_rules.get(nid)
         allow_top = not (rule and rule.forbid_top_jumper)
+        if allow_top_override is not None:
+            allow_top = allow_top and allow_top_override
         allow_ok = craft.allow_bottom_insulated_wire and not (rule and rule.forbid_bottom_ok_wire)
         max_len_budget = rule.max_length_grids if (rule and rule.max_length_grids) else None
         risk_cache = [-1] * n_cells
@@ -1538,6 +2108,8 @@ def run_pathfinder_routing(
         local_via_holes: set[int] = set()
         local_att: dict[int, int] = {}
         local_bare_ends: dict[int, int] = {}
+        local_end_dir_h: dict[int, int] = {}
+        local_end_arm1_h: set[int] = set()
         local_top_cells: set[int] = set()
         used_len = 0
 
@@ -1579,12 +2151,27 @@ def run_pathfinder_routing(
                         strict=True,
                         hard_zero_bridge_risk=True,
                         adj_w=adj_risk_weight,
-                        h_weight=1.05,
+                        h_weight=1.0 if (n_cells <= 450 or prefer_straight_bare) else 1.05,
                         local_bare_ends=local_bare_ends,
+                        local_end_dir=local_end_dir_h,
+                        local_end_arm1=local_end_arm1_h,
+                        top_via_cost=top_via_override,
+                        prefer_clean_top_jumper=prefer_clean_top_jumper or (not dense_board),
+                        prefer_straight_bare=prefer_straight_bare,
                     )
                     if new_segs is None:
                         failed_ids.add(cid)
                         continue
+                    if allow_ok and spacious_bus and _d <= 7:
+                        extreme_top = any(
+                            s.layer == 1
+                            and (len(s.cells) - 1) >= 14
+                            and max(0, len(compress_grid_waypoints(s.cells, cols)) - 2) >= 3
+                            for s in new_segs
+                        )
+                        if extreme_top:
+                            failed_ids.add(cid)
+                            continue
                     added_len = sum(len(s.cells) - 1 for s in new_segs)
                     if max_len_budget is not None and used_len + added_len > max_len_budget:
                         failed_ids.add(cid)
@@ -1599,6 +2186,7 @@ def run_pathfinder_routing(
                             local_att[s.cells[-1]] = local_att.get(s.cells[-1], 0) + 1
                             local_bare_ends[s.cells[0]] = local_bare_ends.get(s.cells[0], 0) + 1
                             local_bare_ends[s.cells[-1]] = local_bare_ends.get(s.cells[-1], 0) + 1
+                            _record_bare_end_dirs(s.cells, local_end_dir_h, local_end_arm1_h)
                         else:
                             tree0.add(s.cells[0])
                             tree0.add(s.cells[-1])
@@ -1668,7 +2256,9 @@ def run_pathfinder_routing(
 
     unrouted_final: list[UnroutedNet] = list(unrouted_initial)
 
-    # Phase 4 always finishes connecting any disconnected nets so we never leave open circuits on deadline
+    # Phase 4 always finishes connecting any disconnected nets so we never leave open circuits on deadline,
+    # with a bounded overrun guard on dense boards so extreme congestion cannot starve caller budgets.
+    phase4_hard_dl = (deadline + 0.35) if (dense_board and deadline is not None) else None
     for net in routable_nets:
         nid = net.net_id
         pl = plans[nid]
@@ -1701,8 +2291,10 @@ def run_pathfinder_routing(
                         merged |= groups.pop(i)
                     groups.append(merged)
 
-        if allow_ok:
+        if allow_ok and (phase4_hard_dl is None or time.monotonic() < phase4_hard_dl):
             while len(groups) > 1:
+                if phase4_hard_dl is not None and time.monotonic() >= phase4_hard_dl:
+                    break
                 g0 = sorted(groups[0])
                 bridged = False
                 for gi in range(1, len(groups)):
@@ -1752,9 +2344,12 @@ def run_pathfinder_routing(
                     cnt += 1
         return cnt
 
-    # Always run at least passes 0..1 of Phase 4.5 so tight screening deadlines never emit uncleaned bridge risks
-    for hybrid_pass in range(3):
-        if hybrid_pass >= 2 and deadline is not None and time.monotonic() >= deadline:
+    # Run passes 0..1 even on tight deadlines for clean non-dense boards; strictly enforce deadline
+    # on dense boards, and skip cosmetic/bridge polish altogether when a dense board already has unrouted nets.
+    skip_partial_dense_polish = dense_board and bool(unrouted_final)
+    enforce_p45_dl = dense_board or bool(unrouted_final)
+    for hybrid_pass in range(0 if skip_partial_dense_polish else 3):
+        if (enforce_p45_dl or hybrid_pass >= 2) and deadline is not None and time.monotonic() >= deadline:
             break
         risky_after: list[tuple[int, int, int, NetDef]] = []
         for net in routable_nets:
@@ -1773,7 +2368,7 @@ def run_pathfinder_routing(
         any_cleaned = False
 
         for _intr, _r_init, _idx, net in risky_after:
-            if hybrid_pass >= 2 and deadline is not None and time.monotonic() >= deadline:
+            if (enforce_p45_dl or hybrid_pass >= 2) and deadline is not None and time.monotonic() >= deadline:
                 break
             nid = net.net_id
             pl = plans[nid]
@@ -1831,12 +2426,71 @@ def run_pathfinder_routing(
             if not replaced:
                 _apply_plan(pl, +1)
 
+            # 3. If a constrained net (forbid_bottom_ok_wire) still has bridge risk, yield 1 intruding blocker net
+            if not replaced and spacious_bus and _net_bridge_risk_pairs(nid, plans[nid]) > 0:
+                rule_c = net_rules.get(nid)
+                if rule_c and rule_c.forbid_bottom_ok_wire:
+                    intr_nids: list[str] = []
+                    seen_in: set[str] = set()
+                    for seg_c in plans[nid].segments:
+                        if seg_c.layer != 0:
+                            continue
+                        for cc_s in seg_c.cells:
+                            for nb_s in cell_neighbors[cc_s]:
+                                for u_s in pad_users[nb_s]:
+                                    if u_s != nid and u_s not in seen_in:
+                                        seen_in.add(u_s)
+                                        intr_nids.append(u_s)
+                    for blk_nid_c in intr_nids[:4]:
+                        blk_net_c = next((n_o for n_o in routable_nets if n_o.net_id == blk_nid_c), None)
+                        if blk_net_c is None:
+                            continue
+                        blk_pl_c = plans[blk_nid_c]
+                        if not blk_pl_c.connected:
+                            continue
+                        _apply_plan(pl, -1)
+                        _apply_plan(blk_pl_c, -1)
+                        new_c_pl = _route_single_net_2layer(net, pres_fac, strict=True, hard_zero_bridge_risk=True)
+                        swapped_ok = False
+                        if new_c_pl.connected and _net_bridge_risk_pairs(nid, new_c_pl) == 0:
+                            plans[nid] = new_c_pl
+                            _apply_plan(new_c_pl, +1)
+                            new_blk_pl = _route_single_net_2layer(blk_net_c, pres_fac, strict=True, hard_zero_bridge_risk=True)
+                            if not new_blk_pl.connected:
+                                hyb_b = _route_net_zero_risk_hybrid(blk_net_c, pres_fac)
+                                if hyb_b is not None and hyb_b.connected:
+                                    new_blk_pl = hyb_b
+                            if (
+                                new_blk_pl.connected
+                                and _net_bridge_risk_pairs(blk_nid_c, new_blk_pl) == 0
+                                and len(new_blk_pl.ok_wires) <= len(blk_pl_c.ok_wires) + 1
+                            ):
+                                plans[blk_nid_c] = new_blk_pl
+                                _apply_plan(new_blk_pl, +1)
+                                if not _check_top_stacks_exact(new_c_pl) and not _check_top_stacks_exact(new_blk_pl):
+                                    swapped_ok = True
+                                    any_cleaned = True
+                                else:
+                                    _apply_plan(new_blk_pl, -1)
+                                    plans[blk_nid_c] = blk_pl_c
+                            if not swapped_ok:
+                                _apply_plan(new_c_pl, -1)
+                                plans[nid] = pl
+                        if swapped_ok:
+                            break
+                        _apply_plan(pl, +1)
+                        _apply_plan(blk_pl_c, +1)
+
         if not any_cleaned and hybrid_pass > 0:
             break
 
     # === Phase 4.6: OK-Wire Recovery & 1-Blocker Rip-Up Re-Order ===
     routable_by_id = {n.net_id: n for n in routable_nets}
-    ok_nets = [net for net in routable_nets if plans[net.net_id].connected and plans[net.net_id].ok_wires]
+    ok_nets = (
+        []
+        if skip_partial_dense_polish
+        else [net for net in routable_nets if plans[net.net_id].connected and plans[net.net_id].ok_wires]
+    )
     ok_nets.sort(key=lambda n: (-len(plans[n.net_id].ok_wires), net_order_index[n.net_id]))
     for net in ok_nets:
         if deadline is not None and time.monotonic() >= deadline:
@@ -2094,52 +2748,66 @@ def run_pathfinder_routing(
                     dupont_cnt += 1
         return (dupont_cnt, bend_sum, top_len)
 
-    jp_nets = [
-        net
-        for net in routable_nets
-        if plans[net.net_id].connected
-        and not plans[net.net_id].ok_wires
-        and any(s.layer == 1 for s in plans[net.net_id].segments)
-    ]
-    jp_nets.sort(
-        key=lambda n: (-sum(1 for s in plans[n.net_id].segments if s.layer == 1), net_order_index[n.net_id])
-    )
-    for net in jp_nets:
+    jp_max_passes = 0 if (skip_partial_dense_polish or (not dense_board and max_negotiation_iters <= 4)) else 1
+    jp_via_tries = (top_base_via * 2.2, None) if len(routable_nets) <= 20 else (None,)
+    for _jp_pass in range(jp_max_passes):
         if deadline is not None and time.monotonic() >= deadline:
             break
-        nid = net.net_id
-        pl = plans[nid]
-        old_jp = sum(1 for s in pl.segments if s.layer == 1)
-        if old_jp == 0 or pl.ok_wires:
-            continue
-        old_cplx = _top_jumper_complexity(pl)
-        _apply_plan(pl, -1)
-        cand_pl = _route_single_net_2layer(
-            net,
-            pres_fac,
-            strict=True,
-            hard_zero_bridge_risk=True,
-            prefer_clean_top_jumper=True,
+        jp_nets = [
+            net
+            for net in routable_nets
+            if plans[net.net_id].connected
+            and not plans[net.net_id].ok_wires
+            and any(s.layer == 1 for s in plans[net.net_id].segments)
+        ]
+        if not jp_nets:
+            break
+        jp_nets.sort(
+            key=lambda n: (-sum(1 for s in plans[n.net_id].segments if s.layer == 1), net_order_index[n.net_id])
         )
-        accepted_jp = False
-        if cand_pl.connected and not cand_pl.ok_wires and _net_bridge_risk_pairs(nid, cand_pl) == 0:
-            new_jp = sum(1 for s in cand_pl.segments if s.layer == 1)
-            if new_jp < old_jp or (new_jp == old_jp and _top_jumper_complexity(cand_pl) < old_cplx):
-                plans[nid] = cand_pl
-                _apply_plan(cand_pl, +1)
-                if not _check_top_stacks_exact(cand_pl):
-                    accepted_jp = True
-                else:
-                    _apply_plan(cand_pl, -1)
-                    plans[nid] = pl
-        if not accepted_jp:
-            _apply_plan(pl, +1)
+        pass_jp_improved = False
+        for net in jp_nets:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            nid = net.net_id
+            pl = plans[nid]
+            old_jp = sum(1 for s in pl.segments if s.layer == 1)
+            if old_jp == 0 or pl.ok_wires:
+                continue
+            old_cplx = _top_jumper_complexity(pl)
+            _apply_plan(pl, -1)
+            accepted_jp = False
+            for via_try in jp_via_tries:
+                cand_pl = _route_single_net_2layer(
+                    net,
+                    pres_fac,
+                    strict=True,
+                    hard_zero_bridge_risk=True,
+                    top_via_override=via_try,
+                    prefer_clean_top_jumper=True,
+                )
+                if cand_pl.connected and not cand_pl.ok_wires and _net_bridge_risk_pairs(nid, cand_pl) == 0:
+                    new_jp = sum(1 for s in cand_pl.segments if s.layer == 1)
+                    if new_jp < old_jp or (new_jp == old_jp and _top_jumper_complexity(cand_pl) < old_cplx):
+                        plans[nid] = cand_pl
+                        _apply_plan(cand_pl, +1)
+                        if not _check_top_stacks_exact(cand_pl):
+                            accepted_jp = True
+                            pass_jp_improved = True
+                            break
+                        _apply_plan(cand_pl, -1)
+                        plans[nid] = pl
+            if not accepted_jp:
+                _apply_plan(pl, +1)
+        if not pass_jp_improved:
+            break
 
-    # === Phase 5: Merge Continuous Degree-2 Bare Segments & Materialize Pydantic Routing Objects ===
-    def _merge_bare_segments(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
-        bare_list: list[list[int]] = [list(s.cells) for s in plan.segments if s.layer == 0 and len(s.cells) >= 2]
+    # === Phase 4.7: Bare Trace Straightening & Local Z/U Corner Collapse ===
+    def _redecompose_bare_collinear(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
+        """Decompose Layer 0 bare copper graph into minimal-bend segments by pairing collinear edges first."""
+        bare_segs = [s for s in plan.segments if s.layer == 0 and len(s.cells) >= 2]
         top_list: list[_NetSegmentPlan] = [s for s in plan.segments if s.layer == 1]
-        if len(bare_list) < 2:
+        if not bare_segs:
             return list(plan.segments)
 
         other_ends: dict[int, int] = {}
@@ -2150,50 +2818,556 @@ def run_pathfinder_routing(
             other_ends[okw[0]] = other_ends.get(okw[0], 0) + 1
             other_ends[okw[-1]] = other_ends.get(okw[-1], 0) + 1
 
-        merged_any = True
-        while merged_any and len(bare_list) >= 2:
-            merged_any = False
-            end_map: dict[int, list[tuple[int, int]]] = {}
-            for idx, cells in enumerate(bare_list):
-                end_map.setdefault(cells[0], []).append((idx, 0))
-                end_map.setdefault(cells[-1], []).append((idx, -1))
-            for shared_c in sorted(end_map):
-                if shared_c in single_pad_exempt:
+        # Build undirected unit-edge adjacency on the net's Layer 0 copper cells
+        adj: dict[int, list[int]] = {}
+        edges_set: set[tuple[int, int]] = set()
+        for s in bare_segs:
+            cs = s.cells
+            for i in range(len(cs) - 1):
+                u, v = cs[i], cs[i + 1]
+                if u == v:
                     continue
-                refs = end_map[shared_c]
-                if len(refs) < 2:
-                    continue
-                tot_att_c = base_pin_att[shared_c] + len(refs) + other_ends.get(shared_c, 0)
-                is_clean_deg2 = other_ends.get(shared_c, 0) == 0 and len(refs) == 2
-                if not (tot_att_c >= crit_att or is_clean_deg2):
-                    continue
-                # Find a pair of distinct segments meeting at shared_c with disjoint interiors
-                did_pair = False
-                for a_k in range(len(refs)):
-                    i_idx, i_end = refs[a_k]
-                    seg_i = bare_list[i_idx]
-                    c_i = seg_i if i_end == -1 else list(reversed(seg_i))
-                    set_i = set(c_i[:-1])
-                    for b_k in range(a_k + 1, len(refs)):
-                        j_idx, j_end = refs[b_k]
-                        if i_idx == j_idx:
-                            continue
-                        seg_j = bare_list[j_idx]
-                        c_j = seg_j if j_end == 0 else list(reversed(seg_j))
-                        if set_i.isdisjoint(c_j[1:]):
-                            combined = c_i + c_j[1:]
-                            hi_idx, lo_idx = (i_idx, j_idx) if i_idx > j_idx else (j_idx, i_idx)
-                            bare_list[lo_idx] = combined
-                            bare_list.pop(hi_idx)
-                            merged_any = True
-                            did_pair = True
-                            break
-                    if did_pair:
-                        break
-                if did_pair:
-                    break
+                ek = (u, v) if u < v else (v, u)
+                if ek not in edges_set:
+                    edges_set.add(ek)
+                    adj.setdefault(u, []).append(v)
+                    adj.setdefault(v, []).append(u)
+        if not edges_set:
+            return list(plan.segments)
 
-        return [*[_NetSegmentPlan(layer=0, cells=c) for c in bare_list], *top_list]
+        # At each vertex, pair opposite collinear edges (0-deg straight through) first;
+        # only pair 90-deg corners at degree-2 clean pads or when needed to prevent critical attachments.
+        pair_map: dict[tuple[int, int], int] = {}  # (v, nb_in) -> nb_out
+        for v, nbs in adj.items():
+            deg = len(nbs)
+            if deg < 2 or v in single_pad_exempt:
+                continue
+            by_dir: dict[int, int] = {}
+            for nb in nbs:
+                by_dir[_step_dir(v, nb)] = nb
+            paired: set[int] = set()
+            # 1. Pair horizontal collinear (0 <-> 1) and vertical collinear (2 <-> 3)
+            for d_a, d_b in ((0, 1), (2, 3)):
+                if d_a in by_dir and d_b in by_dir:
+                    na, nb = by_dir[d_a], by_dir[d_b]
+                    pair_map[(v, na)] = nb
+                    pair_map[(v, nb)] = na
+                    paired.add(na)
+                    paired.add(nb)
+            # 2. If exactly 2 unpaired edges remain at a clean degree-2 corner (or critical attachment), pair them
+            rem_nbs = [nb for nb in nbs if nb not in paired]
+            if len(rem_nbs) == 2:
+                o_end = other_ends.get(v, 0)
+                tot_att_v = base_pin_att[v] + len(rem_nbs) + o_end
+                is_clean_deg2 = deg == 2 and o_end == 0
+                if is_clean_deg2 or tot_att_v >= crit_att:
+                    na, nb = rem_nbs[0], rem_nbs[1]
+                    pair_map[(v, na)] = nb
+                    pair_map[(v, nb)] = na
+
+        # Trace maximal paths from unpaired endpoints first, then any closed cycles
+        used_edges: set[tuple[int, int]] = set()
+        out_bare: list[_NetSegmentPlan] = []
+
+        def _trace_from(start_v: int, first_nb: int) -> None:
+            ek0 = (start_v, first_nb) if start_v < first_nb else (first_nb, start_v)
+            if ek0 in used_edges:
+                return
+            path = [start_v, first_nb]
+            used_edges.add(ek0)
+            prev_v, cur_v = start_v, first_nb
+            while True:
+                nxt = pair_map.get((cur_v, prev_v))
+                if nxt is None:
+                    break
+                ek = (cur_v, nxt) if cur_v < nxt else (nxt, cur_v)
+                if ek in used_edges:
+                    break
+                used_edges.add(ek)
+                path.append(nxt)
+                prev_v, cur_v = cur_v, nxt
+            out_bare.append(_NetSegmentPlan(layer=0, cells=path))
+
+        # 1. Start at every unpaired incident half-edge
+        for v in sorted(adj):
+            for nb in sorted(adj[v]):
+                if (v, nb) not in pair_map:
+                    _trace_from(v, nb)
+        # 2. Any leftover closed cycle
+        for u, v in sorted(edges_set):
+            if (u, v) not in used_edges:
+                _trace_from(u, v)
+
+        return [*out_bare, *top_list]
+
+    def _merge_bare_segments(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
+        return _redecompose_bare_collinear(plan)
+
+    def _seg_bare_metrics(cells: Sequence[int]) -> tuple[int, int, int]:
+        """Return (micro_bends, bends, grid_len) for a single bare trace cell sequence."""
+        if len(cells) < 2:
+            return (0, 0, 0)
+        wps = compress_grid_waypoints(cells, cols)
+        arms = [abs(wps[i].x - wps[i - 1].x) + abs(wps[i].y - wps[i - 1].y) for i in range(1, len(wps))]
+        bends = max(0, len(arms) - 1)
+        micro = sum(1 for k in range(1, len(arms) - 1) if arms[k] <= 1)
+        return (micro, bends, len(cells) - 1)
+
+    def _bare_trace_complexity(plan: _NetRoutePlan) -> tuple[int, int, int, int]:
+        """Generic bare trace complexity: (total_1grid_micro_bends, total_90deg_bends, bare_seg_count, total_len)."""
+        merged = _merge_bare_segments(plan)
+        micro_sum = 0
+        bend_sum = 0
+        seg_cnt = 0
+        len_sum = 0
+        for seg in merged:
+            if seg.layer != 0 or len(seg.cells) < 2:
+                continue
+            mc, bd, gl = _seg_bare_metrics(seg.cells)
+            micro_sum += mc
+            bend_sum += bd
+            seg_cnt += 1
+            len_sum += gl
+        return (micro_sum, bend_sum, seg_cnt, len_sum)
+
+    def _waypoint_indices(cells: Sequence[int]) -> list[int]:
+        n_c = len(cells)
+        if n_c <= 2:
+            return list(range(n_c))
+        idxs = [0]
+        prev_dx = cell_x[cells[1]] - cell_x[cells[0]]
+        prev_dy = cell_y[cells[1]] - cell_y[cells[0]]
+        for i in range(2, n_c):
+            dx = cell_x[cells[i]] - cell_x[cells[i - 1]]
+            dy = cell_y[cells[i]] - cell_y[cells[i - 1]]
+            if dx != prev_dx or dy != prev_dy:
+                idxs.append(i - 1)
+                prev_dx, prev_dy = dx, dy
+        idxs.append(n_c - 1)
+        return idxs
+
+    def _ortho_line_cells(x0: int, y0: int, x1: int, y1: int) -> list[int]:
+        out: list[int] = [y0 * cols + x0]
+        cx, cy = x0, y0
+        while cx != x1:
+            cx += 1 if x1 > cx else -1
+            out.append(cy * cols + cx)
+        while cy != y1:
+            cy += 1 if y1 > cy else -1
+            out.append(cy * cols + cx)
+        return out
+
+    def _ortho_candidates(x0: int, y0: int, x1: int, y1: int) -> list[list[int]]:
+        if x0 == x1 or y0 == y1:
+            return [_ortho_line_cells(x0, y0, x1, y1)]
+        # L1: H then V; L2: V then H
+        l1 = _ortho_line_cells(x0, y0, x1, y0) + _ortho_line_cells(x1, y0, x1, y1)[1:]
+        l2 = _ortho_line_cells(x0, y0, x0, y1) + _ortho_line_cells(x0, y1, x1, y1)[1:]
+        return [l1, l2]
+
+    # Phase 4.7a: Straighten high-bend / micro-bend / top-jumper nets with prefer_straight_bare=True
+    straight_passes = (
+        0
+        if (skip_partial_dense_polish or (not spacious_bus and max_negotiation_iters <= 4))
+        else (2 if (not dense_board and max_negotiation_iters > 4) else 1)
+    )
+    for _st_pass in range(straight_passes):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        st_candidates: list[tuple[int, int, int, int, int, NetDef]] = []
+        for net in routable_nets:
+            nid = net.net_id
+            pl = plans[nid]
+            if not pl.connected:
+                continue
+            cplx = _bare_trace_complexity(pl)
+            jp_c = sum(1 for s in pl.segments if s.layer == 1)
+            if jp_c >= 1 or cplx[0] >= 1 or cplx[1] >= 2:
+                cls_p = 0 if net.net_class in ("power", "ground") else 1
+                st_candidates.append((-jp_c, -cplx[0], -cplx[1], cls_p, net_order_index[nid], net))
+        if not st_candidates:
+            break
+        st_candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+        pass_st_improved = False
+        for _neg_jp, _neg_mc, _neg_bd, _cp, _oidx, net in st_candidates:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            nid = net.net_id
+            pl = plans[nid]
+            if not pl.connected:
+                continue
+            old_ok = len(pl.ok_wires)
+            old_jp = sum(1 for s in pl.segments if s.layer == 1)
+            old_top_cplx = _top_jumper_complexity(pl)
+            old_bare_cplx = _bare_trace_complexity(pl)
+            if old_jp == 0 and old_bare_cplx[0] == 0 and old_bare_cplx[1] < 2:
+                continue
+            _apply_plan(pl, -1)
+            high_via = (
+                (top_base_via * 2.4 if max_negotiation_iters <= 4 else 36.0)
+                if not dense_board
+                else top_base_via * 2.4
+            )
+            if old_ok == 0:
+                seed_modes = (0, 1) if (nid in bus_rail_info and not dense_board and max_negotiation_iters > 4) else (0,)
+                attempts: list[tuple[float | None, bool, int]] = []
+                if old_jp > 0:
+                    for sm in seed_modes:
+                        attempts.append((high_via, True, sm))
+                    if max_negotiation_iters > 4:
+                        attempts.append((None, True, 0))
+                else:
+                    for sm in seed_modes:
+                        attempts.append((None, False, sm))
+            else:
+                attempts = (
+                    [(high_via, True, 0)]
+                    if old_jp > 0
+                    else [(None, False, 0)]
+                )
+            accepted_st = False
+            for via_ov, allow_t_ov, s_mode in attempts:
+                if old_ok == 0:
+                    cand_pl: _NetRoutePlan | None = _route_single_net_2layer(
+                        net,
+                        pres_fac,
+                        strict=True,
+                        hard_zero_bridge_risk=True,
+                        top_via_override=via_ov,
+                        prefer_clean_top_jumper=True,
+                        prefer_straight_bare=True,
+                        allow_top_override=allow_t_ov,
+                        bus_seed_mode=s_mode,
+                    )
+                else:
+                    # First try pure 2-layer (eliminating OK wires too); fall back to zero-risk hybrid without adding OK wires
+                    cand_pl = _route_single_net_2layer(
+                        net,
+                        pres_fac,
+                        strict=True,
+                        hard_zero_bridge_risk=True,
+                        top_via_override=via_ov,
+                        prefer_clean_top_jumper=True,
+                        prefer_straight_bare=True,
+                        allow_top_override=allow_t_ov,
+                        bus_seed_mode=s_mode,
+                    )
+                    if not cand_pl.connected:
+                        cand_pl = _route_net_zero_risk_hybrid(
+                            net,
+                            pres_fac,
+                            top_via_override=via_ov,
+                            prefer_clean_top_jumper=True,
+                            prefer_straight_bare=True,
+                            allow_top_override=allow_t_ov,
+                        )
+                if cand_pl is None or not cand_pl.connected or _net_bridge_risk_pairs(nid, cand_pl) != 0:
+                    continue
+                new_ok = len(cand_pl.ok_wires)
+                if new_ok > old_ok:
+                    continue
+                new_jp = sum(1 for s in cand_pl.segments if s.layer == 1)
+                if new_jp > old_jp:
+                    continue
+                new_bare_cplx = _bare_trace_complexity(cand_pl)
+                better = (
+                    new_ok < old_ok
+                    or (
+                        new_jp < old_jp
+                        and new_bare_cplx[0] <= old_bare_cplx[0]
+                        and new_bare_cplx[1] <= old_bare_cplx[1] + 2
+                    )
+                    or (
+                        new_ok == old_ok
+                        and new_jp == old_jp
+                        and _top_jumper_complexity(cand_pl) <= old_top_cplx
+                        and new_bare_cplx < old_bare_cplx
+                    )
+                )
+                if not better:
+                    continue
+                plans[nid] = cand_pl
+                _apply_plan(cand_pl, +1)
+                if not _check_top_stacks_exact(cand_pl) and not _has_illegal_sharing(nid):
+                    accepted_st = True
+                    pass_st_improved = True
+                    break
+                _apply_plan(cand_pl, -1)
+                plans[nid] = pl
+            if not accepted_st:
+                _apply_plan(pl, +1)
+        if not pass_st_improved:
+            break
+
+    # Phase 4.7a2: 2-Bus-Net Collaborative Re-Order & Trunk Straightening (breaks mutual bus corridor deadlocks)
+    if (spacious_bus or (not dense_board and max_negotiation_iters > 4)) and (deadline is None or time.monotonic() < deadline):
+        bus_st_nets = [
+            net
+            for net in routable_nets
+            if net.net_class in ("power", "ground")
+            and len(net_terminal_groups[net.net_id]) >= 4
+            and plans[net.net_id].connected
+        ]
+        if len(bus_st_nets) >= 2:
+            # Put largest bus (typically GND) first so we try routing it before secondary power buses
+            bus_st_nets.sort(key=lambda n: (-len(net_terminal_groups[n.net_id]), net_order_index[n.net_id]))
+            via_ab_list: tuple[float | None, ...] = (
+                (36.0, top_base_via * 2.6) if max_negotiation_iters > 4 else (36.0,)
+            )
+            for i_b in range(len(bus_st_nets)):
+                for j_b in range(i_b + 1, len(bus_st_nets)):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    na, nb = bus_st_nets[i_b], bus_st_nets[j_b]
+                    nida, nidb = na.net_id, nb.net_id
+                    pla, plb = plans[nida], plans[nidb]
+                    old_ok_ab = len(pla.ok_wires) + len(plb.ok_wires)
+                    old_jp_ab = sum(1 for s in pla.segments if s.layer == 1) + sum(1 for s in plb.segments if s.layer == 1)
+                    ca, cb = _bare_trace_complexity(pla), _bare_trace_complexity(plb)
+                    old_mc_ab = ca[0] + cb[0]
+                    old_bd_ab = ca[1] + cb[1]
+                    if old_jp_ab == 0 and old_bd_ab < 8 and old_mc_ab == 0:
+                        continue
+                    _apply_plan(pla, -1)
+                    _apply_plan(plb, -1)
+                    pair_accepted = False
+                    order_tries = ((na, nb), (nb, na)) if max_negotiation_iters > 4 else ((na, nb),)
+                    for first_n, second_n in order_tries:
+                        fid, sid = first_n.net_id, second_n.net_id
+                        for via_ab in via_ab_list:
+                            p1 = _route_single_net_2layer(
+                                first_n,
+                                pres_fac,
+                                strict=True,
+                                hard_zero_bridge_risk=True,
+                                top_via_override=via_ab,
+                                prefer_clean_top_jumper=True,
+                                prefer_straight_bare=True,
+                            )
+                            if not p1.connected:
+                                p1_h = _route_net_zero_risk_hybrid(
+                                    first_n,
+                                    pres_fac,
+                                    top_via_override=via_ab,
+                                    prefer_clean_top_jumper=True,
+                                    prefer_straight_bare=True,
+                                )
+                                if p1_h is None or not p1_h.connected:
+                                    continue
+                                p1 = p1_h
+                            if _net_bridge_risk_pairs(fid, p1) != 0:
+                                continue
+                            plans[fid] = p1
+                            _apply_plan(p1, +1)
+                            p2 = _route_single_net_2layer(
+                                second_n,
+                                pres_fac,
+                                strict=True,
+                                hard_zero_bridge_risk=True,
+                                top_via_override=via_ab,
+                                prefer_clean_top_jumper=True,
+                                prefer_straight_bare=True,
+                            )
+                            if not p2.connected:
+                                p2_h = _route_net_zero_risk_hybrid(
+                                    second_n,
+                                    pres_fac,
+                                    top_via_override=via_ab,
+                                    prefer_clean_top_jumper=True,
+                                    prefer_straight_bare=True,
+                                )
+                                if p2_h is not None and p2_h.connected:
+                                    p2 = p2_h
+                            if p2.connected and _net_bridge_risk_pairs(sid, p2) == 0:
+                                new_ok_ab = len(p1.ok_wires) + len(p2.ok_wires)
+                                new_jp_ab = sum(1 for s in p1.segments if s.layer == 1) + sum(1 for s in p2.segments if s.layer == 1)
+                                c1, c2 = _bare_trace_complexity(p1), _bare_trace_complexity(p2)
+                                new_mc_ab = c1[0] + c2[0]
+                                new_bd_ab = c1[1] + c2[1]
+                                better_ab = (
+                                    new_ok_ab <= old_ok_ab
+                                    and (
+                                        (new_ok_ab < old_ok_ab and new_jp_ab <= old_jp_ab)
+                                        or (
+                                            new_ok_ab == old_ok_ab
+                                            and new_jp_ab < old_jp_ab
+                                            and new_mc_ab <= old_mc_ab + 1
+                                            and new_bd_ab <= old_bd_ab + 3
+                                        )
+                                        or (
+                                            new_ok_ab == old_ok_ab
+                                            and new_jp_ab == old_jp_ab
+                                            and (new_mc_ab, new_bd_ab, c1[3] + c2[3]) < (old_mc_ab, old_bd_ab, ca[3] + cb[3])
+                                        )
+                                    )
+                                )
+                                if better_ab:
+                                    plans[sid] = p2
+                                    _apply_plan(p2, +1)
+                                    if (
+                                        not _check_top_stacks_exact(p1)
+                                        and not _check_top_stacks_exact(p2)
+                                        and not _has_illegal_sharing(fid)
+                                        and not _has_illegal_sharing(sid)
+                                    ):
+                                        # If second_n still has a multi-bend/long top jumper from high via_ab,
+                                        # do a quick 1-shot simplification at normal via cost without adding jumpers.
+                                        p2_jp = sum(1 for s in p2.segments if s.layer == 1)
+                                        if p2_jp > 0 and not p2.ok_wires and via_ab is not None and via_ab > top_base_via * 2.5:
+                                            p2_tc = _top_jumper_complexity(p2)
+                                            p2_bc = _bare_trace_complexity(p2)
+                                            _apply_plan(p2, -1)
+                                            p2_alt = _route_single_net_2layer(
+                                                second_n,
+                                                pres_fac,
+                                                strict=True,
+                                                hard_zero_bridge_risk=True,
+                                                top_via_override=None,
+                                                prefer_clean_top_jumper=True,
+                                                prefer_straight_bare=True,
+                                            )
+                                            if (
+                                                p2_alt.connected
+                                                and not p2_alt.ok_wires
+                                                and _net_bridge_risk_pairs(sid, p2_alt) == 0
+                                                and sum(1 for s in p2_alt.segments if s.layer == 1) <= p2_jp
+                                                and (
+                                                    sum(1 for s in p2_alt.segments if s.layer == 1) < p2_jp
+                                                    or (_top_jumper_complexity(p2_alt), _bare_trace_complexity(p2_alt)) < (p2_tc, p2_bc)
+                                                )
+                                            ):
+                                                plans[sid] = p2_alt
+                                                _apply_plan(p2_alt, +1)
+                                                if _check_top_stacks_exact(p2_alt) or _has_illegal_sharing(sid):
+                                                    _apply_plan(p2_alt, -1)
+                                                    plans[sid] = p2
+                                                    _apply_plan(p2, +1)
+                                            else:
+                                                _apply_plan(p2, +1)
+                                        pair_accepted = True
+                                        break
+                                    _apply_plan(p2, -1)
+                                    plans[sid] = plb if sid == nidb else pla
+                            _apply_plan(p1, -1)
+                            plans[fid] = pla if fid == nida else plb
+                        if pair_accepted:
+                            break
+                    if not pair_accepted:
+                        plans[nida] = pla
+                        plans[nidb] = plb
+                        _apply_plan(pla, +1)
+                        _apply_plan(plb, +1)
+
+    # Phase 4.7b: Local Z/U Corner Slide & Detour Collapse on merged bare segments (O(length))
+    for net in routable_nets:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        nid = net.net_id
+        pl = plans[nid]
+        if not pl.connected:
+            continue
+        merged_segs = _merge_bare_segments(pl)
+        bare_indices = [i for i, s in enumerate(merged_segs) if s.layer == 0 and len(s.cells) >= 4]
+        if not bare_indices:
+            continue
+        pad_ok_n = static_pad_ok[nid]
+        base_pinned: set[int] = {c for g in net_terminal_groups[nid] for c in g}
+        base_pinned.update(single_pad_exempt.keys())
+        sc_n = star_centers.get(nid)
+        if sc_n is not None:
+            base_pinned.add(sc_n)
+        for okw in pl.ok_wires:
+            base_pinned.add(okw[0])
+            base_pinned.add(okw[-1])
+        net_changed = False
+        new_segs = [
+            _NetSegmentPlan(layer=s.layer, cells=list(s.cells))
+            for s in merged_segs
+        ]
+        for s_idx in bare_indices:
+            cells = new_segs[s_idx].cells
+            pinned_here = set(base_pinned)
+            for j_idx, other_s in enumerate(new_segs):
+                if j_idx == s_idx:
+                    continue
+                if other_s.layer == 0:
+                    pinned_here.update(other_s.cells)
+                else:
+                    pinned_here.add(other_s.cells[0])
+                    pinned_here.add(other_s.cells[-1])
+            seg_improved = True
+            while seg_improved:
+                seg_improved = False
+                wp_idx = _waypoint_indices(cells)
+                if len(wp_idx) < 4:
+                    break
+                # Include pinned cells (pins / T-junctions) as valid split anchors so U/Z detours
+                # adjacent to a pinned cell along a straight trunk can still collapse cleanly.
+                pin_splits = sorted(
+                    set(wp_idx) | {idx_p for idx_p, cc_p in enumerate(cells) if cc_p in pinned_here}
+                )
+                cur_m = _seg_bare_metrics(cells)
+                for span_w in (5, 4, 3):
+                    if len(pin_splits) <= span_w:
+                        continue
+                    for a in range(len(pin_splits) - span_w):
+                        i0 = pin_splits[a]
+                        i1 = pin_splits[a + span_w]
+                        if any(c in pinned_here for c in cells[i0 + 1 : i1]):
+                            continue
+                        x0, y0 = cell_x[cells[i0]], cell_y[cells[i0]]
+                        x1, y1 = cell_x[cells[i1]], cell_y[cells[i1]]
+                        outer_set = set(cells[: i0 + 1]) | set(cells[i1:])
+                        best_cand_cells: list[int] | None = None
+                        best_cand_m = cur_m
+                        for cand_sub in _ortho_candidates(x0, y0, x1, y1):
+                            inner = cand_sub[1:-1]
+                            if not outer_set.isdisjoint(inner):
+                                continue
+                            if len(set(inner)) != len(inner):
+                                continue
+                            legal_sub = True
+                            for c_in in inner:
+                                if (
+                                    not pad_ok_n[c_in]
+                                    or _pad_has_foreign_usage(c_in, nid) > 0
+                                    or any(u != nid for u in hole_via_users[c_in])
+                                    or _cell_bridge_risk_count(c_in, nid) > 0
+                                ):
+                                    legal_sub = False
+                                    break
+                            if not legal_sub:
+                                continue
+                            cand_cells = cells[:i0] + cand_sub + cells[i1 + 1 :]
+                            cand_m = _seg_bare_metrics(cand_cells)
+                            if cand_m < best_cand_m:
+                                best_cand_m = cand_m
+                                best_cand_cells = cand_cells
+                        if best_cand_cells is not None:
+                            cells = best_cand_cells
+                            new_segs[s_idx] = _NetSegmentPlan(layer=0, cells=cells)
+                            net_changed = True
+                            seg_improved = True
+                            break
+                    if seg_improved:
+                        break
+        if net_changed:
+            cand_pl = _NetRoutePlan(
+                net_id=nid,
+                segments=new_segs,
+                ok_wires=list(pl.ok_wires),
+                connected=pl.connected,
+                disconnected_groups=list(pl.disconnected_groups),
+            )
+            _apply_plan(pl, -1)
+            plans[nid] = cand_pl
+            _apply_plan(cand_pl, +1)
+            if _net_bridge_risk_pairs(nid, cand_pl) != 0 or _has_illegal_sharing(nid):
+                _apply_plan(cand_pl, -1)
+                plans[nid] = pl
+                _apply_plan(pl, +1)
+
+    # === Phase 5: Merge Continuous Degree-2 Bare Segments & Materialize Pydantic Routing Objects ===
 
     net_by_id = {n.net_id: n for n in netlist.nets}
     bare_traces: list[BottomBareTrace] = []

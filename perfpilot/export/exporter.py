@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Literal
 
 from perfpilot import geometry_kernel as gk
-from perfpilot.export.guide_builder import build_soldering_guide, resolve_candidate
+from perfpilot.export.guide_builder import (
+    _build_soldering_guide_with_live_eval,
+    build_soldering_guide,
+    resolve_candidate,
+)
 from perfpilot.export.svg_renderer import render_back_mirror_svg, render_front_svg
 from perfpilot.export.viewer_3d import render_3d_viewer_html
 from perfpilot.models.guide import SolderingGuide, format_pin_label
@@ -199,10 +203,9 @@ def export_3d_viewer_file(
     overwrite_policy: OverwritePolicy = "versioned_filename",
 ) -> tuple[SolderingGuide, Path]:
     """Build gated SolderingGuide and atomically write offline board_3d.html inside sandbox."""
-    cand = resolve_candidate(project, candidate_id=candidate_id)
-    guide = build_soldering_guide(project, candidate_id=cand.candidate_id)
+    guide, live_cand = _build_soldering_guide_with_live_eval(project, candidate_id=candidate_id)
     export_dir = resolve_sandboxed_export_dir(workspace_root, project.project_id)
-    viewer_html = render_3d_viewer_html(project, cand, guide)
+    viewer_html = render_3d_viewer_html(project, live_cand, guide)
     viewer_path = _resolve_output_file(export_dir, "board_3d.html", overwrite_policy)
     _atomic_write_text(viewer_path, viewer_html)
     return guide, viewer_path
@@ -216,15 +219,14 @@ def export_manufacturing_package(
     include_3d_viewer: bool = True,
 ) -> ExportBundleResult:
     """Build SolderingGuide and export 1:1 front/back SVGs, Markdown, JSON, and optional 3D viewer into sandbox."""
-    cand = resolve_candidate(project, candidate_id=candidate_id)
-    guide = build_soldering_guide(project, candidate_id=cand.candidate_id)
+    guide, live_cand = _build_soldering_guide_with_live_eval(project, candidate_id=candidate_id)
     export_dir = resolve_sandboxed_export_dir(workspace_root, project.project_id)
 
-    front_svg = render_front_svg(project, cand, guide)
-    back_svg = render_back_mirror_svg(project, cand, guide)
-    guide_md = render_soldering_guide_markdown(project, cand, guide)
+    front_svg = render_front_svg(project, live_cand, guide)
+    back_svg = render_back_mirror_svg(project, live_cand, guide)
+    guide_md = render_soldering_guide_markdown(project, live_cand, guide)
     guide_json = guide.model_dump_json(indent=2)
-    viewer_html = render_3d_viewer_html(project, cand, guide) if include_3d_viewer else None
+    viewer_html = render_3d_viewer_html(project, live_cand, guide) if include_3d_viewer else None
 
     front_path = _resolve_output_file(export_dir, "front_top_1to1.svg", overwrite_policy)
     back_path = _resolve_output_file(export_dir, "back_mirror_1to1.svg", overwrite_policy)

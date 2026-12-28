@@ -310,36 +310,53 @@ def _build_multimeter_checks(
     return checks
 
 
-def build_soldering_guide(
+def _build_soldering_guide_with_live_eval(
     project: ProjectDocument,
     candidate_id: str | None = None,
     guide_revision: int | None = None,
-) -> SolderingGuide:
-    """Build a dependency-DAG SolderingGuide and verify 0 sequence_conflict via DRC."""
+) -> tuple[SolderingGuide, LayoutCandidate]:
+    """Build a dependency-DAG SolderingGuide against live DRC and return (guide, live_candidate)."""
     cand = resolve_candidate(project, candidate_id=candidate_id)
-    if not cand.evaluation.software_solderable or cand.evaluation.solderability_status == "blocked_invalid":
+    live_eval = evaluate_candidate(
+        project,
+        cand.placements,
+        cand.routing,
+        strategy_profile=cand.strategy_profile,
+        acknowledged_warning_ids=cand.evaluation.acknowledged_warning_ids,
+    )
+    if not live_eval.software_solderable or live_eval.solderability_status == "blocked_invalid":
+        hard_codes = sorted({v.code for v in live_eval.violations if v.severity == "error"})
+        unrouted = [u.net_id for u in cand.routing.unrouted_nets]
+        detail_parts: list[str] = []
+        if hard_codes:
+            detail_parts.append(f"hard_errors={hard_codes}")
+        if unrouted:
+            detail_parts.append(f"unrouted_nets={unrouted}")
+        detail = (", " + ", ".join(detail_parts)) if detail_parts else ""
         raise ExportBlockedError(
-            f"Candidate {cand.candidate_id!r} failed hard-gated DRC "
-            f"(status={cand.evaluation.solderability_status}); export is blocked."
+            f"Candidate {cand.candidate_id!r} failed live hard-gated DRC "
+            f"(status={live_eval.solderability_status}{detail}); export is blocked."
         )
+
+    live_cand = cand.model_copy(update={"evaluation": live_eval})
 
     content_hash = compute_candidate_content_hash(
         project.board,
         project.netlist,
         project.parts,
         project.footprints,
-        cand,
+        live_cand,
         project.constraints,
     )
 
-    ack_ids = set(cand.evaluation.acknowledged_warning_ids)
+    ack_ids = set(live_eval.acknowledged_warning_ids)
     unacknowledged_risks: list[DrcViolation] = [
         v
-        for v in cand.evaluation.violations
+        for v in live_eval.violations
         if v.action_level == "confirm_required" and v.violation_id not in ack_ids
     ]
 
-    bom_summary = _build_bom_summary(project, cand)
+    bom_summary = _build_bom_summary(project, live_cand)
 
     pl_by_refdes = {pl.refdes: pl for pl in cand.placements}
     comp_by_refdes = {c.refdes: c for c in project.netlist.components}
@@ -655,15 +672,15 @@ def build_soldering_guide(
             highlight_ids=[tp.label for tp in cand.routing.test_point_pads],
         )
 
-    multimeter_checks = _build_multimeter_checks(project, cand)
+    multimeter_checks = _build_multimeter_checks(project, live_cand)
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     rev = guide_revision if guide_revision is not None else (
         (project.soldering_guide.guide_revision + 1) if project.soldering_guide else 1
     )
 
     guide = SolderingGuide(
-        candidate_id=cand.candidate_id,
-        candidate_revision=cand.candidate_revision,
+        candidate_id=live_cand.candidate_id,
+        candidate_revision=live_cand.candidate_revision,
         guide_revision=rev,
         generated_at=now_iso,
         candidate_content_hash=content_hash,
@@ -676,13 +693,13 @@ def build_soldering_guide(
         multimeter_checks=multimeter_checks,
     )
 
-    # Secondary DRC verification of craft_sequence DAG
+    # Secondary DRC verification of craft_sequence DAG and overall solderability
     recheck = evaluate_candidate(
         project,
-        cand.placements,
-        cand.routing,
-        strategy_profile=cand.strategy_profile,
-        acknowledged_warning_ids=cand.evaluation.acknowledged_warning_ids,
+        live_cand.placements,
+        live_cand.routing,
+        strategy_profile=live_cand.strategy_profile,
+        acknowledged_warning_ids=live_eval.acknowledged_warning_ids,
         soldering_guide=guide,
     )
     seq_conflicts = [v for v in recheck.violations if v.code == "sequence_conflict"]
@@ -691,5 +708,35 @@ def build_soldering_guide(
             "Generated SolderingGuide failed craft_sequence DRC: "
             + "; ".join(v.message for v in seq_conflicts)
         )
+    if not recheck.software_solderable or recheck.solderability_status == "blocked_invalid":
+        hard_codes = sorted({v.code for v in recheck.violations if v.severity == "error"})
+        raise ExportBlockedError(
+            f"Candidate {live_cand.candidate_id!r} failed post-guide live DRC "
+            f"(status={recheck.solderability_status}, hard_errors={hard_codes}); export is blocked."
+        )
 
+    recheck_ack_ids = set(recheck.acknowledged_warning_ids)
+    recheck_unacked = [
+        v
+        for v in recheck.violations
+        if v.action_level == "confirm_required" and v.violation_id not in recheck_ack_ids
+    ]
+    if recheck_unacked != guide.unacknowledged_risks:
+        guide = guide.model_copy(update={"unacknowledged_risks": recheck_unacked})
+
+    live_cand = live_cand.model_copy(update={"evaluation": recheck})
+    return guide, live_cand
+
+
+def build_soldering_guide(
+    project: ProjectDocument,
+    candidate_id: str | None = None,
+    guide_revision: int | None = None,
+) -> SolderingGuide:
+    """Build a dependency-DAG SolderingGuide and verify 0 sequence_conflict via live DRC."""
+    guide, _ = _build_soldering_guide_with_live_eval(
+        project,
+        candidate_id=candidate_id,
+        guide_revision=guide_revision,
+    )
     return guide

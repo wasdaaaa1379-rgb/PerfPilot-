@@ -365,6 +365,9 @@ details.drc-info-group summary {
           <label class="layer-chk"><input type="checkbox" data-layer="labels" checked><span class="swatch" style="background:#38bdf8"></span>位号标签</label>
           <label class="layer-chk"><input type="checkbox" data-layer="drc_markers" checked><span class="swatch" style="background:#f59e0b"></span>DRC风险锥</label>
         </div>
+        <div id="dupont-schematic-note" style="margin-top:6px;padding:5px 7px;border-radius:6px;background:rgba(15,23,42,0.55);border:1px solid var(--border);font-size:11px;line-height:1.45;color:var(--muted)">
+          注：3D 杜邦胶壳为醒目示意外观；实物焊接、物料表与 DRC 均按 30AWG OK 细线（0.55 mm，无胶壳）执行。
+        </div>
       </div>
 
       <div class="section">
@@ -777,6 +780,9 @@ details.drc-info-group summary {
           '<div class="kv"><span class="k">线材规格</span><span class="v">' + esc(w.spec) + '</span></div>' +
           '<div class="kv"><span class="k">直径/叠层</span><span class="v">' + w.diameter_mm + 'mm / L' + w.stack_order + '</span></div>' +
           '<div class="kv"><span class="k">焊接步序</span><span class="v">Step ' + w.step_index + '</span></div>' +
+          (w.kind === "bottom_insulated"
+            ? '<div class="kv"><span class="k">外观说明</span><span class="v">3D 杜邦胶壳仅为示意外观，实物与 DRC 按 30AWG OK 线（0.55mm 无胶壳）执行</span></div>'
+            : '') +
           '</div>';
         return;
       }

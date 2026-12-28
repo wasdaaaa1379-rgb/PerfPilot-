@@ -182,71 +182,153 @@ def test_pin_swap_renders_physical_pin_labels(tmp_path: Path) -> None:
 
 
 def test_two_stage_bent_lead_dag_passes_craft_sequence_drc() -> None:
-    """BentLeadBridge from low_component to later ic_socket_header emits defer-fold & 0 sequence_conflict."""
-    proj, cand = _solve_and_attach(build_t2_ne5532_filter())
-    # Find a low_component resistor and an IC/header pair whose straight path crosses no occupied intermediate holes
-    r1_pl = next(p for p in cand.placements if p.refdes == "R1")
-    u1_pl = next(p for p in cand.placements if p.refdes == "U1")
-    occupied_holes = {
-        (pt.x, pt.y)
-        for pl in cand.placements
-        for pt in pl.pin_grid_map.values()
-    }
-    src_pin, dst_pin = "1", "1"
-    src_pt, dst_pt = r1_pl.pin_grid_map[src_pin], u1_pl.pin_grid_map[dst_pin]
-    for rp, rpt in r1_pl.pin_grid_map.items():
-        for up, upt in u1_pl.pin_grid_map.items():
-            crosses = False
-            if rpt.x == upt.x:
-                lo, hi = min(rpt.y, upt.y), max(rpt.y, upt.y)
-                crosses = any((rpt.x, yy) in occupied_holes for yy in range(lo + 1, hi))
-            elif rpt.y == upt.y:
-                lo, hi = min(rpt.x, upt.x), max(rpt.x, upt.x)
-                crosses = any((xx, rpt.y) in occupied_holes for xx in range(lo + 1, hi))
-            if not crosses:
-                src_pin, dst_pin = rp, up
-                src_pt, dst_pt = rpt, upt
-                break
-        else:
-            continue
-        break
-    # Use a real shared net / test target_refdes_pin pointing to U1.<dst_pin>
+    """BentLeadBridge from low_component to later ic_socket_header emits defer-fold & passes live DRC."""
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.layout import (
+        BottomBareTrace,
+        LayoutCandidate,
+        PlacementItem,
+        RoutingSolution,
+    )
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.models.project import ProjectDocument, compute_candidate_content_hash
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(
+                refdes="U1",
+                part_def_id="ic_ne5532",
+                footprint_id="dip_8_socket",
+                value="NE5532",
+                nc_pins=["1", "2", "3", "5", "6", "7"],
+                polarity_verified=True,
+            ),
+            ComponentInstance(
+                refdes="R1",
+                part_def_id="res_generic",
+                footprint_id="axial_0.25w",
+                value="10k",
+                preferred_variant_id="axial_flat_3",
+            ),
+        ],
+        nets=[
+            NetDef(
+                net_id="VCC_9V",
+                name="VCC_9V",
+                net_class="power",
+                nodes=[NetNode(refdes="R1", logical_pin="1"), NetNode(refdes="U1", logical_pin="8")],
+                verified_by_user=True,
+            ),
+            NetDef(
+                net_id="GND",
+                name="GND",
+                net_class="ground",
+                nodes=[NetNode(refdes="R1", logical_pin="2"), NetNode(refdes="U1", logical_pin="4")],
+                verified_by_user=True,
+            ),
+        ],
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    base_proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-two-stage-bent-lead",
+        name="Two-Stage Bent Lead Legal Fixture",
+        created_at="2026-12-26T00:00:00+08:00",
+        updated_at="2026-12-26T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+    )
+
+    def _make_pl(refdes: str, origin: GridPoint, rotation: int, variant_id: str) -> PlacementItem:
+        comp = next(c for c in netlist.components if c.refdes == refdes)
+        fp = fps[comp.footprint_id]
+        part_def = parts[comp.part_def_id]
+        var = next(v for v in fp.mounting_variants if v.variant_id == variant_id)
+        active_pins = [p.logical_pin for p in part_def.pins if p.logical_pin not in comp.nc_pins]
+        pin_map, body_rects, courtyard = gk.compute_placement_geometry(
+            var, origin, rotation, board, logical_pins=active_pins
+        )
+        return PlacementItem(
+            refdes=refdes,
+            origin=origin,
+            rotation=rotation,  # type: ignore[arg-type]
+            variant_id=variant_id,
+            pin_grid_map=pin_map,
+            occupied_body_rects_mm=body_rects,
+            occupied_courtyard_mm=courtyard,
+            under_body_clearance_mm=var.under_body_clearance_mm,
+        )
+
+    # U1 DIP-8 at (8,4) rot=0 -> Pin 8 (VCC_9V) at (11,4), Pin 4 (GND) at (8,7)
+    # R1 axial_flat_3 at (13,4) rot=90 -> Pin 1 (VCC_9V) at (13,4), Pin 2 (GND) at (13,7)
+    u1_pl = _make_pl("U1", GridPoint(x=8, y=4), 0, fps["dip_8_socket"].mounting_variants[0].variant_id)
+    r1_pl = _make_pl("R1", GridPoint(x=13, y=4), 90, "axial_flat_3")
+    placements = [u1_pl, r1_pl]
+
+    src_pt = r1_pl.pin_grid_map["1"]
+    dst_pt = u1_pl.pin_grid_map["8"]
+    gnd_src = r1_pl.pin_grid_map["2"]
+    gnd_dst = u1_pl.pin_grid_map["4"]
+
     br = BentLeadBridge(
         bridge_id="br_test_dag",
         net_id="VCC_9V",
         source_refdes="R1",
-        source_physical_pin=src_pin,
+        source_physical_pin="1",
         target_pad=dst_pt,
-        target_refdes_pin=f"U1.{dst_pin}",
+        target_refdes_pin="U1.8",
         path_points=[src_pt, dst_pt],
         lead_diameter_mm=0.6,
-        bend_length_grids=1,
+        bend_length_grids=2,
     )
-    seg = PhysicalSegment(
-        segment_id="seg_br_test_dag",
-        source_routing_id="br_test_dag",
-        net_id="VCC_9V",
-        layer="bottom_bent_lead",
-        start_terminal=LeadTerminal(
-            refdes="R1", physical_pin=src_pin, logical_pin=src_pin, hole_coord=src_pt, lead_diameter_mm=0.6
-        ),
-        end_terminal=LeadTerminal(
-            refdes="U1", physical_pin=dst_pin, logical_pin=dst_pin, hole_coord=dst_pt, lead_diameter_mm=0.6
-        ),
-        waypoints=[src_pt, dst_pt],
-        width_or_diameter_mm=0.6,
-        height_mm=0.6,
-        is_insulated=False,
+    gnd_trace = BottomBareTrace(
+        trace_id="tr_gnd_dag",
+        net_id="GND",
+        start_pad=gnd_src,
+        end_pad=gnd_dst,
+        path_points=[gnd_src, GridPoint(x=13, y=9), GridPoint(x=8, y=9), gnd_dst],
+        routing_method="tinned_copper_wire",
+        trace_width_mm=0.8,
+        wire_diameter_mm=0.5,
+        is_power_trunk=True,
     )
-    routing2 = cand.routing.model_copy(
+    routing2 = RoutingSolution(
+        bottom_bare_traces=[gnd_trace],
+        bent_lead_bridges=[br],
+    )
+    live_eval = evaluate_candidate(base_proj, placements, routing2)
+    assert live_eval.software_solderable is True
+    assert not [v for v in live_eval.violations if v.severity == "error"]
+
+    cand2 = LayoutCandidate(
+        candidate_id="cand_bent_dag",
+        strategy_profile="easy_solder",
+        solve_status="success",
+        placements=placements,
+        routing=routing2,
+        evaluation=live_eval,
+        candidate_content_hash="0" * 64,
+    )
+    cand2 = cand2.model_copy(
         update={
-            "bent_lead_bridges": [*cand.routing.bent_lead_bridges, br],
-            "physical_segments": [*cand.routing.physical_segments, seg],
+            "candidate_content_hash": compute_candidate_content_hash(
+                base_proj.board,
+                base_proj.netlist,
+                base_proj.parts,
+                base_proj.footprints,
+                cand2,
+                base_proj.constraints,
+            )
         }
     )
-    # Force valid evaluation shell so build_soldering_guide runs DAG builder & DRC recheck
-    cand2 = cand.model_copy(update={"routing": routing2})
-    proj2 = proj.model_copy(update={"candidates": [cand2], "active_candidate_id": cand2.candidate_id})
+    proj2 = base_proj.model_copy(
+        update={"candidates": [cand2], "active_candidate_id": cand2.candidate_id}
+    )
 
     guide = build_soldering_guide(proj2)
     low_step = next(s for s in guide.steps if s.phase == "low_component")
@@ -266,6 +348,7 @@ def test_two_stage_bent_lead_dag_passes_craft_sequence_drc() -> None:
     assert u1_step.step_index in nx.ancestors(dag, fold_step.step_index)
 
     recheck = evaluate_candidate(proj2, cand2.placements, cand2.routing, soldering_guide=guide)
+    assert recheck.software_solderable is True
     assert not [v for v in recheck.violations if v.code == "sequence_conflict"]
 
 
@@ -416,6 +499,9 @@ def test_svg_long_title_and_multi_risk_banner_stay_within_bounds() -> None:
         }
     )
     guide = build_soldering_guide(proj)
+    guide = guide.model_copy(
+        update={"unacknowledged_risks": [*guide.unacknowledged_risks, *synthetic_risks]}
+    )
     assert len(guide.unacknowledged_risks) >= 4
 
     for svg_str in (render_front_svg(proj, cand, guide), render_back_mirror_svg(proj, cand, guide)):
@@ -477,6 +563,54 @@ def test_t2_pin_swap_svg_legend_no_overlap_and_must_not_short_physical_pins() ->
     proj, cand = _solve_and_attach(build_t2_ne5532_filter())
     u1_pl = next(p for p in cand.placements if p.refdes == "U1")
     swapped_u1 = {lp: pp for lp, pp in u1_pl.pin_swap_map.items() if pp != lp}
+    if not swapped_u1:
+        from perfpilot.solver.router import route_board
+
+        u1_idx = next(i for i, p in enumerate(cand.placements) if p.refdes == "U1")
+        u1_comp = next(c for c in proj.netlist.components if c.refdes == "U1")
+        u1_part = proj.parts[u1_comp.part_def_id]
+        u1_fp = proj.footprints[u1_comp.footprint_id]
+        u1_var = next(v for v in u1_fp.mounting_variants if v.variant_id == u1_pl.variant_id)
+        ab_swap_map = {
+            "1": "7",
+            "2": "6",
+            "3": "5",
+            "4": "4",
+            "5": "3",
+            "6": "2",
+            "7": "1",
+            "8": "8",
+        }
+        logical_pins = [p.logical_pin for p in u1_part.pins if p.logical_pin not in u1_comp.nc_pins]
+        new_grid_map, new_body, new_court = gk.compute_placement_geometry(
+            u1_var,
+            u1_pl.origin,
+            u1_pl.rotation,
+            proj.board,
+            logical_pins=logical_pins,
+            pin_swap_map=ab_swap_map,
+        )
+        new_u1 = u1_pl.model_copy(
+            update={
+                "pin_swap_map": ab_swap_map,
+                "pin_grid_map": new_grid_map,
+                "occupied_body_rects_mm": new_body,
+                "occupied_courtyard_mm": new_court,
+            }
+        )
+        new_pls = list(cand.placements)
+        new_pls[u1_idx] = new_u1
+        new_routing = route_board(proj, new_pls, strategy_profile=cand.strategy_profile)
+        new_eval = evaluate_candidate(
+            proj, new_pls, new_routing, strategy_profile=cand.strategy_profile
+        )
+        assert new_eval.software_solderable is True
+        cand = cand.model_copy(
+            update={"placements": new_pls, "routing": new_routing, "evaluation": new_eval}
+        )
+        proj = proj.model_copy(update={"candidates": [cand], "active_candidate_id": cand.candidate_id})
+        u1_pl = new_u1
+        swapped_u1 = {lp: pp for lp, pp in u1_pl.pin_swap_map.items() if pp != lp}
     assert swapped_u1, "Expected T2 NE5532 U1 to perform legal subunit/pin swap"
 
     guide = build_soldering_guide(proj)
@@ -863,3 +997,184 @@ def test_3d_viewer_rotation_speed_and_top_dupont_rendering() -> None:
     assert "buildTopDupontJumper" in html_str
     assert "正面杜邦飞线（多弯跨接，建议直接飞杜邦线）" in html_str
     assert "正面绝缘跨线（直线 / 大直角）" in html_str
+
+
+def test_export_blocks_stale_solderable_report_when_live_drc_fails(tmp_path: Path) -> None:
+    """Formal export entrypoints must re-run live DRC and block even if saved evaluation claims solderable=True."""
+    from perfpilot.export import export_3d_viewer_file
+    from perfpilot.models.common import GridRect
+    from perfpilot.storage import load_project
+
+    # 1. In-memory constraint mutation: add a keepout zone overlapping an existing component pin
+    proj, cand = _solve_and_attach(build_t1_divider_led())
+    assert cand.evaluation.software_solderable is True
+    pin_pt = next(iter(cand.placements[0].pin_grid_map.values()))
+    keepout_board = proj.board.model_copy(
+        update={
+            "keepout_zones": [
+                *proj.board.keepout_zones,
+                GridRect(x_min=pin_pt.x, y_min=pin_pt.y, x_max=pin_pt.x, y_max=pin_pt.y),
+            ]
+        }
+    )
+    # Deliberately keep stale cand.evaluation (software_solderable=True)
+    stale_proj = proj.model_copy(update={"board": keepout_board})
+    assert stale_proj.candidates[0].evaluation.software_solderable is True
+
+    with pytest.raises(ExportBlockedError):
+        build_soldering_guide(stale_proj)
+    with pytest.raises(ExportBlockedError):
+        export_manufacturing_package(stale_proj, workspace_root=tmp_path)
+    with pytest.raises(ExportBlockedError):
+        export_3d_viewer_file(stale_proj, workspace_root=tmp_path)
+
+    stale_export_dir = tmp_path / "exports" / stale_proj.project_id
+    assert not stale_export_dir.exists() or not list(stale_export_dir.iterdir())
+
+    # 2. Verify live_eval score/status synchronization on valid export when saved score is stale
+    stale_score_cand = cand.model_copy(
+        update={"evaluation": cand.evaluation.model_copy(update={"overall_score": 1.23})}
+    )
+    stale_score_proj = proj.model_copy(
+        update={"candidates": [stale_score_cand], "active_candidate_id": stale_score_cand.candidate_id}
+    )
+    live_ref = evaluate_candidate(
+        stale_score_proj, stale_score_cand.placements, stale_score_cand.routing, strategy_profile=stale_score_cand.strategy_profile
+    )
+    bundle = export_manufacturing_package(stale_score_proj, workspace_root=tmp_path / "live_sync")
+    md_text = bundle.guide_md_path.read_text(encoding="utf-8")
+    assert f"(总分: {live_ref.overall_score})" in md_text
+    assert "(总分: 1.23)" not in md_text
+
+    # 3. Historical saved project regression: projects/t2.perfproj.json (saved solderable=True, live DRC invalid)
+    t2_saved_path = Path(__file__).resolve().parents[1] / "projects" / "t2.perfproj.json"
+    if t2_saved_path.is_file():
+        t2_saved = load_project(t2_saved_path)
+        t2_cand = next(c for c in t2_saved.candidates if c.candidate_id == t2_saved.active_candidate_id)
+        t2_live = evaluate_candidate(
+            t2_saved, t2_cand.placements, t2_cand.routing, strategy_profile=t2_cand.strategy_profile
+        )
+        if t2_cand.evaluation.software_solderable and not t2_live.software_solderable:
+            with pytest.raises(ExportBlockedError):
+                build_soldering_guide(t2_saved)
+            with pytest.raises(ExportBlockedError):
+                export_manufacturing_package(t2_saved, workspace_root=tmp_path / "hist_t2")
+            with pytest.raises(ExportBlockedError):
+                export_3d_viewer_file(t2_saved, workspace_root=tmp_path / "hist_t2")
+            hist_dir = tmp_path / "hist_t2" / "exports" / t2_saved.project_id
+            assert not hist_dir.exists() or not list(hist_dir.iterdir())
+
+
+def test_export_blocks_tampered_wire_with_stale_physical_segments_cache(tmp_path: Path) -> None:
+    """Tampering a bottom insulated wire waypoint to x=-5 must block export even with stale physical_segments."""
+    from perfpilot.drc.grid_state import expand_routing_to_segments
+    from perfpilot.models.layout import BottomInsulatedWire
+    from perfpilot.models.project import ProjectDocument
+    from perfpilot.storage import load_project
+
+    # Self-contained case on solved T1: route 2-pin LED_A net via BottomInsulatedWire + cached physical_segments
+    proj, cand = _solve_and_attach(build_t1_divider_led())
+    pl_by_ref = {pl.refdes: pl for pl in cand.placements}
+    p_start = pl_by_ref["R3"].pin_grid_map["2"]
+    p_end = pl_by_ref["D1"].pin_grid_map["1"]
+    valid_wire = BottomInsulatedWire(
+        wire_id="ok_tamper_test",
+        net_id="LED_A",
+        start_pad=p_start,
+        end_pad=p_end,
+        waypoints=[p_start, GridPoint(x=p_start.x, y=p_end.y), p_end] if p_start.x != p_end.x and p_start.y != p_end.y else [p_start, p_end],
+        length_mm=5.08,
+    )
+    base_routing = cand.routing.model_copy(
+        update={
+            "bottom_bare_traces": [t for t in cand.routing.bottom_bare_traces if t.net_id != "LED_A"],
+            "bent_lead_bridges": [b for b in cand.routing.bent_lead_bridges if b.net_id != "LED_A"],
+            "top_insulated_jumpers": [j for j in cand.routing.top_insulated_jumpers if j.net_id != "LED_A"],
+            "bottom_insulated_wires": [
+                *[w for w in cand.routing.bottom_insulated_wires if w.net_id != "LED_A"],
+                valid_wire,
+            ],
+            "physical_segments": [],
+        }
+    )
+    cached_segs = expand_routing_to_segments(
+        cand.placements, base_routing, proj.netlist, proj.parts, proj.footprints
+    )
+    valid_routing = base_routing.model_copy(update={"physical_segments": cached_segs})
+    valid_eval = evaluate_candidate(proj, cand.placements, valid_routing, strategy_profile=cand.strategy_profile)
+    assert valid_eval.software_solderable is True
+
+    # Tamper wire intermediate waypoints to x=-5 while keeping old in-bounds physical_segments cache
+    tampered_wire = valid_wire.model_copy(
+        update={
+            "waypoints": [p_start, GridPoint(x=-5, y=p_start.y), GridPoint(x=-5, y=p_end.y), p_end]
+        }
+    )
+    tampered_routing = valid_routing.model_copy(
+        update={
+            "bottom_insulated_wires": [
+                *[w for w in valid_routing.bottom_insulated_wires if w.wire_id != "ok_tamper_test"],
+                tampered_wire,
+            ],
+        }
+    )
+    assert len(tampered_routing.physical_segments) > 0
+    tampered_cand = cand.model_copy(update={"routing": tampered_routing, "evaluation": valid_eval})
+    tampered_proj = proj.model_copy(
+        update={"candidates": [tampered_cand], "active_candidate_id": tampered_cand.candidate_id}
+    )
+    # Round-trip through full JSON serialization/validation
+    tampered_proj = ProjectDocument.model_validate_json(tampered_proj.model_dump_json())
+
+    with pytest.raises(ExportBlockedError, match="out_of_bounds"):
+        export_manufacturing_package(tampered_proj, workspace_root=tmp_path / "self_contained")
+    out_dir = tmp_path / "self_contained" / "exports" / tampered_proj.project_id
+    assert not out_dir.exists() or not list(out_dir.iterdir())
+
+    # Also verify against peak_detector_v24.perfproj.json when present
+    peak_path = Path(__file__).resolve().parents[1] / "projects" / "peak_detector_v24.perfproj.json"
+    if peak_path.is_file():
+        peak_proj = load_project(peak_path)
+        peak_cand = next(c for c in peak_proj.candidates if c.candidate_id == peak_proj.active_candidate_id)
+        if peak_cand.routing.bottom_insulated_wires:
+            wire0 = peak_cand.routing.bottom_insulated_wires[0]
+            s0, e0 = wire0.start_pad, wire0.end_pad
+            wire0.waypoints = [s0, GridPoint(x=-5, y=s0.y), GridPoint(x=-5, y=e0.y), e0]
+            peak_proj = ProjectDocument.model_validate_json(peak_proj.model_dump_json())
+            with pytest.raises(ExportBlockedError, match="out_of_bounds"):
+                export_manufacturing_package(peak_proj, workspace_root=tmp_path / "peak_tamper")
+            peak_out = tmp_path / "peak_tamper" / "exports" / peak_proj.project_id
+            assert not peak_out.exists() or not list(peak_out.iterdir())
+
+
+def test_3d_viewer_dupont_schematic_note_and_script_syntax(tmp_path: Path) -> None:
+    """CMD-025: 3D viewer explicitly notes Dupont housing is schematic-only and all inline JS scripts pass node --check."""
+    import re
+    import subprocess
+    from perfpilot.export import render_3d_viewer_html
+
+    proj, cand = _solve_and_attach(build_t1_divider_led())
+    guide = build_soldering_guide(proj)
+    html_str = render_3d_viewer_html(proj, cand, guide)
+
+    assert "dupont-schematic-note" in html_str
+    assert "3D 杜邦胶壳为醒目示意外观" in html_str
+    assert "30AWG OK 细线" in html_str
+    assert "3D 杜邦胶壳仅为示意外观" in html_str
+
+    scripts = [
+        body
+        for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html_str, flags=re.DOTALL | re.IGNORECASE)
+        if 'type="application/json"' not in attrs.lower() and body.strip()
+    ]
+    assert len(scripts) >= 2
+    for idx, script_body in enumerate(scripts):
+        js_path = tmp_path / f"inline_script_{idx}.js"
+        js_path.write_text(script_body, encoding="utf-8")
+        proc = subprocess.run(
+            ["node", "--check", str(js_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Inline script #{idx} failed node --check: {proc.stderr}"

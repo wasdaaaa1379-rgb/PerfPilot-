@@ -1578,3 +1578,56 @@ def test_no_25d_under_socket_nesting_or_top_jumper_under_module() -> None:
         and "MOD1" in v.involved_refdes
         for v in rep_jp.violations
     )
+
+
+def test_tampered_wire_waypoints_with_stale_physical_segments_reports_out_of_bounds() -> None:
+    """DRC must rebuild segments from authoritative 4-type routing and catch out_of_bounds despite stale cache."""
+    from perfpilot.drc.grid_state import expand_routing_to_segments
+
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    r3_pin2 = pls[3].pin_grid_map["2"]
+    d1_pin1 = pls[4].pin_grid_map["1"]
+    valid_wire = BottomInsulatedWire(
+        wire_id="ok_drc_cache_test",
+        net_id="LED_A",
+        start_pad=r3_pin2,
+        end_pad=d1_pin1,
+        waypoints=[r3_pin2, d1_pin1],
+        length_mm=5.08,
+    )
+    base_routing = routing.model_copy(
+        update={
+            "bottom_bare_traces": [t for t in routing.bottom_bare_traces if t.trace_id != "tr_led"],
+            "bottom_insulated_wires": [valid_wire],
+            "physical_segments": [],
+        }
+    )
+    # Populate valid in-bounds cached physical_segments with explicit stack_order=2
+    cached_segs = expand_routing_to_segments(pls, base_routing, proj.netlist, proj.parts, proj.footprints)
+    cached_segs = [
+        seg.model_copy(update={"stack_order": 2}) if seg.source_routing_id == "ok_drc_cache_test" else seg
+        for seg in cached_segs
+    ]
+    valid_routing = base_routing.model_copy(update={"physical_segments": cached_segs})
+
+    # Matching geometry preserves cached stack_order=2
+    rebuilt_matching = expand_routing_to_segments(pls, valid_routing, proj.netlist, proj.parts, proj.footprints)
+    matching_seg = next(s for s in rebuilt_matching if s.source_routing_id == "ok_drc_cache_test")
+    assert matching_seg.stack_order == 2
+
+    clean_rep = evaluate_candidate(proj, pls, valid_routing)
+    assert clean_rep.software_solderable is True
+
+    # Tamper wire waypoints out of bounds while preserving stale in-bounds physical_segments cache
+    tampered_wire = valid_wire.model_copy(
+        update={
+            "waypoints": [r3_pin2, GridPoint(x=-5, y=r3_pin2.y), GridPoint(x=-5, y=d1_pin1.y), d1_pin1]
+        }
+    )
+    tampered_routing = valid_routing.model_copy(update={"bottom_insulated_wires": [tampered_wire]})
+    assert len(tampered_routing.physical_segments) > 0
+
+    tampered_rep = evaluate_candidate(proj, pls, tampered_routing)
+    assert tampered_rep.software_solderable is False
+    assert tampered_rep.solderability_status == "blocked_invalid"
+    assert any(v.code == "out_of_bounds" and v.severity == "error" for v in tampered_rep.violations)

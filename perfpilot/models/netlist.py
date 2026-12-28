@@ -55,6 +55,7 @@ class ComponentInstance(PerfModel):
     footprint_id: str = Field(min_length=1)
     value: str = Field(min_length=1)
     part_number: str | None = None
+    source_footprint: str | None = None
     preferred_variant_id: str | None = None
     role_hint: RoleHint = "generic"
     nc_pins: list[str] = Field(default_factory=list)

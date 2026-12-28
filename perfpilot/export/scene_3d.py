@@ -10,6 +10,7 @@ import math
 from typing import Any
 
 from perfpilot import geometry_kernel as gk
+from perfpilot.drc.grid_state import project_board_state
 from perfpilot.models.board import LeadTerminal, WireTerminal
 from perfpilot.models.common import PointMM, RectMM
 from perfpilot.models.guide import SolderingGuide, SolderingPhase
@@ -95,10 +96,20 @@ def build_scene_3d_data(
 
     default_step_idx = guide.steps[0].step_index if guide.steps else 0
 
-    # Map physical_segments by source_routing_id -> (max stack_order, height_mm, width_or_diameter_mm)
+    # Re-project live physical segments & solder joints from authoritative placements and 4 routing classes
+    projected_state = project_board_state(
+        board,
+        project.netlist,
+        project.parts,
+        project.footprints,
+        candidate.placements,
+        candidate.routing,
+    )
+
+    # Map live physical segments by source_routing_id -> (max stack_order, height_mm)
     seg_stack_by_source: dict[str, int] = {}
     seg_height_by_source: dict[str, float] = {}
-    for seg in candidate.routing.physical_segments:
+    for seg in projected_state.segments:
         prev = seg_stack_by_source.get(seg.source_routing_id, 0)
         seg_stack_by_source[seg.source_routing_id] = max(prev, int(seg.stack_order))
         seg_height_by_source.setdefault(seg.source_routing_id, float(seg.height_mm))
@@ -318,10 +329,14 @@ def build_scene_3d_data(
             }
         )
 
-    # 5. Solder joints
+    # 5. Solder joints (live-projected from placements & authoritative routing)
     critical_threshold = project.scoring_config.critical_solder_attachments
+    live_solder_joints = sorted(
+        projected_state.board_grid_state.solder_joint_occupancy.values(),
+        key=lambda sj: (sj.coord.y, sj.coord.x),
+    )
     solder_joints_data: list[dict[str, Any]] = []
-    for sj in candidate.routing.solder_joints:
+    for sj in live_solder_joints:
         pt_mm = gk.grid_to_mm(sj.coord, board)
         net_ids_set: set[str] = set()
         for term in sj.attached_terminals:

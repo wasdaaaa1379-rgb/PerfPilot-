@@ -1133,3 +1133,403 @@ def test_top_jumper_prefers_straight_or_clean_l_bend_over_multi_bend() -> None:
             )
             assert min_arm >= 2, f"Expected clean L-bend with arms >= 2 grids, got min_arm={min_arm}: {simp}"
 
+
+def test_generic_dual_dip_dual_supply_cascade_orientation_and_flow() -> None:
+    """Generic 2-DIP dual-supply cascade: uniform DIP orientation, left->right flow, <=2-grid decoupling, 0 bridge."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, EdgePreference, ProximityRule
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_7x9cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="IC1", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="DUAL_OP1"),
+                ComponentInstance(refdes="IC2", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="DUAL_OP2"),
+                ComponentInstance(refdes="RS_IN", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
+                ComponentInstance(refdes="RS_MID", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="4.7k"),
+                ComponentInstance(refdes="RP_BIAS", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="100k"),
+                ComponentInstance(refdes="RS_OUT", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="100"),
+                ComponentInstance(refdes="CD1A", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
+                ComponentInstance(refdes="CD1B", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
+                ComponentInstance(refdes="CD2A", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
+                ComponentInstance(refdes="CD2B", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
+                ComponentInstance(refdes="CB_POS", part_def_id="cap_electrolytic", footprint_id="radial_cap_elec_5mm", value="10uF"),
+                ComponentInstance(refdes="CB_NEG", part_def_id="cap_electrolytic", footprint_id="radial_cap_elec_5mm", value="10uF"),
+                ComponentInstance(refdes="J_SUP", part_def_id="conn_header_3p", footprint_id="header_1x3", value="PWR", role_hint="connector"),
+                ComponentInstance(refdes="J_SIG_IN", part_def_id="conn_header_2p", footprint_id="header_1x2", value="IN", role_hint="connector"),
+                ComponentInstance(refdes="J_SIG_OUT", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", role_hint="connector"),
+            ],
+            nets=[
+                NetDef(
+                    net_id="VDD_POS",
+                    name="VDD_POS",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J_SUP", logical_pin="1"),
+                        NetNode(refdes="IC1", logical_pin="8"),
+                        NetNode(refdes="IC2", logical_pin="8"),
+                        NetNode(refdes="CD1A", logical_pin="1"),
+                        NetNode(refdes="CD2A", logical_pin="1"),
+                        NetNode(refdes="CB_POS", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VSS_NEG",
+                    name="VSS_NEG",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J_SUP", logical_pin="3"),
+                        NetNode(refdes="IC1", logical_pin="4"),
+                        NetNode(refdes="IC2", logical_pin="4"),
+                        NetNode(refdes="CD1B", logical_pin="1"),
+                        NetNode(refdes="CD2B", logical_pin="1"),
+                        NetNode(refdes="CB_NEG", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="GND_REF",
+                    name="GND_REF",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J_SUP", logical_pin="2"),
+                        NetNode(refdes="J_SIG_IN", logical_pin="2"),
+                        NetNode(refdes="J_SIG_OUT", logical_pin="2"),
+                        NetNode(refdes="RP_BIAS", logical_pin="2"),
+                        NetNode(refdes="CD1A", logical_pin="2"),
+                        NetNode(refdes="CD1B", logical_pin="2"),
+                        NetNode(refdes="CD2A", logical_pin="2"),
+                        NetNode(refdes="CD2B", logical_pin="2"),
+                        NetNode(refdes="CB_POS", logical_pin="2"),
+                        NetNode(refdes="CB_NEG", logical_pin="1"),
+                        NetNode(refdes="IC1", logical_pin="5"),
+                        NetNode(refdes="IC2", logical_pin="3"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_IN",
+                    name="S_IN",
+                    net_class="analog_sensitive",
+                    nodes=[NetNode(refdes="J_SIG_IN", logical_pin="1"), NetNode(refdes="RS_IN", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_STG1_IN",
+                    name="S_STG1_IN",
+                    net_class="analog_sensitive",
+                    nodes=[NetNode(refdes="RS_IN", logical_pin="2"), NetNode(refdes="IC1", logical_pin="3")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_STG1_OUT",
+                    name="S_STG1_OUT",
+                    net_class="analog_sensitive",
+                    nodes=[
+                        NetNode(refdes="IC1", logical_pin="1"),
+                        NetNode(refdes="IC1", logical_pin="2"),
+                        NetNode(refdes="RS_MID", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_STG1_B",
+                    name="S_STG1_B",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="IC1", logical_pin="6"), NetNode(refdes="IC1", logical_pin="7")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_STG2_IN",
+                    name="S_STG2_IN",
+                    net_class="analog_sensitive",
+                    nodes=[
+                        NetNode(refdes="RS_MID", logical_pin="2"),
+                        NetNode(refdes="RP_BIAS", logical_pin="1"),
+                        NetNode(refdes="IC2", logical_pin="5"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_STG2_A",
+                    name="S_STG2_A",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="IC2", logical_pin="1"), NetNode(refdes="IC2", logical_pin="2")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_STG2_OUT",
+                    name="S_STG2_OUT",
+                    net_class="analog_sensitive",
+                    nodes=[
+                        NetNode(refdes="IC2", logical_pin="6"),
+                        NetNode(refdes="IC2", logical_pin="7"),
+                        NetNode(refdes="RS_OUT", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="S_OUT",
+                    name="S_OUT",
+                    net_class="analog_sensitive",
+                    nodes=[NetNode(refdes="RS_OUT", logical_pin="2"), NetNode(refdes="J_SIG_OUT", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-generic-dual-dip-cascade",
+        name="Synthetic 2-DIP Dual-Supply Cascade",
+        created_at="2026-12-26T00:00:00+08:00",
+        updated_at="2026-12-26T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            edge_preferences=[
+                EdgePreference(refdes="J_SIG_IN", preferred_edge="left", face_outward=True),
+                EdgePreference(refdes="J_SIG_OUT", preferred_edge="right", face_outward=True),
+                EdgePreference(refdes="J_SUP", preferred_edge="top", face_outward=True),
+            ],
+            proximity_rules=[
+                ProximityRule(source_refdes="CD1A", target_refdes="IC1", target_pins=["8"], max_manhattan_dist=2, source="user", confirmed_by_user=True),
+                ProximityRule(source_refdes="CD1B", target_refdes="IC1", target_pins=["4"], max_manhattan_dist=2, source="user", confirmed_by_user=True),
+                ProximityRule(source_refdes="CD2A", target_refdes="IC2", target_pins=["8"], max_manhattan_dist=2, source="user", confirmed_by_user=True),
+                ProximityRule(source_refdes="CD2B", target_refdes="IC2", target_pins=["4"], max_manhattan_dist=2, source="user", confirmed_by_user=True),
+            ],
+        ),
+    )
+
+    cand = solve_project(proj, strategy_profile="easy_solder", timeout_sec=15.0)
+    assert cand.solve_status == "success", cand.evaluation.violations
+    assert cand.evaluation.software_solderable is True
+    assert cand.routing.unrouted_nets == []
+    assert cand.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
+
+    pl_by_ref = {p.refdes: p for p in cand.placements}
+    pl1, pl2 = pl_by_ref["IC1"], pl_by_ref["IC2"]
+    assert pl1.rotation == pl2.rotation, f"Expected uniform DIP orientation, got IC1={pl1.rotation}, IC2={pl2.rotation}"
+    assert pl1.rotation in (90, 270), f"Expected horizontal pin rows along horizontal flow, got rot={pl1.rotation}"
+
+    cx1 = sum(pt.x for pt in pl1.pin_grid_map.values()) / len(pl1.pin_grid_map)
+    cx2 = sum(pt.x for pt in pl2.pin_grid_map.values()) / len(pl2.pin_grid_map)
+    cy1 = sum(pt.y for pt in pl1.pin_grid_map.values()) / len(pl1.pin_grid_map)
+    cy2 = sum(pt.y for pt in pl2.pin_grid_map.values()) / len(pl2.pin_grid_map)
+    assert cx1 < cx2, f"Expected monotonic left->right IC flow, got cx1={cx1}, cx2={cx2}"
+    assert abs(cy1 - cy2) <= 2.0, f"Expected aligned IC spine, got cy1={cy1}, cy2={cy2}"
+
+    for cap_ref, ic_ref, pin_id in (("CD1A", "IC1", "8"), ("CD1B", "IC1", "4"), ("CD2A", "IC2", "8"), ("CD2B", "IC2", "4")):
+        c_pts = list(pl_by_ref[cap_ref].pin_grid_map.values())
+        t_pt = pl_by_ref[ic_ref].pin_grid_map[pin_id]
+        dist = min(abs(p.x - t_pt.x) + abs(p.y - t_pt.y) for p in c_pts)
+        assert dist <= 2, f"Expected decoupling cap {cap_ref} within <=2 grids of {ic_ref}.{pin_id}, got {dist}"
+
+    total_fly = cand.evaluation.metrics.top_jumper_count + cand.evaluation.metrics.bottom_ok_wire_count
+    assert cand.evaluation.metrics.bottom_ok_wire_count <= 3, f"Too many bottom OK wires: {cand.evaluation.metrics.bottom_ok_wire_count}"
+    assert total_fly <= 10, f"Too many total flying wires: {total_fly}"
+    _attach_and_validate(proj, cand)
+
+
+def test_generic_vertical_flow_axis_cascaded_stage() -> None:
+    """Generic vertical-axis board (top->bottom): monotonic vertical stage ordering with zero bridges."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, EdgePreference
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="J_TOP", part_def_id="conn_header_2p", footprint_id="header_1x2", value="IN", role_hint="connector"),
+                ComponentInstance(refdes="R_S1", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
+                ComponentInstance(refdes="R_S2", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="2.2k"),
+                ComponentInstance(refdes="R_SH", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="10k"),
+                ComponentInstance(refdes="J_BOT", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", role_hint="connector"),
+            ],
+            nets=[
+                NetDef(net_id="V_IN", name="V_IN", net_class="signal", nodes=[NetNode(refdes="J_TOP", logical_pin="1"), NetNode(refdes="R_S1", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="V_MID", name="V_MID", net_class="signal", nodes=[NetNode(refdes="R_S1", logical_pin="2"), NetNode(refdes="R_S2", logical_pin="1"), NetNode(refdes="R_SH", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="V_OUT", name="V_OUT", net_class="signal", nodes=[NetNode(refdes="R_S2", logical_pin="2"), NetNode(refdes="J_BOT", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="GND", name="GND", net_class="ground", nodes=[NetNode(refdes="J_TOP", logical_pin="2"), NetNode(refdes="R_SH", logical_pin="2"), NetNode(refdes="J_BOT", logical_pin="2")], verified_by_user=True),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-generic-vertical-flow",
+        name="Synthetic Vertical Flow Cascade",
+        created_at="2026-12-26T00:00:00+08:00",
+        updated_at="2026-12-26T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            edge_preferences=[
+                EdgePreference(refdes="J_TOP", preferred_edge="top", face_outward=True),
+                EdgePreference(refdes="J_BOT", preferred_edge="bottom", face_outward=True),
+            ]
+        ),
+    )
+
+    cand = solve_project(proj, strategy_profile="easy_solder", timeout_sec=10.0)
+    assert cand.solve_status == "success", cand.evaluation.violations
+    assert cand.evaluation.software_solderable is True
+    assert cand.routing.unrouted_nets == []
+    assert cand.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
+    pl_by_ref = {p.refdes: p for p in cand.placements}
+    cy_top = sum(pt.y for pt in pl_by_ref["J_TOP"].pin_grid_map.values()) / len(pl_by_ref["J_TOP"].pin_grid_map)
+    cy_s1 = sum(pt.y for pt in pl_by_ref["R_S1"].pin_grid_map.values()) / len(pl_by_ref["R_S1"].pin_grid_map)
+    cy_s2 = sum(pt.y for pt in pl_by_ref["R_S2"].pin_grid_map.values()) / len(pl_by_ref["R_S2"].pin_grid_map)
+    cy_bot = sum(pt.y for pt in pl_by_ref["J_BOT"].pin_grid_map.values()) / len(pl_by_ref["J_BOT"].pin_grid_map)
+    assert cy_top <= cy_s1 <= cy_s2 <= cy_bot, f"Expected vertical monotonic cascade, got {(cy_top, cy_s1, cy_s2, cy_bot)}"
+    _attach_and_validate(proj, cand)
+
+
+def test_router_straight_bus_trunk_and_zero_micro_stair_bends() -> None:
+    """Synthetic multi-node power/ground bus + offset signal nets route as clean low-bend trunks with zero micro-stairs."""
+    from perfpilot.drc import evaluate_candidate
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import GridPoint, SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.layout import PlacementItem
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.router import route_board
+    from perfpilot import geometry_kernel as gk
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR_IN"),
+                ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
+                ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="2k"),
+                ComponentInstance(refdes="R3", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="4.7k"),
+                ComponentInstance(refdes="R4", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="10k"),
+                ComponentInstance(refdes="R5", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="10k"),
+                ComponentInstance(refdes="J2", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT"),
+            ],
+            nets=[
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="1"),
+                        NetNode(refdes="R1", logical_pin="1"),
+                        NetNode(refdes="R2", logical_pin="1"),
+                        NetNode(refdes="R3", logical_pin="1"),
+                        NetNode(refdes="J2", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VCC_5V",
+                    name="VCC_5V",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="2"),
+                        NetNode(refdes="R4", logical_pin="2"),
+                        NetNode(refdes="R5", logical_pin="2"),
+                        NetNode(refdes="J2", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="SIG_A",
+                    name="SIG_A",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="R1", logical_pin="2"), NetNode(refdes="R4", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="SIG_B",
+                    name="SIG_B",
+                    net_class="signal",
+                    nodes=[NetNode(refdes="R2", logical_pin="2"), NetNode(refdes="R5", logical_pin="1")],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-straight-bus-trunk",
+        name="Synthetic Straight Bus Trunk",
+        created_at="2026-12-26T00:00:00+08:00",
+        updated_at="2026-12-26T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+
+    def _place(ref: str, ox: int, oy: int, rot: int, vid: str) -> PlacementItem:
+        comp = next(c for c in netlist.components if c.refdes == ref)
+        fp = fps[comp.footprint_id]
+        var = next(v for v in fp.mounting_variants if v.variant_id == vid)
+        orig = GridPoint(x=ox, y=oy)
+        pmap = {p.physical_pin: gk.place_local_pin_to_grid(orig, p.dx, p.dy, rot) for p in var.pins}
+        return PlacementItem(
+            refdes=ref,
+            variant_id=vid,
+            origin=orig,
+            rotation=rot,  # type: ignore[arg-type]
+            pin_grid_map=pmap,
+            occupied_body_rects_mm=[gk.transform_local_rect_to_board_mm(r, orig, rot, board) for r in var.body_rects_mm],
+            occupied_courtyard_mm=gk.transform_local_rect_to_board_mm(var.courtyard_mm, orig, rot, board),
+            board_access_edge=gk.rotate_side(fp.access_keepout_side, rot),
+        )
+
+    placements = [
+        _place("J1", 2, 10, 90, "standard"),       # pin1(GND)=(2,10), pin2(VCC)=(2,11)
+        _place("R1", 4, 5, 90, "axial_flat_3"),    # pin1(GND)=(4,5), pin2(SIG_A)=(4,8)
+        _place("R2", 8, 6, 90, "axial_flat_3"),    # pin1(GND)=(8,6), pin2(SIG_B)=(8,9)
+        _place("R3", 12, 5, 90, "axial_flat_3"),   # pin1(GND)=(12,5)
+        _place("R4", 6, 13, 90, "axial_flat_3"),   # pin1(SIG_A)=(6,13), pin2(VCC)=(6,16)
+        _place("R5", 10, 12, 90, "axial_flat_3"),  # pin1(SIG_B)=(10,12), pin2(VCC)=(10,15)
+        _place("J2", 15, 10, 90, "standard"),      # pin1(GND)=(15,10), pin2(VCC)=(15,11)
+    ]
+
+    rt = route_board(proj, placements, strategy_profile="easy_solder", max_rr_rounds=6)
+    ev = evaluate_candidate(proj, placements, rt, strategy_profile="easy_solder")
+    assert rt.unrouted_nets == []
+    assert ev.software_solderable is True
+    assert ev.metrics.routing_solder_bridge_risk_pairs == 0
+    assert ev.metrics.top_jumper_count == 0
+    assert ev.metrics.bottom_ok_wire_count == 0
+
+    total_bends = 0
+    micro_stairs = 0
+    max_seg_bends = 0
+    for tr in rt.bottom_bare_traces:
+        pts = tr.path_points
+        arms = [abs(pts[i].x - pts[i - 1].x) + abs(pts[i].y - pts[i - 1].y) for i in range(1, len(pts))]
+        bends = max(0, len(arms) - 1)
+        total_bends += bends
+        max_seg_bends = max(max_seg_bends, bends)
+        micro_stairs += sum(1 for k in range(1, len(arms) - 1) if arms[k] <= 1)
+
+    assert micro_stairs == 0, f"Unexpected 1-grid micro-stair bends on synthetic trunk board: {rt.bottom_bare_traces}"
+    assert total_bends <= 10, f"Expected low-bend straight trunk routing (<=10 bends), got {total_bends}"
+    assert max_seg_bends <= 2, f"Expected no trace with >=3 bends on clean trunk board, got max={max_seg_bends}"
+
+
+

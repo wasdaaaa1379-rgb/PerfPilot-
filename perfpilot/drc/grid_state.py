@@ -85,9 +85,39 @@ def expand_routing_to_segments(
     parts: Mapping[str, PartDefinition],
     footprints: Mapping[str, FootprintDef],
 ) -> list[PhysicalSegment]:
-    """Expand the 4 routing classes into unified PhysicalSegment primitives."""
-    if routing.physical_segments:
-        return [seg.model_copy(deep=True) for seg in routing.physical_segments]
+    """Expand the 4 authoritative routing classes into unified PhysicalSegment primitives.
+
+    Always rebuilds geometry from ``bottom_bare_traces``, ``bent_lead_bridges``,
+    ``top_insulated_jumpers``, and ``bottom_insulated_wires``. Cached entries in
+    ``routing.physical_segments`` may only contribute ``stack_order`` when
+    ``(source_routing_id, layer, net_id, waypoints)`` matches identically.
+    """
+    cached_stack_by_geom: dict[tuple[str, str, str, tuple[tuple[int, int], ...]], int] = {}
+    for cached_seg in routing.physical_segments:
+        geom_key = (
+            cached_seg.source_routing_id,
+            cached_seg.layer,
+            cached_seg.net_id,
+            tuple((pt.x, pt.y) for pt in cached_seg.waypoints),
+        )
+        prev_stack = cached_stack_by_geom.get(geom_key)
+        if prev_stack is None or cached_seg.stack_order > prev_stack:
+            cached_stack_by_geom[geom_key] = cached_seg.stack_order
+
+    def _resolve_stack_order(
+        source_routing_id: str,
+        layer: str,
+        net_id: str,
+        waypoints: Sequence[GridPoint],
+        default_stack: int,
+    ) -> int:
+        geom_key = (
+            source_routing_id,
+            layer,
+            net_id,
+            tuple((pt.x, pt.y) for pt in waypoints),
+        )
+        return cached_stack_by_geom.get(geom_key, default_stack)
 
     segments: list[PhysicalSegment] = []
     lead_diams = _build_lead_diameter_map(placements, netlist, footprints)
@@ -116,7 +146,9 @@ def expand_routing_to_segments(
                 waypoints=list(tr.path_points),
                 width_or_diameter_mm=max(tr.trace_width_mm, tr.wire_diameter_mm),
                 height_mm=max(0.4, tr.wire_diameter_mm),
-                stack_order=0,
+                stack_order=_resolve_stack_order(
+                    tr.trace_id, "bottom_bare", tr.net_id, tr.path_points, 0
+                ),
                 is_insulated=False,
                 bend_info=BendInfo(bend_count=count_path_bends(tr.path_points), min_bend_radius_mm=0.5),
                 required_clearance_mm=tr.min_clearance_mm,
@@ -150,7 +182,9 @@ def expand_routing_to_segments(
                 waypoints=list(br.path_points),
                 width_or_diameter_mm=br.lead_diameter_mm,
                 height_mm=br.lead_diameter_mm,
-                stack_order=0,
+                stack_order=_resolve_stack_order(
+                    br.bridge_id, "bottom_bent_lead", br.net_id, br.path_points, 0
+                ),
                 is_insulated=False,
                 bend_info=BendInfo(
                     bend_count=count_path_bends(br.path_points),
@@ -185,7 +219,9 @@ def expand_routing_to_segments(
                 waypoints=list(jp.waypoints),
                 width_or_diameter_mm=jp.wire_outer_diameter_mm,
                 height_mm=jp.height_mm,
-                stack_order=idx % 2,
+                stack_order=_resolve_stack_order(
+                    jp.jumper_id, "top_insulated", jp.net_id, jp.waypoints, idx % 2
+                ),
                 is_insulated=True,
                 bend_info=BendInfo(bend_count=count_path_bends(jp.waypoints), min_bend_radius_mm=1.0),
                 required_clearance_mm=0.0,
@@ -216,7 +252,9 @@ def expand_routing_to_segments(
                 waypoints=list(wire.waypoints),
                 width_or_diameter_mm=wire.wire_outer_diameter_mm,
                 height_mm=wire.height_mm,
-                stack_order=idx % 2,
+                stack_order=_resolve_stack_order(
+                    wire.wire_id, "bottom_insulated", wire.net_id, wire.waypoints, idx % 2
+                ),
                 is_insulated=True,
                 bend_info=BendInfo(bend_count=count_path_bends(wire.waypoints), min_bend_radius_mm=1.0),
                 required_clearance_mm=0.0,
@@ -369,11 +407,35 @@ def project_board_state(
             pad_nets.setdefault(end_pt, set()).add(wire.net_id)
             solder_attachments.setdefault(end_pt, []).append(wt)
 
-    # Merge explicit routing.solder_joints (keep whichever has more attachments so explicit overload tests work)
+    # Merge only non-authoritative explicit terminals from routing.solder_joints
+    # (ignores stale cached entries for moved/re-routed wires or placed pins,
+    # while preserving synthetic explicit solder-joint overload fixtures).
+    known_routing_ids: set[str] = (
+        {tr.trace_id for tr in routing.bottom_bare_traces}
+        | {br.bridge_id for br in routing.bent_lead_bridges}
+        | {jp.jumper_id for jp in routing.top_insulated_jumpers}
+        | {w.wire_id for w in routing.bottom_insulated_wires}
+    )
+    placed_leads: set[tuple[str, str]] = {
+        (occ.refdes, occ.physical_pin)
+        for occs in hole_occupants.values()
+        for occ in occs
+        if isinstance(occ, LeadTerminal)
+    }
     for sj in routing.solder_joints:
-        derived = solder_attachments.get(sj.coord, [])
-        if len(sj.attached_terminals) > len(derived):
-            solder_attachments[sj.coord] = list(sj.attached_terminals)
+        extra_terminals = [
+            term
+            for term in sj.attached_terminals
+            if (
+                (isinstance(term, WireTerminal) and term.routing_id not in known_routing_ids)
+                or (
+                    isinstance(term, LeadTerminal)
+                    and (term.refdes, term.physical_pin) not in placed_leads
+                )
+            )
+        ]
+        if extra_terminals:
+            solder_attachments.setdefault(sj.coord, []).extend(extra_terminals)
 
     # Populate BoardGridState summary
     grid_state = BoardGridState()

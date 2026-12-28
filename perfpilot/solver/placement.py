@@ -407,6 +407,7 @@ def _count_clean_pin_escapes(
     my_comp_idx: int,
     my_pin_nets: Mapping[tuple[int, int], int] | None = None,
     stop_at: int = 1,
+    require_empty_escape: bool = False,
 ) -> int:
     """Count clean zero-risk 2-step bare-wire escapes for a pin at (px, py) on net my_n."""
     def _cell_net(x: int, y: int) -> int:
@@ -447,9 +448,43 @@ def _count_clean_pin_escapes(
             continue
         if _cell_occ(nx_, ny_):
             if _cell_net(nx_, ny_) == my_n:
-                clean += 1
-                if clean >= stop_at:
-                    return clean
+                if not require_empty_escape:
+                    clean += 1
+                    if clean >= stop_at:
+                        return clean
+                else:
+                    # For >=3-terminal nets, touching one same-net pin only counts as an escape
+                    # if that neighbor itself has a clean empty exit or connects to a 3rd same-net pin.
+                    has_2nd_occ = False
+                    for bdx, bdy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        bx, by = nx_ + bdx, ny_ + bdy
+                        if (bx, by) == (px, py) or not (0 <= bx < cols and 0 <= by < rows):
+                            continue
+                        if _cell_occ(bx, by):
+                            if _cell_net(bx, by) == my_n:
+                                has_2nd_occ = True
+                                break
+                        elif _empty_cell_clean(bx, by):
+                            # Ensure (bx, by) is not a 1-cell dead-end pocket (e.g. between DIP pin rows)
+                            for cdx, cdy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                                cx_, cy_ = bx + cdx, by + cdy
+                                if (cx_, cy_) == (nx_, ny_) or (cx_, cy_) == (px, py):
+                                    continue
+                                if not (0 <= cx_ < cols and 0 <= cy_ < rows):
+                                    continue
+                                if _cell_occ(cx_, cy_):
+                                    if _cell_net(cx_, cy_) == my_n:
+                                        has_2nd_occ = True
+                                        break
+                                elif _empty_cell_clean(cx_, cy_):
+                                    has_2nd_occ = True
+                                    break
+                            if has_2nd_occ:
+                                break
+                    if has_2nd_occ:
+                        clean += 1
+                        if clean >= stop_at:
+                            return clean
             continue
         if not _empty_cell_clean(nx_, ny_):
             continue
@@ -739,8 +774,76 @@ def place_components(
     has_bot_ep = any(ep.preferred_edge == "bottom" for ep in edge_pref_by_idx.values())
     has_left_ep = any(ep.preferred_edge == "left" for ep in edge_pref_by_idx.values())
     has_right_ep = any(ep.preferred_edge == "right" for ep in edge_pref_by_idx.values())
+
+    # 1b. Generic main signal-flow axis, oriented DIP/IC sets, and directed topological flow ranks
+    total_pins = sum(len(m.part.pins) for m in metas)
+    pin_density = total_pins / board_area_grids
+    dense_placement = (
+        area_fill_ratio > 0.30
+        or pin_density >= 0.12
+        or len(routable_nets) >= 35
+    )
+    dip_ic_indices = [
+        m.idx for m in metas if not m.is_locked and m.fp.category == "dip"
+    ]
+    dip_ic_set = set(dip_ic_indices)
+    oriented_ic_indices = [
+        m.idx
+        for m in metas
+        if not m.is_locked
+        and m.idx not in edge_pref_by_idx
+        and (
+            m.fp.category == "dip"
+            or (
+                m.fp.category not in ("header", "connector")
+                and m.fp.orientation_sensitive
+                and len(m.part.pins) >= 6
+            )
+        )
+    ]
+    power_net_indices = [
+        n_idx
+        for n_idx, _, _, _, members in routable_nets
+        if netlist.nets[n_idx].net_class == "power"
+    ]
+    ground_net_indices = [
+        n_idx
+        for n_idx, _, _, _, members in routable_nets
+        if netlist.nets[n_idx].net_class == "ground"
+    ]
+    multi_rail_power = (
+        len([ni for ni in power_net_indices if len(net_members_by_idx[ni]) >= 4]) >= 2
+    )
+    has_lr_any = has_left_ep or has_right_ep
+    has_tb_any = has_top_ep or has_bot_ep
+    if has_lr_any:
+        flow_axis = "x"
+    elif has_tb_any:
+        flow_axis = "y"
+    elif constraints.isolation_rules and board.rows > board.cols:
+        flow_axis = "y"
+    elif (not dense_placement and len(dip_ic_indices) >= 2) or board.cols >= board.rows:
+        flow_axis = "x"
+    else:
+        flow_axis = "y"
+    strong_rail_strat = (
+        (not spacious_large)
+        and (not dense_placement)
+        and (
+            len(dip_ic_indices) >= 2
+            or (multi_rail_power and flow_axis == "x")
+        )
+    )
+
+    multi_ic_horiz_band = (
+        flow_axis == "x"
+        and has_top_ep
+        and not has_bot_ep
+        and has_lr_any
+        and (len(dip_ic_indices) >= 2 or (multi_rail_power and board.rows >= 26))
+    )
     edge_cy = (
-        min(board.rows / 2.0, 5.0 if len(metas) <= 18 else 6.0)
+        min(board.rows / 2.0, 10.5 if multi_ic_horiz_band else (5.0 if len(metas) <= 18 else 6.0))
         if (has_top_ep and not has_bot_ep)
         else (max(board.rows / 2.0, board.rows - 7.0) if (has_bot_ep and not has_top_ep) else board.rows / 2.0)
     )
@@ -807,6 +910,419 @@ def place_components(
                     pts_list.append((m_idx, lpin))
                 ground_net_comp_pins[gn] = pts_list
 
+    # Generic pure-signal graph, directed signal flow ranks, DIP orientation/rail alignment, and passive tidiness metadata
+    sig_g_only = nx.Graph()
+    sig_dir = nx.DiGraph()
+    pin_etype_by_comp: dict[tuple[int, str], str] = {}
+    for m_et in metas:
+        for p_et in m_et.part.pins:
+            pin_etype_by_comp[(m_et.idx, p_et.logical_pin)] = p_et.electrical_type
+
+    in_ports = [
+        mi
+        for mi, ep in edge_pref_by_idx.items()
+        if ep.preferred_edge == ("left" if flow_axis == "x" else "top")
+    ]
+    out_ports = [
+        mi
+        for mi, ep in edge_pref_by_idx.items()
+        if ep.preferred_edge == ("right" if flow_axis == "x" else "bottom")
+    ]
+    in_port_set = set(in_ports)
+    out_port_set = set(out_ports)
+    sig_edge_sensitive: set[tuple[int, int]] = set()
+
+    for n_idx, _, _, _, members in routable_nets:
+        n_cls = netlist.nets[n_idx].net_class
+        if n_cls in ("power", "ground"):
+            continue
+        cids = list({m_idx for m_idx, _ in members})
+        is_sens_n = n_cls in ("analog_sensitive", "high_freq")
+        for ia in range(len(cids)):
+            for ib in range(ia + 1, len(cids)):
+                u_s, v_s = cids[ia], cids[ib]
+                sig_g_only.add_edge(u_s, v_s)
+                if is_sens_n:
+                    sig_edge_sensitive.add((u_s, v_s))
+                    sig_edge_sensitive.add((v_s, u_s))
+        drivers: set[int] = set()
+        receivers: set[int] = set()
+        passives_n: set[int] = set()
+        for m_idx, lp in members:
+            etype = pin_etype_by_comp.get((m_idx, lp), "passive")
+            if m_idx in in_port_set:
+                drivers.add(m_idx)
+            elif m_idx in out_port_set:
+                receivers.add(m_idx)
+            elif etype == "output":
+                drivers.add(m_idx)
+            elif etype == "input":
+                receivers.add(m_idx)
+            else:
+                passives_n.add(m_idx)
+        receivers -= drivers
+        passives_n -= drivers
+        passives_n -= receivers
+        if drivers:
+            for u_d in drivers:
+                for v_d in receivers | passives_n:
+                    if u_d != v_d:
+                        sig_dir.add_edge(u_d, v_d)
+            for u_d in passives_n:
+                for v_d in receivers:
+                    if u_d != v_d:
+                        sig_dir.add_edge(u_d, v_d)
+            for u_d in passives_n:
+                for v_d in passives_n:
+                    if u_d != v_d:
+                        sig_dir.add_edge(u_d, v_d)
+        else:
+            for u_d in passives_n:
+                for v_d in receivers | passives_n:
+                    if u_d != v_d:
+                        sig_dir.add_edge(u_d, v_d)
+
+    def _bfs_graph(g_obj: nx.Graph, starts: Sequence[int]) -> dict[int, int]:
+        dmap: dict[int, int] = {s: 0 for s in starts if s in g_obj}
+        q_bfs = list(dmap.keys())
+        for u_b in q_bfs:
+            du = dmap[u_b]
+            for v_b in g_obj.neighbors(u_b):
+                if v_b not in dmap:
+                    dmap[v_b] = du + 1
+                    q_bfs.append(v_b)
+        return dmap
+
+    flow_rank: dict[int, float] = {}
+    if in_ports or out_ports:
+        d_in_dir = _bfs_graph(sig_dir, in_ports) if in_ports else {}
+        d_in_undir = _bfs_graph(sig_g_only, in_ports) if in_ports else {}
+        sig_dir_rev = sig_dir.reverse(copy=False)
+        d_out_dir = _bfs_graph(sig_dir_rev, out_ports) if out_ports else {}
+        d_out_undir = _bfs_graph(sig_g_only, out_ports) if out_ports else {}
+
+        if in_ports and out_ports:
+            for ni in sig_g_only.nodes():
+                if ni in in_port_set:
+                    flow_rank[ni] = 0.0
+                elif ni in out_port_set:
+                    flow_rank[ni] = 1.0
+                else:
+                    di = d_in_dir.get(ni, d_in_undir.get(ni))
+                    do = d_out_dir.get(ni, d_out_undir.get(ni))
+                    if di is not None and do is not None and (di + do) > 0:
+                        flow_rank[ni] = float(di) / float(di + do)
+        elif in_ports:
+            d_in_eff = {ni: d_in_dir.get(ni, d_in_undir[ni]) for ni in d_in_undir}
+            max_di = max(d_in_eff.values(), default=0)
+            if max_di > 0:
+                for ni, di in d_in_eff.items():
+                    flow_rank[ni] = float(di) / float(max_di)
+        elif out_ports:
+            d_out_eff = {ni: d_out_dir.get(ni, d_out_undir[ni]) for ni in d_out_undir}
+            max_do = max(d_out_eff.values(), default=0)
+            if max_do > 0:
+                for ni, do in d_out_eff.items():
+                    flow_rank[ni] = 1.0 - float(do) / float(max_do)
+
+    def _pair_is_isolated(ca: int, cb: int) -> bool:
+        return any((ca in ga and cb in gb) or (ca in gb and cb in ga) for ga, gb, _ in isolation_rules)
+
+    # Directed monotonic flow pairs: (upstream_idx, downstream_idx, min_margin_grids, weight)
+    flow_ordered_pairs: list[tuple[int, int, float, float]] = []
+    seen_flow_pairs: set[tuple[int, int]] = set()
+    large_mod_set = {
+        m.idx for m in metas if m.fp.category == "module" or len(m.part.pins) >= 12
+    }
+    if (not dense_placement) and flow_rank and (strong_rail_strat or len(oriented_ic_indices) >= 2):
+        for u_e, v_e in sig_g_only.edges():
+            if u_e not in flow_rank or v_e not in flow_rank:
+                continue
+            if _pair_is_isolated(u_e, v_e):
+                continue
+            ru, rv = flow_rank[u_e], flow_rank[v_e]
+            if ru > rv:
+                u_e, v_e, ru, rv = v_e, u_e, rv, ru
+            if (rv - ru) < 0.15:
+                continue
+            # Do not push 2-pin passives past the midpoint of a large multi-row module whose pins span the board
+            if (u_e in large_mod_set and len(metas[v_e].part.pins) <= 2) or (
+                v_e in large_mod_set and len(metas[u_e].part.pins) <= 2
+            ):
+                continue
+            # Exclude pure reverse feedback edges (downstream drives upstream, not vice versa)
+            if sig_dir.has_edge(v_e, u_e) and not sig_dir.has_edge(u_e, v_e):
+                continue
+            if (u_e, v_e) not in seen_flow_pairs:
+                seen_flow_pairs.add((u_e, v_e))
+                if strong_rail_strat:
+                    w_fl = 24.0 if (u_e, v_e) in sig_edge_sensitive else 12.0
+                else:
+                    w_fl = 1.5 if (u_e, v_e) in sig_edge_sensitive else 1.0
+                flow_ordered_pairs.append((u_e, v_e, 0.5, w_fl))
+        # Direct stage-to-stage monotonic cascade between multi-pin non-edge ICs
+        axis_len_flow = board.cols if flow_axis == "x" else board.rows
+        for ia in range(len(oriented_ic_indices)):
+            ua = oriented_ic_indices[ia]
+            if ua not in flow_rank:
+                continue
+            for ib in range(ia + 1, len(oriented_ic_indices)):
+                ub = oriented_ic_indices[ib]
+                if ub not in flow_rank or _pair_is_isolated(ua, ub):
+                    continue
+                ra, rb = flow_rank[ua], flow_rank[ub]
+                u_lo, u_hi, r_lo, r_hi = (ua, ub, ra, rb) if ra <= rb else (ub, ua, rb, ra)
+                if (r_hi - r_lo) >= 0.15:
+                    seen_flow_pairs.add((u_lo, u_hi))
+                    k_between = sum(
+                        1
+                        for ni_b, r_b in flow_rank.items()
+                        if ni_b != u_lo
+                        and ni_b != u_hi
+                        and ni_b not in edge_pref_by_idx
+                        and (r_lo + 0.05) <= r_b <= (r_hi - 0.05)
+                    )
+                    if flow_axis == "x" and k_between >= 2 and axis_len_flow >= 22:
+                        ic_sep = min(8.0, 6.0 + 0.5 * min(4, k_between))
+                    else:
+                        ic_sep = 5.5 if flow_axis == "x" else 4.5
+                    ic_flow_w = 95.0 if strong_rail_strat else (8.0 if spacious_large else 35.0)
+                    flow_ordered_pairs.append((u_lo, u_hi, ic_sep, ic_flow_w))
+    ic_flow_targets: dict[int, float] = {}
+    if (not dense_placement) and len(oriented_ic_indices) >= 2 and flow_rank and not isolation_rules:
+        ax_lo_f = 3.0
+        ax_hi_f = float(max(6, (board.cols if flow_axis == "x" else board.rows) - 4))
+        ranked_ics = sorted(
+            [ci_ft for ci_ft in oriented_ic_indices if ci_ft in flow_rank],
+            key=lambda ci_ft: (flow_rank[ci_ft], ci_ft),
+        )
+        n_rics = len(ranked_ics)
+        for pos_i, ci_ft in enumerate(ranked_ics):
+            even_f = 0.28 + 0.50 * (pos_i / max(1, n_rics - 1)) if n_rics >= 2 else flow_rank[ci_ft]
+            eff_f = 0.50 * flow_rank[ci_ft] + 0.50 * even_f
+            ic_flow_targets[ci_ft] = ax_lo_f + eff_f * (ax_hi_f - ax_lo_f)
+    flow_pairs_by_comp: dict[int, list[tuple[int, int, float, float]]] = {}
+    for fp_item in flow_ordered_pairs:
+        flow_pairs_by_comp.setdefault(fp_item[0], []).append(fp_item)
+        flow_pairs_by_comp.setdefault(fp_item[1], []).append(fp_item)
+
+    # Generic power/ground corridor side assignment (-1 = top/upper corridor, +1 = bottom/lower corridor)
+    rail_side_by_net: dict[int, int] = {}
+    if flow_axis == "x":
+        # 1. Inspect top/bottom edge power connectors (lower pin index -> first/positive rail = upper corridor)
+        pwr_set = set(power_net_indices)
+        gnd_set = set(ground_net_indices)
+        ordered_pwr_rails: list[int] = []
+        for ep_i, ep_obj in edge_pref_by_idx.items():
+            if ep_obj.preferred_edge not in ("top", "bottom"):
+                continue
+            ep_pins_sorted = sorted(
+                metas[ep_i].logical_pins,
+                key=lambda p: (0, int(p)) if p.isdigit() else (1, p),
+            )
+            ep_pwrs: list[int] = []
+            for lp in ep_pins_sorted:
+                ni = pin_net_idx.get((ep_i, lp), -1)
+                if ni in pwr_set and ni not in ep_pwrs:
+                    ep_pwrs.append(ni)
+            if len(ep_pwrs) >= 2:
+                ordered_pwr_rails = ep_pwrs if ep_obj.preferred_edge == "top" else list(reversed(ep_pwrs))
+                break
+        if len(ordered_pwr_rails) >= 2:
+            rail_side_by_net[ordered_pwr_rails[0]] = -1
+            rail_side_by_net[ordered_pwr_rails[-1]] = +1
+        else:
+            # Fallback: inspect DIP-IC classic rot=270 (notch-left) top-row vs bottom-row power split
+            for ci in dip_ic_indices:
+                rd270 = metas[ci].rot_data[0][3]
+                ys270 = [dy for _, _, dy in rd270.rot_offsets]
+                if not ys270 or min(ys270) == max(ys270):
+                    continue
+                ymin_d, ymax_d = min(ys270), max(ys270)
+                top_p = [
+                    pin_net_idx.get((ci, pp), -1)
+                    for pp, _, dy in rd270.rot_offsets
+                    if dy == ymin_d and pin_net_idx.get((ci, pp), -1) in pwr_set
+                ]
+                bot_p = [
+                    pin_net_idx.get((ci, pp), -1)
+                    for pp, _, dy in rd270.rot_offsets
+                    if dy == ymax_d and pin_net_idx.get((ci, pp), -1) in pwr_set
+                ]
+                if top_p and bot_p and top_p[0] != bot_p[0]:
+                    rail_side_by_net.setdefault(top_p[0], -1)
+                    rail_side_by_net.setdefault(bot_p[0], +1)
+        if not rail_side_by_net and power_net_indices:
+            for ni in power_net_indices:
+                rail_side_by_net[ni] = -1
+            for ni in ground_net_indices:
+                rail_side_by_net[ni] = +1
+        elif len(power_net_indices) == 1 and ground_net_indices:
+            rail_side_by_net.setdefault(power_net_indices[0], -1)
+            for ni in ground_net_indices:
+                rail_side_by_net.setdefault(ni, +1)
+
+    # Generic per-DIP rotation penalty table (aligns pin rows with flow axis, power rails, and classic notch-left)
+    dip_rot_pen: dict[int, list[float]] = {}
+    for ci in (() if dense_placement else dip_ic_indices):
+        m_dip = metas[ci]
+        pens_r = [0.0, 0.0, 0.0, 0.0]
+        if m_dip.rot_data and len(m_dip.rot_data[0]) == 4:
+            pwr_set_d = set(power_net_indices)
+            gnd_set_d = set(ground_net_indices)
+            for r_idx in range(4):
+                rd = m_dip.rot_data[0][r_idx]
+                offs_map = {pp: (dx, dy) for pp, dx, dy in rd.rot_offsets}
+                p1_xy = offs_map.get("1")
+                p2_xy = offs_map.get("2")
+                if p1_xy is None or p2_xy is None:
+                    continue
+                rows_horiz = (p1_xy[1] == p2_xy[1])
+                notch_local = m_dip.fp.polarity_marker.local_side if m_dip.fp.polarity_marker else None
+                notch_rot = gk.rotate_side(notch_local, rd.rot) if notch_local else None
+                pen = 0.0
+                if flow_axis == "x":
+                    axis_pen = 120.0 if strong_rail_strat else 3.0
+                    pol_pen = 95.0 if strong_rail_strat else 2.0
+                    notch_pen = 26.0 if strong_rail_strat else 1.0
+                    if not rows_horiz:
+                        pen += axis_pen
+                    else:
+                        ys_r = [dy for _, _, dy in rd.rot_offsets]
+                        ymin_r, ymax_r = min(ys_r), max(ys_r)
+                        top_nets = {pin_net_idx.get((ci, pp), -1) for pp, _, dy in rd.rot_offsets if dy == ymin_r}
+                        bot_nets = {pin_net_idx.get((ci, pp), -1) for pp, _, dy in rd.rot_offsets if dy == ymax_r}
+                        top_upper = any(rail_side_by_net.get(ni) == -1 for ni in top_nets if ni >= 0)
+                        bot_upper = any(rail_side_by_net.get(ni) == -1 for ni in bot_nets if ni >= 0)
+                        top_lower = any(rail_side_by_net.get(ni) == +1 for ni in top_nets if ni >= 0)
+                        bot_lower = any(rail_side_by_net.get(ni) == +1 for ni in bot_nets if ni >= 0)
+                        top_is_pwr = bool(top_nets & pwr_set_d)
+                        bot_is_pwr = bool(bot_nets & pwr_set_d)
+                        top_is_gnd = bool(top_nets & gnd_set_d)
+                        bot_is_gnd = bool(bot_nets & gnd_set_d)
+                        if bot_upper and not top_upper:
+                            pen += pol_pen
+                        if top_lower and not bot_lower:
+                            pen += pol_pen
+                        if (not multi_rail_power) and top_is_gnd and not top_is_pwr and bot_is_pwr and not bot_is_gnd:
+                            pen += pol_pen
+                        if notch_rot is not None and notch_rot != "west":
+                            pen += notch_pen
+                else:
+                    if not spacious_large:
+                        if rows_horiz:
+                            pen += 25.0 if strong_rail_strat else 10.0
+                        elif notch_rot is not None and notch_rot != "north":
+                            pen += 8.0
+                pens_r[r_idx] = pen
+        dip_rot_pen[ci] = pens_r
+
+    # Generic IC orientation consistency pairs (same-category DIPs or same-footprint oriented >=6-pin ICs)
+    ic_orient_pairs: list[tuple[int, int]] = []
+    if not dense_placement:
+        for ia in range(len(oriented_ic_indices)):
+            ua = oriented_ic_indices[ia]
+            for ib in range(ia + 1, len(oriented_ic_indices)):
+                ub = oriented_ic_indices[ib]
+                same_dip = metas[ua].fp.category == "dip" and metas[ub].fp.category == "dip"
+                same_fp = metas[ua].fp.footprint_id == metas[ub].fp.footprint_id
+                if same_dip or same_fp:
+                    ic_orient_pairs.append((ua, ub))
+    ic_orient_peers: dict[int, list[int]] = {}
+    for ua, ub in ic_orient_pairs:
+        ic_orient_peers.setdefault(ua, []).append(ub)
+        ic_orient_peers.setdefault(ub, []).append(ua)
+
+    # Generic multi-IC spine center alignment pairs (non-isolated >=6-pin non-edge ICs)
+    ic_align_pairs: list[tuple[int, int]] = []
+    if not dense_placement:
+        for ia in range(len(oriented_ic_indices)):
+            ua = oriented_ic_indices[ia]
+            for ib in range(ia + 1, len(oriented_ic_indices)):
+                ub = oriented_ic_indices[ib]
+                if not _pair_is_isolated(ua, ub):
+                    ic_align_pairs.append((ua, ub))
+    ic_align_peers: dict[int, list[int]] = {}
+    for ua, ub in ic_align_pairs:
+        ic_align_peers.setdefault(ua, []).append(ub)
+        ic_align_peers.setdefault(ub, []).append(ua)
+
+    # Generic 2-pin passive classification: pure power/ground bulk filter, decoupling cap, shunt, or series signal
+    passive_kind: dict[int, str] = {}
+    passive_rail_side: dict[int, int] = {}
+    passive_pg_pin: dict[int, str] = {}
+    decoupling_target: dict[int, tuple[int, list[str]]] = {}
+    if (not dense_placement) and (strong_rail_strat or (flow_axis == "x" and dip_ic_indices)):
+        for m_p in metas:
+            if m_p.is_locked or m_p.idx in edge_pref_by_idx or len(m_p.part.pins) != 2:
+                continue
+            if m_p.fp.category not in ("axial", "radial"):
+                continue
+            lp0, lp1 = m_p.logical_pins[0], m_p.logical_pins[1]
+            n0 = pin_net_idx.get((m_p.idx, lp0), -1)
+            n1 = pin_net_idx.get((m_p.idx, lp1), -1)
+            c0 = netlist.nets[n0].net_class if n0 >= 0 else None
+            c1 = netlist.nets[n1].net_class if n1 >= 0 else None
+            pg0 = c0 in ("power", "ground")
+            pg1 = c1 in ("power", "ground")
+            if pg0 and pg1:
+                is_dec = (m_p.idx in prox_by_src) or (m_p.comp.role_hint == "decoupling_cap")
+                passive_kind[m_p.idx] = "decoupling" if is_dec else "bulk_pg"
+                # Pick power rail side over ground if available
+                rs = 0
+                pg_lp = lp0
+                if c0 == "power" and n0 in rail_side_by_net:
+                    rs = rail_side_by_net[n0]
+                    pg_lp = lp0
+                elif c1 == "power" and n1 in rail_side_by_net:
+                    rs = rail_side_by_net[n1]
+                    pg_lp = lp1
+                elif n0 in rail_side_by_net:
+                    rs = rail_side_by_net[n0]
+                    pg_lp = lp0
+                elif n1 in rail_side_by_net:
+                    rs = rail_side_by_net[n1]
+                    pg_lp = lp1
+                if rs != 0:
+                    passive_rail_side[m_p.idx] = rs
+                    passive_pg_pin[m_p.idx] = pg_lp
+                if is_dec and m_p.idx in prox_by_src:
+                    pr0 = prox_by_src[m_p.idx][0]
+                    decoupling_target[m_p.idx] = (pr0[1], list(pr0[2]))
+            elif pg0 != pg1:
+                if strong_rail_strat:
+                    passive_kind[m_p.idx] = "shunt_pg"
+                    pg_lp = lp0 if pg0 else lp1
+                    pg_n = n0 if pg0 else n1
+                    passive_pg_pin[m_p.idx] = pg_lp
+                    if pg_n in rail_side_by_net:
+                        passive_rail_side[m_p.idx] = rail_side_by_net[pg_n]
+            elif n0 >= 0 and n1 >= 0 and strong_rail_strat:
+                passive_kind[m_p.idx] = "series_sig"
+    decoupling_guard_targets: list[tuple[int, tuple[str, ...]]] = []
+    if decoupling_target:
+        seen_dg: set[tuple[int, tuple[str, ...]]] = set()
+        for tgt_ic_i, tgt_pins_d in decoupling_target.values():
+            key_dg = (tgt_ic_i, tuple(tgt_pins_d))
+            if key_dg not in seen_dg:
+                seen_dg.add(key_dg)
+                decoupling_guard_targets.append(key_dg)
+    pwr_net_set_g = set(power_net_indices)
+    power_edge_by_side: dict[int, list[int]] = {-1: [], 1: []}
+    for ep_i, ep_obj in edge_pref_by_idx.items():
+        if any(ni in pwr_net_set_g for ni in comp_nets[ep_i]):
+            if ep_obj.preferred_edge == "top":
+                power_edge_by_side[-1].append(ep_i)
+            elif ep_obj.preferred_edge == "bottom":
+                power_edge_by_side[1].append(ep_i)
+    ic_align_w_eff = 75.0 if (not spacious_large and strong_rail_strat) else (0.0 if spacious_large else 14.0)
+    need_sa_centers = bool(
+        (ic_align_pairs and ic_align_w_eff > 0.0)
+        or flow_ordered_pairs
+        or ic_flow_targets
+        or passive_kind
+    )
+
     slots: list[_PlacedSlot | None] = [None] * len(metas)
     for ref, (m, slot) in locked_slots_by_refdes.items():
         slots[m.idx] = slot
@@ -827,6 +1343,14 @@ def place_components(
     adj_weight = 220.0 if strategy_profile == "easy_solder" else 140.0
     is_multipin = [len(m.part.pins) >= 3 for m in metas]
     routable_net_idx_set = {n_idx for n_idx, _, _, _, _ in routable_nets}
+    bare_only_multi_net_set = {
+        n_idx
+        for n_idx, nid, _, _, members in routable_nets
+        if len(members) >= 3
+        and nid in net_rule_by_id
+        and net_rule_by_id[nid].forbid_top_jumper
+        and net_rule_by_id[nid].forbid_bottom_ok_wire
+    }
     rep_mult = [1.0 + 0.35 * repulsion.get(m.comp.refdes, 0.0) for m in metas]
     multipin3_set = {m.idx for m in metas if len(m.part.pins) >= 4 and len(comp_nets[m.idx]) > 0}
     multipin3_list = sorted(multipin3_set)
@@ -835,8 +1359,8 @@ def place_components(
     passive_diag_weight = (3.0 if spacious_large else 1.0) if strategy_profile == "easy_solder" else (1.5 if spacious_large else 0.4)
     ic_ortho2_weight = (18.0 if spacious_large else 4.5) if strategy_profile == "easy_solder" else (10.0 if spacious_large else 1.5)
     passive_ortho2_weight = (2.0 if spacious_large else 0.0) if strategy_profile == "easy_solder" else (1.0 if spacious_large else 0.0)
-    mp_min_cheb = 6 if spacious_large else 3
-    mp_cheb_pen = 65.0 if spacious_large else 45.0
+    mp_min_cheb = 6 if spacious_large else (5 if (strong_rail_strat and len(dip_ic_indices) >= 2 and board.cols >= 22) else 3)
+    mp_cheb_pen = 65.0 if spacious_large else (150.0 if strong_rail_strat else 45.0)
     breathing_pad_mm = 2.6 if spacious_large else 0.0
     breathing_weight = 4.5 if spacious_large else 0.0
     _diag_offsets = ((1, 1), (1, -1), (-1, 1), (-1, -1))
@@ -1015,14 +1539,6 @@ def place_components(
                                     w_prev = g_spring[u][v]["weight"] if g_spring.has_edge(u, v) else 0.0
                                     g_spring.add_edge(u, v, weight=w_prev + 0.6)
             # Multi-hop signal-graph balance between edge connectors and non-edge >=6-pin ICs
-            sig_g_only = nx.Graph()
-            for n_idx, _, _, _, members in routable_nets:
-                if netlist.nets[n_idx].net_class in ("power", "ground"):
-                    continue
-                cids = list({m_idx for m_idx, _ in members})
-                for ia in range(len(cids)):
-                    for ib in range(ia + 1, len(cids)):
-                        sig_g_only.add_edge(cids[ia], cids[ib])
             for ep_idx in edge_pref_by_idx:
                 if ep_idx not in sig_g_only:
                     continue
@@ -1109,6 +1625,9 @@ def place_components(
                             pos_init[ni] = (0.25 + 0.25 * min(6, da_i), 0.0)
                         else:
                             pos_init[ni] = (0.0, 0.0)
+                elif strong_rail_strat and ni in flow_rank:
+                    r_val = 2.0 * flow_rank[ni] - 1.0
+                    pos_init[ni] = (r_val, 0.0) if flow_axis == "x" else (0.0, r_val)
                 else:
                     pos_init[ni] = (0.0, 0.0)
 
@@ -1162,7 +1681,9 @@ def place_components(
                 by0, by1 = 2.0, float(max(3, board.rows - 3))
             elif has_top:
                 by0 = 2.0
-                if len(metas) <= 18 and has_lr:
+                if multi_ic_horiz_band:
+                    by1 = float(min(board.rows - 5, max(16.0, board.rows * 0.60)))
+                elif len(metas) <= 18 and has_lr:
                     by1 = float(min(board.rows - 4, 7.5))
                 else:
                     by1 = float(min(board.rows - 4, max(9.0, target_side * 0.90)))
@@ -1184,6 +1705,23 @@ def place_components(
             for ni, xy in pos.items():
                 tx = bx0 + ((float(xy[0]) - x_min_r) / x_span) * (bx1 - bx0)
                 ty = by0 + ((float(xy[1]) - y_min_r) / y_span) * (by1 - by0)
+                if strong_rail_strat and ni in flow_rank and ni not in edge_pref_by_idx and not isolation_rules:
+                    if flow_axis == "x":
+                        if ni in ic_flow_targets:
+                            tx_flow = ic_flow_targets[ni]
+                            fl_blend = 0.90
+                        else:
+                            bx0_fl = 3.0
+                            bx1_fl = float(max(6, board.cols - 4))
+                            tx_flow = bx0_fl + flow_rank[ni] * (bx1_fl - bx0_fl)
+                            fl_blend = 0.65
+                        tx = (1.0 - fl_blend) * tx + fl_blend * tx_flow
+                        if multi_ic_horiz_band and ni in oriented_ic_indices:
+                            ty = edge_cy
+                    elif not (in_port_set & large_mod_set):
+                        ty_flow = by0 + flow_rank[ni] * (by1 - by0)
+                        fl_blend = 0.80 if ni in oriented_ic_indices else 0.55
+                        ty = (1.0 - fl_blend) * ty + fl_blend * ty_flow
                 spring_targets[ni] = (tx, ty)
 
         # Dynamic connectivity-aware ordering
@@ -1313,12 +1851,15 @@ def place_components(
                     pxs = [pt[0] for pt in phys_pts_xy.values()]
                     pys = [pt[1] for pt in phys_pts_xy.values()]
                     if pxs:
-                        if min(pxs) < 2 or min(pys) < 2 or max(pxs) > board.cols - 3 or max(pys) > board.rows - 3:
-                            base_cost += 35.0
+                        is_ic_m = strong_rail_strat and len(meta.part.pins) >= 6
+                        if min(pxs) < 2 or min(pys) < (3 if is_ic_m else 2) or max(pxs) > board.cols - 3 or max(pys) > board.rows - 3:
+                            base_cost += 160.0 if is_ic_m else 35.0
                         if len(comp_nets[comp_idx]) > 0 and (
                             min(pxs) == 0 or min(pys) == 0 or max(pxs) == board.cols - 1 or max(pys) == board.rows - 1
                         ):
-                            base_cost += 80.0
+                            base_cost += 360.0 if is_ic_m else 80.0
+                        if multi_ic_horiz_band and is_ic_m and min(pys) < 6:
+                            base_cost += 22.0 * (6 - min(pys))
                 if is_floating_comp and active_bbox is not None:
                     ax0, ay0, ax1, ay1 = active_bbox
                     for px, py in phys_pts_xy.values():
@@ -1395,7 +1936,8 @@ def place_components(
                                     for a in pin_coords.values()
                                     for b in tpts
                                 )
-                                cost += (80.0 * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
+                                prox_w_ov = 105.0 if strong_rail_strat else 80.0
+                                cost += (prox_w_ov * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
 
                     # Edge preference (small connectors may float to dist<=2; modules stay at dist==0)
                     if ep is not None and ep.preferred_edge != "any":
@@ -1408,10 +1950,10 @@ def place_components(
                         )
                         if ep.preferred_edge == "left":
                             d_edge = min(xs)
-                            c_pen = c_w * abs((sum(ys) / len(ys)) - edge_cy)
+                            c_pen = (8.0 if multi_ic_horiz_band else c_w) * abs((sum(ys) / len(ys)) - edge_cy)
                         elif ep.preferred_edge == "right":
                             d_edge = board.cols - 1 - max(xs)
-                            c_pen = c_w * abs((sum(ys) / len(ys)) - edge_cy)
+                            c_pen = (8.0 if multi_ic_horiz_band else c_w) * abs((sum(ys) / len(ys)) - edge_cy)
                         elif ep.preferred_edge == "top":
                             d_edge = min(ys)
                             c_pen = c_w * abs((sum(xs) / len(xs)) - edge_cx)
@@ -1433,12 +1975,15 @@ def place_components(
                             slots[nb] is not None for nb in comp_neighbors[comp_idx]
                         )
                         sp_w = (
-                            (12.0 if damp_edge_ic else (6.5 if spacious_large else 2.8))
+                            (28.0 if (strong_rail_strat and comp_idx in oriented_ic_indices) else (12.0 if damp_edge_ic else (6.5 if spacious_large else 2.8)))
                             if is_anc
                             else (0.5 if placed_pin_centroid is None else (0.6 if spacious_large else 0.0))
                         )
                         if sp_w > 0.0:
-                            cost += sp_w * (abs(ox - tx) + abs(oy - ty))
+                            if strong_rail_strat and comp_idx in oriented_ic_indices:
+                                cost += sp_w * (abs((ox + rdata.center_dx) - tx) + abs((oy + rdata.center_dy) - ty))
+                            else:
+                                cost += sp_w * (abs(ox - tx) + abs(oy - ty))
 
                     # Foreign-net pin 4-adjacency & split diagonal/ortho-2 channel breathing
                     adj_cnt = 0
@@ -1570,8 +2115,154 @@ def place_components(
                         for px, py in pin_coords.values():
                             if (px, py) in anchor_cheb2_guard:
                                 cost += 30.0
-                    if anchor_rot_hint is not None and comp_idx == primary_ic_idx and r_idx != (anchor_rot_hint % 4):
+                    if bare_only_multi_net_set and len(pin_coords) >= 4:
+                        my_p_set_e = set(pin_coords.values())
+                        for lp_b, (px_b, py_b) in pin_coords.items():
+                            if pin_net_idx.get((comp_idx, lp_b), -1) in bare_only_multi_net_set:
+                                flank_sr = sum(
+                                    1
+                                    for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                                    if (px_b + ddx, py_b + ddy) in my_p_set_e
+                                )
+                                if flank_sr >= 2:
+                                    cost += 120.0
+                    if (
+                        anchor_rot_hint is not None
+                        and (comp_idx == primary_ic_idx or (not dense_placement and comp_idx in dip_ic_set))
+                        and r_idx != (anchor_rot_hint % 4)
+                    ):
                         cost += 120.0
+                    # Generic DIP orientation/rail alignment, multi-IC orientation consistency & spine alignment
+                    if comp_idx in dip_rot_pen:
+                        cost += dip_rot_pen[comp_idx][r_idx]
+                    if comp_idx in ic_orient_peers:
+                        for peer_ic in ic_orient_peers[comp_idx]:
+                            peer_sl = slots[peer_ic]
+                            if peer_sl is not None and peer_sl.rot_idx != r_idx:
+                                cost += 900.0
+                    my_cx = ox + rdata.center_dx
+                    my_cy = oy + rdata.center_dy
+                    if comp_idx in ic_align_peers:
+                        ic_align_w = 75.0 if (not spacious_large and strong_rail_strat) else (0.0 if spacious_large else 14.0)
+                        if ic_align_w > 0.0:
+                            for peer_ic in ic_align_peers[comp_idx]:
+                                peer_sl = slots[peer_ic]
+                                if peer_sl is not None:
+                                    prd = metas[peer_ic].rot_data[peer_sl.var_idx][peer_sl.rot_idx]
+                                    p_cx = peer_sl.ox + prd.center_dx
+                                    p_cy = peer_sl.oy + prd.center_dy
+                                    cost += ic_align_w * (abs(my_cy - p_cy) if flow_axis == "x" else abs(my_cx - p_cx))
+                    # Generic monotonic signal flow ordering
+                    if comp_idx in ic_flow_targets:
+                        my_ax_t = my_cx if flow_axis == "x" else my_cy
+                        dev_ft = abs(my_ax_t - ic_flow_targets[comp_idx]) - 2.4
+                        if dev_ft > 0.0:
+                            cost += 28.0 * dev_ft
+                    if comp_idx in flow_pairs_by_comp:
+                        my_ax = my_cx if flow_axis == "x" else my_cy
+                        for u_fl, v_fl, fl_margin, fl_w in flow_pairs_by_comp[comp_idx]:
+                            other_fl = v_fl if u_fl == comp_idx else u_fl
+                            osl = slots[other_fl]
+                            if osl is None:
+                                continue
+                            ord_fl = metas[other_fl].rot_data[osl.var_idx][osl.rot_idx]
+                            o_ax = (osl.ox + ord_fl.center_dx) if flow_axis == "x" else (osl.oy + ord_fl.center_dy)
+                            if u_fl == comp_idx:
+                                viol = my_ax - (o_ax - fl_margin)
+                            else:
+                                viol = (o_ax + fl_margin) - my_ax
+                            if viol > 0.0:
+                                cost += fl_w * viol
+                    # Generic outer power/ground corridors & 2-pin passive orientation tidiness
+                    p_kind = passive_kind.get(comp_idx)
+                    if p_kind is not None:
+                        p_vals = list(pin_coords.values())
+                        is_horiz_p = (len(p_vals) == 2 and p_vals[0][1] == p_vals[1][1])
+                        is_vert_p = (len(p_vals) == 2 and p_vals[0][0] == p_vals[1][0])
+                        if p_kind == "decoupling":
+                            dec_info = decoupling_target.get(comp_idx)
+                            if dec_info is not None and flow_axis == "x" and strong_rail_strat:
+                                tgt_ic_i, tgt_pins_d = dec_info
+                                tgt_sl_d = slots[tgt_ic_i]
+                                if tgt_sl_d is not None:
+                                    trd_d = metas[tgt_ic_i].rot_data[tgt_sl_d.var_idx][tgt_sl_d.rot_idx]
+                                    tcy_d = tgt_sl_d.oy + trd_d.center_dy
+                                    tpts_d = [tgt_sl_d.pin_coords[tp] for tp in tgt_pins_d if tp in tgt_sl_d.pin_coords]
+                                    if tpts_d:
+                                        ty_pin = sum(p[1] for p in tpts_d) / len(tpts_d)
+                                        if abs(ty_pin - tcy_d) >= 0.8:
+                                            side_d = -1 if ty_pin < tcy_d else +1
+                                            inward = ((ty_pin + 1.4 * side_d) - my_cy) * side_d
+                                            if inward > 0.0:
+                                                cost += 34.0 * inward
+                                            if not is_vert_p:
+                                                cost += 8.0
+                                            pg_lp_d = passive_pg_pin.get(comp_idx)
+                                            if pg_lp_d is not None and pg_lp_d in pin_coords and is_vert_p:
+                                                other_lp_d = meta.logical_pins[1] if meta.logical_pins[0] == pg_lp_d else meta.logical_pins[0]
+                                                if other_lp_d in pin_coords:
+                                                    if (pin_coords[other_lp_d][1] - pin_coords[pg_lp_d][1]) * side_d > 0:
+                                                        cost -= 4.0
+                        elif p_kind == "bulk_pg" and flow_axis == "x":
+                            placed_dips = [ci_d for ci_d in dip_ic_indices if slots[ci_d] is not None]
+                            if placed_dips:
+                                d_xs = [xy[0] for ci_d in placed_dips for xy in slots[ci_d].pin_coords.values()]  # type: ignore[union-attr]
+                                d_ys = [xy[1] for ci_d in placed_dips for xy in slots[ci_d].pin_coords.values()]  # type: ignore[union-attr]
+                                dx0_d, dx1_d = min(d_xs), max(d_xs)
+                                dy0_d, dy1_d = min(d_ys), max(d_ys)
+                                if len(placed_dips) >= 2 and (dx0_d - 1.0 <= my_cx <= dx1_d + 1.0) and (dy0_d - 1.0 <= my_cy <= dy1_d + 1.0):
+                                    cost += 45.0
+                                rs_b = passive_rail_side.get(comp_idx, 0)
+                                if rs_b == -1 and my_cy > dy0_d - 1.0:
+                                    cost += 16.0 * (my_cy - (dy0_d - 1.0))
+                                elif rs_b == +1 and my_cy < dy1_d + 1.0:
+                                    cost += 16.0 * ((dy1_d + 1.0) - my_cy)
+                            if strong_rail_strat and decoupling_guard_targets:
+                                for tgt_ic_g, tgt_pins_g in decoupling_guard_targets:
+                                    tgt_sl_g = slots[tgt_ic_g]
+                                    if tgt_sl_g is None:
+                                        continue
+                                    tpts_g = [tgt_sl_g.pin_coords[tp] for tp in tgt_pins_g if tp in tgt_sl_g.pin_coords]
+                                    if tpts_g:
+                                        d_dg = min(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a in p_vals for b in tpts_g)
+                                        if d_dg <= 2:
+                                            cost += 85.0 * (3 - d_dg)
+                            rs_pe = passive_rail_side.get(comp_idx, 0)
+                            if strong_rail_strat and rs_pe in power_edge_by_side and power_edge_by_side[rs_pe]:
+                                pwr_dists = []
+                                for pe_i in power_edge_by_side[rs_pe]:
+                                    pe_sl = slots[pe_i]
+                                    if pe_sl is not None:
+                                        pe_rd = metas[pe_i].rot_data[pe_sl.var_idx][pe_sl.rot_idx]
+                                        pwr_dists.append(abs(my_cx - (pe_sl.ox + pe_rd.center_dx)) + abs(my_cy - (pe_sl.oy + pe_rd.center_dy)))
+                                if pwr_dists:
+                                    cost += 1.5 * min(pwr_dists)
+                        elif p_kind == "shunt_pg" and strong_rail_strat and not (in_port_set & large_mod_set):
+                            want_vert = (flow_axis == "x")
+                            if (want_vert and not is_vert_p) or ((not want_vert) and not is_horiz_p):
+                                cost += 5.5
+                            rs_s = passive_rail_side.get(comp_idx, 0)
+                            pg_lp_s = passive_pg_pin.get(comp_idx)
+                            if flow_axis == "x" and rs_s != 0 and pg_lp_s in pin_coords and is_vert_p:
+                                other_lp_s = meta.logical_pins[1] if meta.logical_pins[0] == pg_lp_s else meta.logical_pins[0]
+                                if other_lp_s in pin_coords and (pin_coords[pg_lp_s][1] - pin_coords[other_lp_s][1]) * rs_s > 0:
+                                    cost -= 2.5
+                        elif p_kind == "series_sig" and strong_rail_strat and not (in_port_set & large_mod_set):
+                            want_horiz = (flow_axis == "x")
+                            nb_pts_s: list[tuple[int, int]] = []
+                            for ni_s in comp_nets[comp_idx]:
+                                for m2_s, lp2_s in net_members_by_idx[ni_s]:
+                                    if m2_s != comp_idx and slots[m2_s] is not None and lp2_s in slots[m2_s].pin_coords:  # type: ignore[union-attr]
+                                        nb_pts_s.append(slots[m2_s].pin_coords[lp2_s])  # type: ignore[union-attr]
+                            if len(nb_pts_s) >= 2:
+                                nb_dx = max(p[0] for p in nb_pts_s) - min(p[0] for p in nb_pts_s)
+                                nb_dy = max(p[1] for p in nb_pts_s) - min(p[1] for p in nb_pts_s)
+                                if flow_axis == "x" and nb_dy >= nb_dx + 2:
+                                    want_horiz = False
+                                elif flow_axis == "y" and nb_dx >= nb_dy + 2:
+                                    want_horiz = True
+                            if (want_horiz and not is_horiz_p) or ((not want_horiz) and not is_vert_p):
+                                cost += 4.5
                     if order_jitter > 0.0:
                         cost += rng.random() * 0.5 * order_jitter
 
@@ -1608,6 +2299,10 @@ def place_components(
                     win_target = (0.5 * (ax0 + ax1), float(min(board.rows - 4, ay1 + 4)))
                     stride = 2
                     win_rad = 12
+                elif strong_rail_strat and comp_idx in oriented_ic_indices and comp_idx in spring_targets:
+                    win_target = spring_targets[comp_idx]
+                    stride = 2
+                    win_rad = 10
                 elif placed_pin_centroid is not None:
                     win_target = placed_pin_centroid
                     stride = 2
@@ -1761,6 +2456,16 @@ def place_components(
                 np.asarray(k_own, dtype=np.int32),
             )
 
+        small_sig_align_nets: list[list[tuple[int, str]]] = (
+            [
+                members
+                for n_idx, _, _, _, members in routable_nets
+                if netlist.nets[n_idx].net_class not in ("power", "ground") and 2 <= len(members) <= 3
+            ]
+            if (not spacious_large and len(metas) <= 18)
+            else []
+        )
+
         def _compute_energy(sl_list: Sequence[_PlacedSlot]) -> float:
             energy = 0.0
             net_bboxes: dict[int, tuple[int, int, int, int]] = {}
@@ -1808,6 +2513,31 @@ def place_components(
                                     energy -= 2.5 if d_ab == 1 else 1.5
                                     break
 
+            # 3.1b Small-signal pin row/col direct alignment bonus (small/medium boards only)
+            if small_sig_align_nets:
+                for members in small_sig_align_nets:
+                    n_m = len(members)
+                    for idx_a in range(n_m):
+                        ma, lpa = members[idx_a]
+                        pa = sl_list[ma].pin_coords.get(lpa)
+                        if pa is None:
+                            continue
+                        for idx_b in range(idx_a + 1, n_m):
+                            mb, lpb = members[idx_b]
+                            if ma == mb:
+                                continue
+                            pb = sl_list[mb].pin_coords.get(lpb)
+                            if pb is None:
+                                continue
+                            if pa[0] == pb[0]:
+                                d_ab = abs(pa[1] - pb[1])
+                                if 1 <= d_ab <= 5:
+                                    energy -= 1.5
+                            elif pa[1] == pb[1]:
+                                d_ab = abs(pa[0] - pb[0])
+                                if 1 <= d_ab <= 5:
+                                    energy -= 1.5
+
             # 3.2 Small-net bounding-box crossing proxy
             for a_i in range(len(small_net_indices)):
                 na = small_net_indices[a_i]
@@ -1845,9 +2575,35 @@ def place_components(
                             if c_net < 0 or o_net < 0 or o_net != c_net:
                                 energy += 65.0
                 if len(sl.pin_coords) <= 10:
+                    my_p_set_sa = set(sl.pin_coords.values()) if (bare_only_multi_net_set and len(sl.pin_coords) >= 4) else None
                     for lpin, (px, py) in sl.pin_coords.items():
                         my_n = pin_net_idx.get((sl.comp_idx, lpin), -1)
-                        if my_n in routable_net_idx_set:
+                        if my_n in bare_only_multi_net_set:
+                            if my_p_set_sa is not None:
+                                flank_sr = sum(
+                                    1
+                                    for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                                    if (px + ddx, py + ddy) in my_p_set_sa
+                                )
+                                if flank_sr >= 2:
+                                    energy += 120.0
+                            n_esc = _count_clean_pin_escapes(
+                                px,
+                                py,
+                                my_n,
+                                pin_net_list_sa,
+                                hole_occ_list_sa,
+                                board.cols,
+                                board.rows,
+                                sl.comp_idx,
+                                stop_at=2,
+                                require_empty_escape=True,
+                            )
+                            if n_esc == 0:
+                                energy += 260.0
+                            elif n_esc == 1 and len(sl.pin_coords) >= 4:
+                                energy += 55.0
+                        elif my_n in routable_net_idx_set:
                             if (
                                 _count_clean_pin_escapes(
                                     px,
@@ -1937,12 +2693,15 @@ def place_components(
                     pxs = [pt[0] for pt in sl.phys_pts_xy.values()]
                     pys = [pt[1] for pt in sl.phys_pts_xy.values()]
                     if pxs:
-                        if min(pxs) < 2 or min(pys) < 2 or max(pxs) > board.cols - 3 or max(pys) > board.rows - 3:
-                            energy += 35.0
+                        is_ic_m = strong_rail_strat and len(metas[sl.comp_idx].part.pins) >= 6
+                        if min(pxs) < 2 or min(pys) < (3 if is_ic_m else 2) or max(pxs) > board.cols - 3 or max(pys) > board.rows - 3:
+                            energy += 160.0 if is_ic_m else 35.0
                         if len(comp_nets[sl.comp_idx]) > 0 and (
                             min(pxs) == 0 or min(pys) == 0 or max(pxs) == board.cols - 1 or max(pys) == board.rows - 1
                         ):
-                            energy += 80.0
+                            energy += 360.0 if is_ic_m else 80.0
+                        if multi_ic_horiz_band and is_ic_m and min(pys) < 6:
+                            energy += 22.0 * (6 - min(pys))
 
             # 3.5 Proximity rules
             for src_idx, tgt_idx, tgt_pins, max_d, prio in prox_rules:
@@ -1955,7 +2714,8 @@ def place_components(
                 )
                 if tpts:
                     d = min(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a in src_pts for b in tpts)
-                    energy += (80.0 * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
+                    prox_w_ov_sa = 105.0 if strong_rail_strat else 80.0
+                    energy += (prox_w_ov_sa * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
 
             # 3.6 Edge preferences
             for m_idx, ep in edge_pref_by_idx.items():
@@ -2126,11 +2886,142 @@ def place_components(
                 if spacious_large:
                     if bbox_ratio < 0.52:
                         energy += 160.0 * (0.52 - bbox_ratio)
+                        if bbox_ratio < 0.42:
+                            energy += 550.0 * (0.42 - bbox_ratio)
                     elif bbox_ratio > 0.78:
                         energy += 15.0 * (bbox_ratio - 0.78)
                 else:
-                    comp_w = 45.0 if strategy_profile == "compact" else (50.0 if 10 <= len(metas) <= 18 else (38.0 if len(metas) <= 18 else 28.0))
+                    comp_w = (
+                        45.0
+                        if strategy_profile == "compact"
+                        else (
+                            24.0
+                            if multi_ic_horiz_band
+                            else (50.0 if 10 <= len(metas) <= 18 else (38.0 if len(metas) <= 18 else 28.0))
+                        )
+                    )
                     energy += comp_w * bbox_ratio
+
+            # 3.10 Generic directed signal flow, DIP/IC orientation consistency, spine alignment, power corridors & passive tidiness
+            if dip_rot_pen:
+                for ci_d, pens_r in dip_rot_pen.items():
+                    energy += pens_r[sl_list[ci_d].rot_idx]
+            if ic_orient_pairs:
+                for ua, ub in ic_orient_pairs:
+                    if sl_list[ua].rot_idx != sl_list[ub].rot_idx:
+                        energy += 900.0
+            if need_sa_centers:
+                comp_centers = [
+                    (
+                        sl.ox + metas[sl.comp_idx].rot_data[sl.var_idx][sl.rot_idx].center_dx,
+                        sl.oy + metas[sl.comp_idx].rot_data[sl.var_idx][sl.rot_idx].center_dy,
+                    )
+                    for sl in sl_list
+                ]
+                if ic_align_w_eff > 0.0:
+                    for ua, ub in ic_align_pairs:
+                        ca_x, ca_y = comp_centers[ua]
+                        cb_x, cb_y = comp_centers[ub]
+                        energy += ic_align_w_eff * (abs(ca_y - cb_y) if flow_axis == "x" else abs(ca_x - cb_x))
+                for u_fl, v_fl, fl_margin, fl_w in flow_ordered_pairs:
+                    u_ax = comp_centers[u_fl][0] if flow_axis == "x" else comp_centers[u_fl][1]
+                    v_ax = comp_centers[v_fl][0] if flow_axis == "x" else comp_centers[v_fl][1]
+                    viol = u_ax - (v_ax - fl_margin)
+                    if viol > 0.0:
+                        energy += fl_w * viol
+                if ic_flow_targets:
+                    for ci_ft, tgt_ax in ic_flow_targets.items():
+                        c_ax = comp_centers[ci_ft][0] if flow_axis == "x" else comp_centers[ci_ft][1]
+                        dev_ft = abs(c_ax - tgt_ax) - 2.4
+                        if dev_ft > 0.0:
+                            energy += 28.0 * dev_ft
+                if passive_kind:
+                    dip_bbox: tuple[int, int, int, int] | None = None
+                    if dip_ic_indices and flow_axis == "x":
+                        d_xs = [xy[0] for ci_d in dip_ic_indices for xy in sl_list[ci_d].pin_coords.values()]
+                        d_ys = [xy[1] for ci_d in dip_ic_indices for xy in sl_list[ci_d].pin_coords.values()]
+                        if d_xs:
+                            dip_bbox = (min(d_xs), min(d_ys), max(d_xs), max(d_ys))
+                    for ci_p, p_kind in passive_kind.items():
+                        sl_p = sl_list[ci_p]
+                        pcx, pcy = comp_centers[ci_p]
+                        p_vals = list(sl_p.pin_coords.values())
+                        is_horiz_p = (len(p_vals) == 2 and p_vals[0][1] == p_vals[1][1])
+                        is_vert_p = (len(p_vals) == 2 and p_vals[0][0] == p_vals[1][0])
+                        if p_kind == "decoupling":
+                            dec_info = decoupling_target.get(ci_p)
+                            if dec_info is not None and flow_axis == "x" and strong_rail_strat:
+                                tgt_ic_i, tgt_pins_d = dec_info
+                                tgt_sl_d = sl_list[tgt_ic_i]
+                                tcy_d = comp_centers[tgt_ic_i][1]
+                                tpts_d = [tgt_sl_d.pin_coords[tp] for tp in tgt_pins_d if tp in tgt_sl_d.pin_coords]
+                                if tpts_d:
+                                    ty_pin = sum(p[1] for p in tpts_d) / len(tpts_d)
+                                    if abs(ty_pin - tcy_d) >= 0.8:
+                                        side_d = -1 if ty_pin < tcy_d else +1
+                                        inward = ((ty_pin + 1.4 * side_d) - pcy) * side_d
+                                        if inward > 0.0:
+                                            energy += 34.0 * inward
+                                        if not is_vert_p:
+                                            energy += 8.0
+                                        pg_lp_d = passive_pg_pin.get(ci_p)
+                                        if pg_lp_d is not None and pg_lp_d in sl_p.pin_coords and is_vert_p:
+                                            lps_p = metas[ci_p].logical_pins
+                                            other_lp_d = lps_p[1] if lps_p[0] == pg_lp_d else lps_p[0]
+                                            if other_lp_d in sl_p.pin_coords:
+                                                if (sl_p.pin_coords[other_lp_d][1] - sl_p.pin_coords[pg_lp_d][1]) * side_d > 0:
+                                                    energy -= 4.0
+                        elif p_kind == "bulk_pg" and dip_bbox is not None:
+                            dx0_d, dy0_d, dx1_d, dy1_d = dip_bbox
+                            if len(dip_ic_indices) >= 2 and (dx0_d - 1.0 <= pcx <= dx1_d + 1.0) and (dy0_d - 1.0 <= pcy <= dy1_d + 1.0):
+                                energy += 45.0
+                            rs_b = passive_rail_side.get(ci_p, 0)
+                            if rs_b == -1 and pcy > dy0_d - 1.0:
+                                energy += 16.0 * (pcy - (dy0_d - 1.0))
+                            elif rs_b == +1 and pcy < dy1_d + 1.0:
+                                energy += 16.0 * ((dy1_d + 1.0) - pcy)
+                            if strong_rail_strat and decoupling_guard_targets:
+                                for tgt_ic_g, tgt_pins_g in decoupling_guard_targets:
+                                    tgt_sl_g = sl_list[tgt_ic_g]
+                                    tpts_g = [tgt_sl_g.pin_coords[tp] for tp in tgt_pins_g if tp in tgt_sl_g.pin_coords]
+                                    if tpts_g:
+                                        d_dg = min(abs(a[0] - b[0]) + abs(a[1] - b[1]) for a in p_vals for b in tpts_g)
+                                        if d_dg <= 2:
+                                            energy += 85.0 * (3 - d_dg)
+                            if strong_rail_strat and rs_b in power_edge_by_side and power_edge_by_side[rs_b]:
+                                pwr_dists = [
+                                    abs(pcx - comp_centers[pe_i][0]) + abs(pcy - comp_centers[pe_i][1])
+                                    for pe_i in power_edge_by_side[rs_b]
+                                ]
+                                if pwr_dists:
+                                    energy += 1.5 * min(pwr_dists)
+                        elif p_kind == "shunt_pg" and strong_rail_strat and not (in_port_set & large_mod_set):
+                            want_vert = (flow_axis == "x")
+                            if (want_vert and not is_vert_p) or ((not want_vert) and not is_horiz_p):
+                                energy += 5.5
+                            rs_s = passive_rail_side.get(ci_p, 0)
+                            pg_lp_s = passive_pg_pin.get(ci_p)
+                            if flow_axis == "x" and rs_s != 0 and pg_lp_s in sl_p.pin_coords and is_vert_p:
+                                lps_p = metas[ci_p].logical_pins
+                                other_lp_s = lps_p[1] if lps_p[0] == pg_lp_s else lps_p[0]
+                                if other_lp_s in sl_p.pin_coords and (sl_p.pin_coords[pg_lp_s][1] - sl_p.pin_coords[other_lp_s][1]) * rs_s > 0:
+                                    energy -= 2.5
+                        elif p_kind == "series_sig" and strong_rail_strat and not (in_port_set & large_mod_set):
+                            want_horiz = (flow_axis == "x")
+                            nb_pts_s: list[tuple[int, int]] = []
+                            for ni_s in comp_nets[ci_p]:
+                                for m2_s, lp2_s in net_members_by_idx[ni_s]:
+                                    if m2_s != ci_p and lp2_s in sl_list[m2_s].pin_coords:
+                                        nb_pts_s.append(sl_list[m2_s].pin_coords[lp2_s])
+                            if len(nb_pts_s) >= 2:
+                                nb_dx = max(p[0] for p in nb_pts_s) - min(p[0] for p in nb_pts_s)
+                                nb_dy = max(p[1] for p in nb_pts_s) - min(p[1] for p in nb_pts_s)
+                                if flow_axis == "x" and nb_dy >= nb_dx + 2:
+                                    want_horiz = False
+                                elif flow_axis == "y" and nb_dx >= nb_dy + 2:
+                                    want_horiz = True
+                            if (want_horiz and not is_horiz_p) or ((not want_horiz) and not is_vert_p):
+                                energy += 4.5
 
             return energy
 
@@ -2230,7 +3121,7 @@ def place_components(
             budget_dl = sa_start + sa_budget_sec
             sa_deadline = min(sa_deadline, budget_dl) if sa_deadline is not None else budget_dl
         sa_total_span = max(0.05, (sa_deadline - sa_start)) if sa_deadline is not None else 1.5
-        sa_loop_dl = None if sa_max_steps is not None else (sa_start + 0.84 * sa_total_span if sa_deadline is not None else None)
+        sa_loop_dl = (sa_start + 0.84 * sa_total_span) if sa_deadline is not None else None
 
         def _best_swap_for_slot(
             ci: int,
@@ -2258,6 +3149,18 @@ def place_components(
                         opt = sl_list[m2].pin_coords.get(lp2)
                         if opt is not None:
                             wl += w * min(abs(mp[0] - opt[0]) + abs(mp[1] - opt[1]) for mp in my_pts)
+                if bare_only_multi_net_set and len(pcoords) >= 4:
+                    my_p_set = set(pcoords.values())
+                    for lp_b, (px_b, py_b) in pcoords.items():
+                        ni_b = pin_net_idx.get((ci, lp_b), -1)
+                        if ni_b in bare_only_multi_net_set:
+                            # Prefer corner/end IC pins over interior pins flanked on both sides by foreign pins
+                            flank_same_row = sum(
+                                1 for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1))
+                                if (px_b + ddx, py_b + ddy) in my_p_set
+                            )
+                            if flank_same_row >= 2:
+                                wl += 150.0
                 if wl < best_wl:
                     best_wl = wl
                     best_s = s_idx
@@ -2563,11 +3466,11 @@ def place_components(
         cur_energy = _compute_energy(cur_slots)
 
         for _ in range(1 if sa_max_steps is not None else 2):
-            if sa_max_steps is None and sa_deadline is not None and time.monotonic() >= sa_deadline:
+            if sa_deadline is not None and time.monotonic() >= sa_deadline:
                 break
             improved = False
             for ci in movable_indices:
-                if sa_max_steps is None and sa_deadline is not None and time.monotonic() >= sa_deadline:
+                if sa_deadline is not None and time.monotonic() >= sa_deadline:
                     break
                 meta = metas[ci]
                 old_sl = cur_slots[ci]

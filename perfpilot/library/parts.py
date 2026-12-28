@@ -205,6 +205,52 @@ def _build_part_library() -> dict[str, PartDefinition]:
             compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
         ),
         PartDefinition(
+            part_def_id="ic_lm311",
+            name="LM311 Voltage Comparator",
+            part_family="opamp",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="EMIT", electrical_type="ground"),
+                LogicalPinDef(logical_pin="2", pin_name="IN+", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="IN-", electrical_type="input"),
+                LogicalPinDef(logical_pin="4", pin_name="VCC-", electrical_type="power"),
+                LogicalPinDef(logical_pin="5", pin_name="BAL", electrical_type="passive"),
+                LogicalPinDef(logical_pin="6", pin_name="STRB", electrical_type="passive"),
+                LogicalPinDef(logical_pin="7", pin_name="COL_OUT", electrical_type="output"),
+                LogicalPinDef(logical_pin="8", pin_name="VCC+", electrical_type="power"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=36.0),
+            compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
+        ),
+        PartDefinition(
+            part_def_id="ic_opa2140",
+            name="OPA2140 / TL082 Precision JFET Dual Op-Amp",
+            part_family="opamp",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="1OUT", electrical_type="output"),
+                LogicalPinDef(logical_pin="2", pin_name="1IN-", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="1IN+", electrical_type="input"),
+                LogicalPinDef(logical_pin="4", pin_name="VCC-", electrical_type="power"),
+                LogicalPinDef(logical_pin="5", pin_name="2IN+", electrical_type="input"),
+                LogicalPinDef(logical_pin="6", pin_name="2IN-", electrical_type="input"),
+                LogicalPinDef(logical_pin="7", pin_name="2OUT", electrical_type="output"),
+                LogicalPinDef(logical_pin="8", pin_name="VCC+", electrical_type="power"),
+            ],
+            is_polarized=True,
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="opamp_ab",
+                    shared_fixed_pins=["4", "8"],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2", "3"]),
+                        SubunitDef(unit_id="B", ordered_pins=["7", "6", "5"]),
+                    ],
+                )
+            ],
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=36.0),
+            compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
+        ),
+        PartDefinition(
             part_def_id="ic_lm324",
             name="LM324 Quad Operational Amplifier",
             part_family="opamp",

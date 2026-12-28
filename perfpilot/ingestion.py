@@ -6,6 +6,7 @@ import csv
 import datetime as dt
 import io
 import json
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ class IngestionResult:
     parts: dict[str, PartDefinition]
     footprints: dict[str, FootprintDef]
     warnings: list[str] = field(default_factory=list)
+    constraints: DesignConstraints | None = None
 
 
 @dataclass
@@ -53,7 +55,31 @@ def infer_net_class(net_name: str) -> NetClass:
     upper = net_name.upper()
     if any(tok in upper for tok in ("GND", "AGND", "DGND", "VSS", "VEE")):
         return "ground"
-    if any(tok in upper for tok in ("VCC", "VDD", "5V", "3V3", "3.3V", "12V", "VIN", "VOUT", "PWR")):
+    if any(tok in upper for tok in ("V_HOLD", "V_PEAK", "VIN_OUT", "HOLD", "PEAK", "FB")):
+        return "analog_sensitive"
+    if any(
+        tok in upper
+        for tok in (
+            "VCC",
+            "VDD",
+            "AVCC",
+            "AVDD",
+            "VPOS",
+            "VNEG",
+            "+10V",
+            "-10V",
+            "10V",
+            "15V",
+            "9V",
+            "5V",
+            "3V3",
+            "3.3V",
+            "12V",
+            "VIN",
+            "VOUT",
+            "PWR",
+        )
+    ):
         return "power"
     if any(tok in upper for tok in ("CLK", "SCL", "SDA", "SPI", "MOSI", "MISO", "SCK", "PWM", "SWDIO", "SWCLK")):
         return "high_freq"
@@ -150,8 +176,19 @@ def import_json_netlist(
         uncertain_items=uncertains,
         verification_checklist=checklist,
     )
+    constraints = (
+        DesignConstraints.model_validate(data["constraints"])
+        if data.get("constraints") is not None
+        else None
+    )
     parts, fps = resolve_libraries_for_netlist(netlist, parts_lib, footprints_lib)
-    return IngestionResult(netlist=netlist, parts=parts, footprints=fps, warnings=warnings)
+    return IngestionResult(
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        warnings=warnings,
+        constraints=constraints,
+    )
 
 
 def import_csv_netlist(
@@ -285,6 +322,46 @@ def _find_children(node: list[Any], tag: str) -> list[list[Any]]:
     return [item for item in node[1:] if isinstance(item, list) and item and item[0] == tag]
 
 
+_SMD_FOOTPRINT_RE = re.compile(
+    r"PACKAGE_(?:SO|DFN|QFP|QFN|CSP|BGA|SON|LCC)(?![A-Z0-9])"
+    r"|PACKAGE_TO_SOT_SMD"
+    r"|(?<![A-Z0-9])(?:SOIC|SOP|SSOP|TSSOP|HTSSOP|MSOP|VSSOP|QSOP|"
+    r"QFN|VQFN|WQFN|TQFN|QFP|LQFP|TQFP|PQFP|DFN|WSON|USON|BGA|WLCSP|CSP|SMD)(?:-?\d+)?(?![A-Z0-9])"
+    r"|(?<![A-Z0-9])(?:SOT(?:-?\d+)?(?![A-Z0-9]|_THT)|SO-\d+(?![A-Z0-9])|SC-?70(?![A-Z0-9]))"
+    r"|(?<![A-Z0-9])(?:[RC])?(?:0201|0402|0603|0805|1206|1210|2010|2512)(?![A-Z0-9])",
+    re.IGNORECASE,
+)
+
+_PART_MODEL_CANONICAL_TOKENS: dict[str, tuple[str, ...]] = {
+    "ic_ne5532": ("NE5532",),
+    "ic_lm311": ("LM311",),
+    "ic_opa2140": ("OPA2140",),
+    "ic_lm324": ("LM324",),
+    "ic_ne555": ("NE555",),
+}
+
+
+def _is_smd_footprint(footprint_name: str) -> bool:
+    """Return True if a source footprint string matches common surface-mount (SMD) markers."""
+    if not footprint_name:
+        return False
+    return _SMD_FOOTPRINT_RE.search(footprint_name) is not None
+
+
+def _detect_reused_part_alias(refdes: str, value: str, part_def_id: str) -> str | None:
+    """Return a confirmation message when a source IC value reuses another IC's pinout model."""
+    canonical_tokens = _PART_MODEL_CANONICAL_TOKENS.get(part_def_id)
+    if not canonical_tokens:
+        return None
+    upper_val = value.upper()
+    if any(tok in upper_val for tok in canonical_tokens):
+        return None
+    return (
+        f"Component {refdes} ({value}) reused shared pinout model {part_def_id!r} "
+        f"(canonical: {'/'.join(canonical_tokens)}); please manually confirm pinout and supply ratings"
+    )
+
+
 def _infer_part_and_footprint(
     refdes: str, value: str, kicad_fp: str
 ) -> tuple[str, str, str | None]:
@@ -295,6 +372,10 @@ def _infer_part_and_footprint(
 
     if "NE5532" in v:
         return "ic_ne5532", "dip_8_socket", None
+    if "LM311" in v:
+        return "ic_lm311", "dip_8_socket", None
+    if any(tok in v for tok in ("OPA2140", "TL082", "LM358", "OPA2134")):
+        return "ic_opa2140", "dip_8_socket", None
     if "NE555" in v:
         return "ic_ne555", "dip_8_socket", None
     if "STM32" in v or "BLUEPILL" in fp:
@@ -313,6 +394,8 @@ def _infer_part_and_footprint(
         if "LED" in v or "LED" in fp:
             return "led_generic", "led_5mm", None
         return "diode_1n4148", "axial_diode_do35", None
+    if r.startswith("RV") or "3296" in fp or "POTENTIOMETER" in fp:
+        return "trimmer_pot", "trimmer_3296", None
     if r.startswith("R"):
         if v in ("0", "0R", "0OHM", "0Ω"):
             return "res_zero_ohm_bridge", "axial_0.25w", None
@@ -339,8 +422,6 @@ def _infer_part_and_footprint(
         )
     if r.startswith("SW"):
         return "switch_tact", "tact_switch_6x6", None
-    if r.startswith("RV") or "3296" in fp:
-        return "trimmer_pot", "trimmer_3296", None
 
     return (
         "res_generic",
@@ -373,6 +454,7 @@ def import_kicad_netlist(
     f_ovr = footprint_overrides or {}
     components: list[ComponentInstance] = []
     uncertains: list[UncertainItem] = []
+    warnings: list[str] = []
 
     for comp_node in _find_children(comps_node, "comp"):
         ref_n = _find_child(comp_node, "ref")
@@ -399,12 +481,52 @@ def import_kicad_netlist(
                 )
             )
 
+        if refdes not in p_ovr:
+            alias_msg = _detect_reused_part_alias(refdes, value, part_def_id)
+            if alias_msg:
+                uncertains.append(
+                    UncertainItem(
+                        item_id=f"unc_part_alias_{refdes}",
+                        target_ref=refdes,
+                        message=alias_msg,
+                        resolved=False,
+                    )
+                )
+                warnings.append(alias_msg)
+
+        if (
+            kicad_fp
+            and _is_smd_footprint(kicad_fp)
+            and not _is_smd_footprint(footprint_id)
+            and refdes not in f_ovr
+        ):
+            smd_msg = (
+                f"Component {refdes} ({value}) has SMD source footprint {kicad_fp!r} "
+                f"mapped to through-hole/socket footprint {footprint_id!r}; "
+                "please confirm an SMD-to-THT adapter board or switch to a through-hole substitute"
+            )
+            uncertains.append(
+                UncertainItem(
+                    item_id=f"unc_smd_fp_{refdes}",
+                    target_ref=refdes,
+                    message=smd_msg,
+                    resolved=False,
+                )
+            )
+            warnings.append(smd_msg)
+
+        inferred_part_number: str | None = None
+        if value and value.upper() != "UNKNOWN" and part_def_id.startswith(("ic_", "reg_")):
+            inferred_part_number = value
+
         components.append(
             ComponentInstance(
                 refdes=refdes,
                 part_def_id=part_def_id,
                 footprint_id=footprint_id,
                 value=value,
+                part_number=inferred_part_number,
+                source_footprint=kicad_fp or None,
             )
         )
 
@@ -424,7 +546,6 @@ def import_kicad_netlist(
                 nodes.append({"refdes": str(r_n[1]), "logical_pin": str(p_n[1])})
         raw_nets.append({"net_id": net_name, "name": net_name, "nodes": nodes})
 
-    warnings: list[str] = []
     nets = _finalize_nets_and_nc(raw_nets, comp_map, warnings)
     netlist = CanonicalNetlist(
         source_type="kicad_net",
@@ -507,6 +628,11 @@ def build_project_document(
 ) -> ProjectDocument:
     """Wrap an IngestionResult and BoardSpec into a validated ProjectDocument."""
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    effective_constraints = (
+        constraints
+        if constraints is not None
+        else (ingestion.constraints if ingestion.constraints is not None else DesignConstraints())
+    )
     return ProjectDocument(
         schema_version=SCHEMA_VERSION,
         project_id=project_id or str(uuid.uuid4()),
@@ -518,5 +644,5 @@ def build_project_document(
         netlist=ingestion.netlist,
         parts=ingestion.parts,
         footprints=ingestion.footprints,
-        constraints=constraints or DesignConstraints(),
+        constraints=effective_constraints,
     )

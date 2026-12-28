@@ -336,6 +336,11 @@ def test_cat2_high_density_30x40_stress() -> None:
         f"unrouted={len(cand.routing.unrouted_nets)} score={cand.evaluation.overall_score}"
     )
 
+    assert len(cand.routing.unrouted_nets) <= 10, (
+        f"High-density routing capability regressed: {len(cand.routing.unrouted_nets)} unrouted nets (> 10)"
+    )
+    assert dt <= 18.0, f"High-density solver exceeded time budget guardrail: {dt:.3f}s (> 18.0s)"
+
 
 @pytest.mark.slow
 def test_cat7_random_50_circuits_stability(tmp_path: Path) -> None:
@@ -415,3 +420,4 @@ def test_cat7_random_50_circuits_stability(tmp_path: Path) -> None:
 
     assert crash_rate == 0.0
     assert recheck_mismatches == 0
+    assert success_rate >= 94.0, f"Random 50-circuit success_rate regressed: {success_rate:.1f}% (< 94.0%)"
