@@ -64,6 +64,8 @@ class _NetRoutePlan:
     ok_wires: list[list[int]] = field(default_factory=list)  # consecutive flat cells on bottom_insulated
     connected: bool = False
     disconnected_groups: list[list[int]] = field(default_factory=list)
+    _merged_bare_cache: list[_NetSegmentPlan] | None = field(default=None, repr=False, compare=False)
+    _soldered_cache: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -515,6 +517,7 @@ def run_pathfinder_routing(
 
     # PathFinder occupancy & history tables
     pad_users: list[dict[str, int]] = [{} for _ in range(n_cells)]  # cell -> {net_id: seg_ref_count}
+    bare_soldered_users: list[dict[str, int]] = [{} for _ in range(n_cells)]  # cell -> {net_id: soldered_cell_ref}
     hole_via_users: list[dict[str, int]] = [{} for _ in range(n_cells)]  # empty hole -> {net_id: jumper_endpoint_count}
     top_cell_users: list[int] = [0] * n_cells  # total top jumper segments touching cell
     top_cell_owners: list[dict[str, int]] = [{} for _ in range(n_cells)]  # cell -> {net_id: top_seg_count}
@@ -938,8 +941,161 @@ def run_pathfinder_routing(
             bus_rail_mask[nid] = mask_b
             bus_rail_info[nid] = ("v", tuple(chosen_cols))
 
+    def _step_dir(c_from: int, c_to: int) -> int:
+        dx = cell_x[c_to] - cell_x[c_from]
+        if dx == 1:
+            return 0
+        if dx == -1:
+            return 1
+        dy = cell_y[c_to] - cell_y[c_from]
+        return 2 if dy == 1 else 3
+
+    def _redecompose_bare_collinear(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
+        """Decompose Layer 0 bare copper graph into minimal-bend segments by pairing collinear edges first."""
+        bare_segs = [s for s in plan.segments if s.layer == 0 and len(s.cells) >= 2]
+        top_list: list[_NetSegmentPlan] = [s for s in plan.segments if s.layer == 1]
+        if not bare_segs:
+            return list(plan.segments)
+
+        other_ends: dict[int, int] = {}
+        for ts in top_list:
+            other_ends[ts.cells[0]] = other_ends.get(ts.cells[0], 0) + 1
+            other_ends[ts.cells[-1]] = other_ends.get(ts.cells[-1], 0) + 1
+        for okw in plan.ok_wires:
+            other_ends[okw[0]] = other_ends.get(okw[0], 0) + 1
+            other_ends[okw[-1]] = other_ends.get(okw[-1], 0) + 1
+
+        adj: dict[int, list[int]] = {}
+        edges_set: set[tuple[int, int]] = set()
+        for s in bare_segs:
+            cs = s.cells
+            for i in range(len(cs) - 1):
+                u, v = cs[i], cs[i + 1]
+                if u == v:
+                    continue
+                ek = (u, v) if u < v else (v, u)
+                if ek not in edges_set:
+                    edges_set.add(ek)
+                    adj.setdefault(u, []).append(v)
+                    adj.setdefault(v, []).append(u)
+        if not edges_set:
+            return list(plan.segments)
+
+        pair_map: dict[tuple[int, int], int] = {}
+        for v, nbs in adj.items():
+            deg = len(nbs)
+            if deg < 2 or v in single_pad_exempt:
+                continue
+            by_dir: dict[int, int] = {}
+            for nb in nbs:
+                by_dir[_step_dir(v, nb)] = nb
+            paired: set[int] = set()
+            for d_a, d_b in ((0, 1), (2, 3)):
+                if d_a in by_dir and d_b in by_dir:
+                    na, nb = by_dir[d_a], by_dir[d_b]
+                    pair_map[(v, na)] = nb
+                    pair_map[(v, nb)] = na
+                    paired.add(na)
+                    paired.add(nb)
+            rem_nbs = [nb for nb in nbs if nb not in paired]
+            if len(rem_nbs) == 2:
+                o_end = other_ends.get(v, 0)
+                tot_att_v = base_pin_att[v] + len(rem_nbs) + o_end
+                is_clean_deg2 = deg == 2 and o_end == 0
+                if is_clean_deg2 or tot_att_v >= crit_att:
+                    na, nb = rem_nbs[0], rem_nbs[1]
+                    pair_map[(v, na)] = nb
+                    pair_map[(v, nb)] = na
+
+        used_edges: set[tuple[int, int]] = set()
+        out_bare: list[_NetSegmentPlan] = []
+
+        def _trace_from(start_v: int, first_nb: int) -> None:
+            ek0 = (start_v, first_nb) if start_v < first_nb else (first_nb, start_v)
+            if ek0 in used_edges:
+                return
+            path = [start_v, first_nb]
+            used_edges.add(ek0)
+            prev_v, cur_v = start_v, first_nb
+            while True:
+                nxt = pair_map.get((cur_v, prev_v))
+                if nxt is None:
+                    break
+                ek = (cur_v, nxt) if cur_v < nxt else (nxt, cur_v)
+                if ek in used_edges:
+                    break
+                used_edges.add(ek)
+                path.append(nxt)
+                prev_v, cur_v = cur_v, nxt
+            out_bare.append(_NetSegmentPlan(layer=0, cells=path))
+
+        for v in sorted(adj):
+            for nb in sorted(adj[v]):
+                if (v, nb) not in pair_map:
+                    _trace_from(v, nb)
+        for u, v in sorted(edges_set):
+            if (u, v) not in used_edges:
+                _trace_from(u, v)
+
+        return [*out_bare, *top_list]
+
+    def _merge_bare_segments(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
+        cached = plan._merged_bare_cache
+        if cached is not None:
+            return cached
+        bare_cnt = 0
+        only_bare: _NetSegmentPlan | None = None
+        for s in plan.segments:
+            if s.layer == 0 and len(s.cells) >= 2:
+                bare_cnt += 1
+                only_bare = s
+                if bare_cnt > 1:
+                    break
+        if bare_cnt <= 1 and only_bare is not None:
+            # Fast path: single bare segment cannot merge with another bare segment unless it crosses a pin/via/tie
+            # Still verify no single_pad_exempt interior split is needed
+            if not single_pad_exempt or all(c not in single_pad_exempt for c in only_bare.cells[1:-1]):
+                res = list(plan.segments)
+                plan._merged_bare_cache = res
+                return res
+        res = _redecompose_bare_collinear(plan)
+        plan._merged_bare_cache = res
+        return res
+
+    def _plan_bare_soldered_cells(plan: _NetRoutePlan) -> tuple[int, ...]:
+        """Return cells on `plan`'s Layer 0 bare traces that are soldered (pins, endpoints, T/cross junctions)."""
+        cached = plan._soldered_cache
+        if cached is not None:
+            return cached
+        merged = _merge_bare_segments(plan)
+        touch_cnt: dict[int, int] = {}
+        soldered: set[int] = set()
+        for s in merged:
+            if s.layer != 0 or not s.cells:
+                continue
+            soldered.add(s.cells[0])
+            soldered.add(s.cells[-1])
+            seen_s = set(s.cells)
+            for c in seen_s:
+                touch_cnt[c] = touch_cnt.get(c, 0) + 1
+                if c in pin_holes:
+                    soldered.add(c)
+        for c, cnt in touch_cnt.items():
+            if cnt >= 2:
+                soldered.add(c)
+        res = tuple(soldered)
+        plan._soldered_cache = res
+        return res
+
     def _apply_plan(plan: _NetRoutePlan, delta: int) -> None:
         nid = plan.net_id
+        for c in _plan_bare_soldered_cells(plan):
+            sd = bare_soldered_users[c]
+            snv = sd.get(nid, 0) + delta
+            if snv <= 0:
+                sd.pop(nid, None)
+            else:
+                sd[nid] = snv
         for seg in plan.segments:
             if seg.layer == 0:
                 for c in seg.cells:
@@ -988,11 +1144,58 @@ def run_pathfinder_routing(
             cnt += 1
         return cnt
 
-    def _cell_bridge_risk_count(cell: int, nid: str) -> int:
-        """Count distinct DRC-aligned routing_solder_bridge_risk neighbors for bare cell `cell` on `nid`."""
+    def _cell_soldered_bridge_risk(cell: int, nid: str) -> int:
+        """Count distinct foreign nets with a SOLDERED cell 4-adjacent to `cell` (Condition 1 when `cell` is soldered)."""
         exempt_here = single_pad_exempt.get(cell)
         sc_nb = same_comp_nb[cell]
         risk = 0
+        for nc in cell_neighbors[cell]:
+            if sc_nb and nc in sc_nb:
+                continue
+            fnets = pin_nets_at[nc]
+            snets = bare_soldered_users[nc]
+            if not fnets and not snets:
+                continue
+            exempt_nb = single_pad_exempt.get(nc)
+            if not snets:
+                for other in fnets:
+                    if other == nid:
+                        continue
+                    if (exempt_here and nid in exempt_here and other in exempt_here) or (
+                        exempt_nb and nid in exempt_nb and other in exempt_nb
+                    ):
+                        continue
+                    risk += 1
+            elif not fnets:
+                for other in snets:
+                    if other == nid:
+                        continue
+                    if (exempt_here and nid in exempt_here and other in exempt_here) or (
+                        exempt_nb and nid in exempt_nb and other in exempt_nb
+                    ):
+                        continue
+                    risk += 1
+            else:
+                seen_other: set[str] = set()
+                for other in fnets:
+                    if other != nid:
+                        seen_other.add(other)
+                for other in snets:
+                    if other != nid:
+                        seen_other.add(other)
+                for other in seen_other:
+                    if (exempt_here and nid in exempt_here and other in exempt_here) or (
+                        exempt_nb and nid in exempt_nb and other in exempt_nb
+                    ):
+                        continue
+                    risk += 1
+        return risk
+
+    def _cell_foreign_adj_exposures(cell: int, nid: str) -> tuple[tuple[str, int], ...]:
+        """Return non-exempt (other_nid, nc) 4-adjacent foreign exposures (pins or bare traces) around `cell`."""
+        exempt_here = single_pad_exempt.get(cell)
+        sc_nb = same_comp_nb[cell]
+        out: list[tuple[str, int]] = []
         for nc in cell_neighbors[cell]:
             if sc_nb and nc in sc_nb:
                 continue
@@ -1009,7 +1212,7 @@ def run_pathfinder_routing(
                         exempt_nb and nid in exempt_nb and other in exempt_nb
                     ):
                         continue
-                    risk += 1
+                    out.append((other, nc))
             elif not fnets:
                 for other in unets:
                     if other == nid:
@@ -1018,7 +1221,7 @@ def run_pathfinder_routing(
                         exempt_nb and nid in exempt_nb and other in exempt_nb
                     ):
                         continue
-                    risk += 1
+                    out.append((other, nc))
             else:
                 seen_other: set[str] = set()
                 for other in fnets:
@@ -1032,23 +1235,73 @@ def run_pathfinder_routing(
                         exempt_nb and nid in exempt_nb and other in exempt_nb
                     ):
                         continue
-                    risk += 1
-        return risk
+                    out.append((other, nc))
+        return tuple(out)
+
+    def _pairs_form_run3(pair_list: Sequence[tuple[int, int]]) -> set[tuple[int, int]]:
+        """Return all (a, b) pairs belonging to a >=3 contiguous 4-adjacent run (Condition 3)."""
+        n_p = len(pair_list)
+        if n_p < 3:
+            return set()
+        visited = [False] * n_p
+        hit: set[tuple[int, int]] = set()
+        for i in range(n_p):
+            if visited[i]:
+                continue
+            comp = [i]
+            visited[i] = True
+            head = 0
+            while head < len(comp):
+                cur = comp[head]
+                head += 1
+                a1, b1 = pair_list[cur]
+                a1x, a1y = cell_x[a1], cell_y[a1]
+                b1x, b1y = cell_x[b1], cell_y[b1]
+                for j in range(n_p):
+                    if visited[j]:
+                        continue
+                    a2, b2 = pair_list[j]
+                    dax = abs(a1x - cell_x[a2])
+                    day = abs(a1y - cell_y[a2])
+                    dbx = abs(b1x - cell_x[b2])
+                    dby = abs(b1y - cell_y[b2])
+                    if max(dax, day) <= 1 and max(dbx, dby) <= 1 and (dax + day + dbx + dby) <= 2:
+                        visited[j] = True
+                        comp.append(j)
+            if len(comp) >= 3:
+                for idx_c in comp:
+                    hit.add(pair_list[idx_c])
+        return hit
 
     def _adjacent_bridge_penalty(cell: int, nid: str, base_pen: float) -> float:
         if base_pen <= 0.0:
             return 0.0
-        return base_pen * _cell_bridge_risk_count(cell, nid)
+        return base_pen * _cell_soldered_bridge_risk(cell, nid)
 
-    def _net_bridge_risk_pairs(nid: str, plan: _NetRoutePlan) -> int:
-        """Exact count of DRC routing_solder_bridge_risk pairs touching `plan`'s Layer 0 bare cells."""
+    def _net_bridge_risk_details(nid: str, plan: _NetRoutePlan) -> tuple[int, set[int]]:
+        """Exact DRC-aligned routing_solder_bridge_risk count and involved cells on `nid`'s Layer 0 bare traces."""
+        merged = _merge_bare_segments(plan)
         bare_cells: set[int] = set()
-        for s in plan.segments:
-            if s.layer == 0:
-                bare_cells.update(s.cells)
+        touch_cnt: dict[int, int] = {}
+        my_soldered: set[int] = set()
+        for s in merged:
+            if s.layer != 0 or not s.cells:
+                continue
+            my_soldered.add(s.cells[0])
+            my_soldered.add(s.cells[-1])
+            seen_s = set(s.cells)
+            bare_cells.update(seen_s)
+            for c in seen_s:
+                touch_cnt[c] = touch_cnt.get(c, 0) + 1
+                if c in pin_holes:
+                    my_soldered.add(c)
         if not bare_cells:
-            return 0
-        pairs: set[tuple[str, int, int]] = set()
+            return 0, set()
+        for c, cnt in touch_cnt.items():
+            if cnt >= 2:
+                my_soldered.add(c)
+
+        cand_by_other: dict[str, set[tuple[int, int]]] = {}
         for c in bare_cells:
             exempt_here = single_pad_exempt.get(c)
             sc_nb = same_comp_nb[c]
@@ -1060,7 +1313,6 @@ def run_pathfinder_routing(
                 if not fnets and not unets:
                     continue
                 exempt_nb = single_pad_exempt.get(nc)
-                lo, hi = (c, nc) if c < nc else (nc, c)
                 for other in fnets:
                     if other == nid:
                         continue
@@ -1068,7 +1320,7 @@ def run_pathfinder_routing(
                         exempt_nb and nid in exempt_nb and other in exempt_nb
                     ):
                         continue
-                    pairs.add((other, lo, hi))
+                    cand_by_other.setdefault(other, set()).add((c, nc))
                 for other in unets:
                     if other == nid:
                         continue
@@ -1076,8 +1328,29 @@ def run_pathfinder_routing(
                         exempt_nb and nid in exempt_nb and other in exempt_nb
                     ):
                         continue
-                    pairs.add((other, lo, hi))
-        return len(pairs)
+                    cand_by_other.setdefault(other, set()).add((c, nc))
+
+        risk_pairs: set[tuple[str, int, int]] = set()
+        risk_cells: set[int] = set()
+        for other, pairs_set in cand_by_other.items():
+            pair_list = list(pairs_set)
+            # Condition 1: both cells are soldered
+            for c, nc in pair_list:
+                if c in my_soldered and (nc in pin_holes or other in bare_soldered_users[nc]):
+                    lo, hi = (c, nc) if c < nc else (nc, c)
+                    risk_pairs.add((other, lo, hi))
+                    risk_cells.add(c)
+            # Condition 3: >= 3 contiguous 4-adjacent pairs along bare conductors
+            if len(pair_list) >= 3:
+                for c, nc in _pairs_form_run3(pair_list):
+                    lo, hi = (c, nc) if c < nc else (nc, c)
+                    risk_pairs.add((other, lo, hi))
+                    risk_cells.add(c)
+        return len(risk_pairs), risk_cells
+
+    def _net_bridge_risk_pairs(nid: str, plan: _NetRoutePlan) -> int:
+        """Exact count of DRC routing_solder_bridge_risk pairs touching `plan`'s Layer 0 bare cells."""
+        return _net_bridge_risk_details(nid, plan)[0]
 
     pin_density = len(pin_holes) / max(1, n_cells)
     dense_board = (
@@ -1110,6 +1383,7 @@ def run_pathfinder_routing(
     top_base_via = 7.0 if strategy_profile == "easy_solder" else 5.8
     top_step_cost = 1.48
     adj_risk_weight = 20.0 if strategy_profile == "easy_solder" else 15.0
+    unsoldered_spacing_pen = 1.1 if strategy_profile == "easy_solder" else 0.85
     crit_att_penalty = 8.0 if strategy_profile == "easy_solder" else 5.5
 
     def _att_penalty(resulting_att: int, pres_fac_val: float) -> float:
@@ -1119,15 +1393,6 @@ def run_pathfinder_routing(
         if resulting_att > max_att:
             pen += pres_fac_val * 4.0 * (resulting_att - max_att)
         return pen
-
-    def _step_dir(c_from: int, c_to: int) -> int:
-        dx = cell_x[c_to] - cell_x[c_from]
-        if dx == 1:
-            return 0
-        if dx == -1:
-            return 1
-        dy = cell_y[c_to] - cell_y[c_from]
-        return 2 if dy == 1 else 3
 
     def _record_bare_end_dirs(
         cells: Sequence[int],
@@ -1161,6 +1426,7 @@ def run_pathfinder_routing(
         local_att: Mapping[int, int],
         local_top_cells: set[int],
         risk_cache: list[int],
+        adj_exp_cache: list[tuple[tuple[str, int], ...] | None],
         *,
         strict: bool,
         hard_zero_bridge_risk: bool,
@@ -1203,12 +1469,98 @@ def run_pathfinder_routing(
             tx0 = ty0 = 0
             t_coords = [(cell_x[c], cell_y[c]) for c in target_grp]
 
-        def _get_risk(c: int) -> int:
+        def _get_sol_risk(c: int) -> int:
             v = risk_cache[c]
             if v == -1:
-                v = _cell_bridge_risk_count(c, nid)
+                v = _cell_soldered_bridge_risk(c, nid)
                 risk_cache[c] = v
             return v
+
+        def _get_adj(c: int) -> tuple[tuple[str, int], ...]:
+            v = adj_exp_cache[c]
+            if v is None:
+                v = _cell_foreign_adj_exposures(c, nid)
+                adj_exp_cache[c] = v
+            return v
+
+        def _triggers_run3(nc: int, cur_state: int, adj_nc: tuple[tuple[str, int], ...]) -> int:
+            # Fast O(1) early-exit: check if cur_state or any immediate 4-neighbor in bare_cells_in_tree
+            # shares any foreign net with adj_nc before allocating collections.
+            has_adj_cont = False
+            if cur_state != -1 and cur_state < n_cells:
+                adj_cur = _get_adj(cur_state)
+                if adj_cur:
+                    for o1, _ in adj_nc:
+                        for o2, _ in adj_cur:
+                            if o1 == o2:
+                                has_adj_cont = True
+                                break
+                        if has_adj_cont:
+                            break
+            if not has_adj_cont and bare_cells_in_tree:
+                for nb_t in cell_neighbors[nc]:
+                    if nb_t in bare_cells_in_tree:
+                        adj_t = _get_adj(nb_t)
+                        if adj_t:
+                            for o1, _ in adj_nc:
+                                for o2, _ in adj_t:
+                                    if o1 == o2:
+                                        has_adj_cont = True
+                                        break
+                                if has_adj_cont:
+                                    break
+                    if has_adj_cont:
+                        break
+            if not has_adj_cont:
+                return 0
+
+            new_by_net: dict[str, list[tuple[int, int]]] = {}
+            for other, nb_c in adj_nc:
+                new_by_net.setdefault(other, []).append((nc, nb_c))
+            local_cells: list[int] = []
+            seen_lc: set[int] = {nc}
+            st_p = cur_state
+            steps_back = 0
+            while st_p != -1 and st_p < n_cells and steps_back < 5:
+                if st_p not in seen_lc:
+                    seen_lc.add(st_p)
+                    local_cells.append(st_p)
+                st_p = par_arr[st_p]
+                steps_back += 1
+            if bare_cells_in_tree and not dense_board:
+                nx0, ny0 = cell_x[nc], cell_y[nc]
+                for dx_o, dy_o in (
+                    (1, 0), (-1, 0), (0, 1), (0, -1),
+                    (2, 0), (-2, 0), (0, 2), (0, -2),
+                    (1, 1), (1, -1), (-1, 1), (-1, -1),
+                ):
+                    tx_o, ty_o = nx0 + dx_o, ny0 + dy_o
+                    if 0 <= tx_o < cols and 0 <= ty_o < rows:
+                        tc_b = ty_o * cols + tx_o
+                        if tc_b in bare_cells_in_tree and tc_b not in seen_lc:
+                            seen_lc.add(tc_b)
+                            local_cells.append(tc_b)
+            elif bare_cells_in_tree:
+                for nb_t in cell_neighbors[nc]:
+                    if nb_t in bare_cells_in_tree and nb_t not in seen_lc:
+                        seen_lc.add(nb_t)
+                        local_cells.append(nb_t)
+            hits = 0
+            for other, seed_pairs in new_by_net.items():
+                pairs_for_other: list[tuple[int, int]] = list(seed_pairs)
+                seen_p: set[tuple[int, int]] = set(seed_pairs)
+                for lc in local_cells:
+                    for o2, nb2 in _get_adj(lc):
+                        if o2 == other:
+                            pk = (lc, nb2)
+                            if pk not in seen_p:
+                                seen_p.add(pk)
+                                pairs_for_other.append(pk)
+                if len(pairs_for_other) >= 3:
+                    run3_set = _pairs_form_run3(pairs_for_other)
+                    if any(sp in run3_set for sp in seed_pairs):
+                        hits += 1
+            return hits
 
         def _bare_seg_bends(st: int) -> int:
             d0 = pdir_arr[st]
@@ -1286,8 +1638,8 @@ def run_pathfinder_routing(
             if strict and src_att > max_att:
                 continue
             src_risk_pen = 0.0
-            if tc not in bare_cells_in_tree:
-                src_risk = _get_risk(tc)
+            if (tc not in bare_cells_in_tree) or (not can_merge_src):
+                src_risk = _get_sol_risk(tc)
                 if hard_zero_bridge_risk and src_risk > 0:
                     continue
                 src_risk_pen = adj_w * src_risk + (hist_bridge[tc] if use_bridge_hist else 0.0)
@@ -1355,10 +1707,19 @@ def run_pathfinder_routing(
                             continue
                         att_soft = _att_penalty(tot_att, pres_fac)
 
-                    nc_risk = _get_risk(nc)
+                    adj_nc = _get_adj(nc)
+                    nc_is_soldered = (nc in target_set0) or (nc in pin_holes)
+                    nc_sol_risk = _get_sol_risk(nc) if nc_is_soldered else 0
+                    nc_run3 = _triggers_run3(nc, state, adj_nc) if adj_nc else 0
+                    nc_risk = nc_sol_risk + nc_run3
                     if hard_zero_bridge_risk and nc_risk > 0:
                         continue
-                    adj_pen = adj_w * nc_risk + (hist_bridge[nc] if use_bridge_hist else 0.0)
+                    courtesy_pen = (
+                        unsoldered_spacing_pen * len(adj_nc)
+                        if (adj_nc and nc_risk == 0 and not nc_is_soldered)
+                        else 0.0
+                    )
+                    adj_pen = adj_w * nc_risk + courtesy_pen + (hist_bridge[nc] if use_bridge_hist else 0.0)
                     # General pin-escape courtesy cost: avoid choking escape pads of constrained foreign pins
                     choke_pen = 0.0
                     ch_items = escape_choke_at[nc]
@@ -1437,7 +1798,10 @@ def run_pathfinder_routing(
                     added_att = 1 + (1 if (par_arr[state] != -1 and par_arr[state] < n_cells) else 0)
                     tot_att = base_pin_att[cell] + extra_att_count[cell] + local_att.get(cell, 0) + added_att
                     top_occ = top_cell_users[cell] + (1 if cell in local_top_cells else 0)
-                    if not (strict and (hole_occ_cnt > 0 or tot_att > max_att or top_occ >= max_top_stack)):
+                    up_risk = _get_sol_risk(cell)
+                    if hard_zero_bridge_risk and up_risk > 0:
+                        pass
+                    elif not (strict and (hole_occ_cnt > 0 or tot_att > max_att or top_occ >= max_top_stack)):
                         over_hole = max(0, hole_occ_cnt) + (1 if tot_att > max_att else 0)
                         over_top = max(0, top_occ + 1 - max_top_stack)
                         pres_v = 1.0 + pres_fac * (over_hole + over_top)
@@ -1447,8 +1811,10 @@ def run_pathfinder_routing(
                             via_base = top_base_via * 1.45
                         else:
                             via_base = top_base_via
-                        via_c = (via_base + hist_hole[cell] + hist_top[cell]) * pres_v + (
-                            crit_att_penalty if tot_att >= crit_att else 0.0
+                        via_c = (
+                            (via_base + hist_hole[cell] + hist_top[cell]) * pres_v
+                            + adj_w * up_risk
+                            + (crit_att_penalty if tot_att >= crit_att else 0.0)
                         )
                         st_up = n_cells + cell
                         ng = cur_g + via_c
@@ -1512,7 +1878,7 @@ def run_pathfinder_routing(
                     hole_occ_cnt = sum(hole_via_users[cell].values()) if hole_via_users[cell] else 0
                     added_att = 1 if cell in target_set0 else 2
                     tot_att = base_pin_att[cell] + extra_att_count[cell] + local_att.get(cell, 0) + added_att
-                    down_risk = 0 if cell in target_set0 else _get_risk(cell)
+                    down_risk = _get_sol_risk(cell)
                     if hard_zero_bridge_risk and down_risk > 0:
                         continue
                     if not (strict and (foreign > 0 or hole_occ_cnt > 0 or tot_att > max_att)):
@@ -1572,13 +1938,14 @@ def run_pathfinder_routing(
         pad_ok = static_pad_ok[nid]
         adj_w = adj_risk_override if adj_risk_override is not None else adj_risk_weight
         risk_cache = [-1] * n_cells
+        adj_exp_cache: list[tuple[tuple[str, int], ...] | None] = [None] * n_cells
         has_bus_rail = nid in bus_rail_mask
         h_w = 1.0 if (n_cells <= 450 or prefer_straight_bare) else (1.05 if hard_zero_bridge_risk else 1.25)
 
         def _get_r(c: int) -> int:
             v = risk_cache[c]
             if v == -1:
-                v = _cell_bridge_risk_count(c, nid)
+                v = _cell_soldered_bridge_risk(c, nid)
                 risk_cache[c] = v
             return v
 
@@ -1591,9 +1958,12 @@ def run_pathfinder_routing(
                     if not pad_ok[c] or _get_r(c) > 0:
                         continue
                     for nc in cell_neighbors[c]:
-                        if pad_ok[nc] and _pad_has_foreign_usage(nc, nid) == 0 and _get_r(nc) == 0:
-                            can_touch = True
-                            break
+                        if not pad_ok[nc] or _pad_has_foreign_usage(nc, nid) > 0:
+                            continue
+                        if nc in pin_holes and _get_r(nc) > 0:
+                            continue
+                        can_touch = True
+                        break
                     if can_touch:
                         break
                 if not can_touch:
@@ -1692,6 +2062,7 @@ def run_pathfinder_routing(
                 local_att,
                 local_top_cells,
                 risk_cache,
+                adj_exp_cache,
                 strict=strict,
                 hard_zero_bridge_risk=hard_zero_bridge_risk,
                 adj_w=adj_w,
@@ -1789,17 +2160,15 @@ def run_pathfinder_routing(
 
             bridge_conflicted_nids: set[str] = set()
             if it <= max_bridge_neg_it and (phase1_bridge_deadline is None or time.monotonic() < phase1_bridge_deadline):
-                for c in range(n_cells):
-                    users = pad_users[c]
-                    if not users:
+                for net in routable_nets:
+                    u_nid = net.net_id
+                    if not plans[u_nid].connected:
                         continue
-                    cell_hit = False
-                    for u_nid in users:
-                        if _cell_bridge_risk_count(c, u_nid) > 0:
-                            bridge_conflicted_nids.add(u_nid)
-                            cell_hit = True
-                    if cell_hit:
-                        hist_bridge[c] += 1.4
+                    r_cnt, r_cells = _net_bridge_risk_details(u_nid, plans[u_nid])
+                    if r_cnt > 0:
+                        bridge_conflicted_nids.add(u_nid)
+                        for rc in r_cells:
+                            hist_bridge[rc] += 1.4
 
             conflicted_nids = hard_conflicted_nids | bridge_conflicted_nids
             if not conflicted_nids:
@@ -2075,11 +2444,12 @@ def run_pathfinder_routing(
         allow_ok = craft.allow_bottom_insulated_wire and not (rule and rule.forbid_bottom_ok_wire)
         max_len_budget = rule.max_length_grids if (rule and rule.max_length_grids) else None
         risk_cache = [-1] * n_cells
+        adj_exp_cache_h: list[tuple[tuple[str, int], ...] | None] = [None] * n_cells
 
         def _get_r(c: int) -> int:
             v = risk_cache[c]
             if v == -1:
-                v = _cell_bridge_risk_count(c, nid)
+                v = _cell_soldered_bridge_risk(c, nid)
                 risk_cache[c] = v
             return v
 
@@ -2093,9 +2463,12 @@ def run_pathfinder_routing(
                 if not pad_ok[c] or _get_r(c) > 0:
                     continue
                 for nc in cell_neighbors[c]:
-                    if pad_ok[nc] and _pad_has_foreign_usage(nc, nid) == 0 and _get_r(nc) == 0:
-                        can_exit = True
-                        break
+                    if not pad_ok[nc] or _pad_has_foreign_usage(nc, nid) > 0:
+                        continue
+                    if nc in pin_holes and _get_r(nc) > 0:
+                        continue
+                    can_exit = True
+                    break
                 if can_exit:
                     break
             if can_exit:
@@ -2148,6 +2521,7 @@ def run_pathfinder_routing(
                         local_att,
                         local_top_cells,
                         risk_cache,
+                        adj_exp_cache_h,
                         strict=True,
                         hard_zero_bridge_risk=True,
                         adj_w=adj_risk_weight,
@@ -2331,18 +2705,8 @@ def run_pathfinder_routing(
 
     # === Phase 4.5: Controlled Bridge-Risk Cleanup (intruder-first 2-layer retry -> minimal OK-wire fallback) ===
     def _non_pin_intrusion_count(nid: str, plan: _NetRoutePlan) -> int:
-        cnt = 0
-        seen_c: set[int] = set()
-        for s in plan.segments:
-            if s.layer != 0:
-                continue
-            for c in s.cells:
-                if c in seen_c or c in pin_holes:
-                    continue
-                seen_c.add(c)
-                if _cell_bridge_risk_count(c, nid) > 0:
-                    cnt += 1
-        return cnt
+        _r_cnt, r_cells = _net_bridge_risk_details(nid, plan)
+        return sum(1 for c in r_cells if c not in pin_holes)
 
     # Run passes 0..1 even on tight deadlines for clean non-dense boards; strictly enforce deadline
     # on dense boards, and skip cosmetic/bridge polish altogether when a dense board already has unrouted nets.
@@ -2803,106 +3167,6 @@ def run_pathfinder_routing(
             break
 
     # === Phase 4.7: Bare Trace Straightening & Local Z/U Corner Collapse ===
-    def _redecompose_bare_collinear(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
-        """Decompose Layer 0 bare copper graph into minimal-bend segments by pairing collinear edges first."""
-        bare_segs = [s for s in plan.segments if s.layer == 0 and len(s.cells) >= 2]
-        top_list: list[_NetSegmentPlan] = [s for s in plan.segments if s.layer == 1]
-        if not bare_segs:
-            return list(plan.segments)
-
-        other_ends: dict[int, int] = {}
-        for ts in top_list:
-            other_ends[ts.cells[0]] = other_ends.get(ts.cells[0], 0) + 1
-            other_ends[ts.cells[-1]] = other_ends.get(ts.cells[-1], 0) + 1
-        for okw in plan.ok_wires:
-            other_ends[okw[0]] = other_ends.get(okw[0], 0) + 1
-            other_ends[okw[-1]] = other_ends.get(okw[-1], 0) + 1
-
-        # Build undirected unit-edge adjacency on the net's Layer 0 copper cells
-        adj: dict[int, list[int]] = {}
-        edges_set: set[tuple[int, int]] = set()
-        for s in bare_segs:
-            cs = s.cells
-            for i in range(len(cs) - 1):
-                u, v = cs[i], cs[i + 1]
-                if u == v:
-                    continue
-                ek = (u, v) if u < v else (v, u)
-                if ek not in edges_set:
-                    edges_set.add(ek)
-                    adj.setdefault(u, []).append(v)
-                    adj.setdefault(v, []).append(u)
-        if not edges_set:
-            return list(plan.segments)
-
-        # At each vertex, pair opposite collinear edges (0-deg straight through) first;
-        # only pair 90-deg corners at degree-2 clean pads or when needed to prevent critical attachments.
-        pair_map: dict[tuple[int, int], int] = {}  # (v, nb_in) -> nb_out
-        for v, nbs in adj.items():
-            deg = len(nbs)
-            if deg < 2 or v in single_pad_exempt:
-                continue
-            by_dir: dict[int, int] = {}
-            for nb in nbs:
-                by_dir[_step_dir(v, nb)] = nb
-            paired: set[int] = set()
-            # 1. Pair horizontal collinear (0 <-> 1) and vertical collinear (2 <-> 3)
-            for d_a, d_b in ((0, 1), (2, 3)):
-                if d_a in by_dir and d_b in by_dir:
-                    na, nb = by_dir[d_a], by_dir[d_b]
-                    pair_map[(v, na)] = nb
-                    pair_map[(v, nb)] = na
-                    paired.add(na)
-                    paired.add(nb)
-            # 2. If exactly 2 unpaired edges remain at a clean degree-2 corner (or critical attachment), pair them
-            rem_nbs = [nb for nb in nbs if nb not in paired]
-            if len(rem_nbs) == 2:
-                o_end = other_ends.get(v, 0)
-                tot_att_v = base_pin_att[v] + len(rem_nbs) + o_end
-                is_clean_deg2 = deg == 2 and o_end == 0
-                if is_clean_deg2 or tot_att_v >= crit_att:
-                    na, nb = rem_nbs[0], rem_nbs[1]
-                    pair_map[(v, na)] = nb
-                    pair_map[(v, nb)] = na
-
-        # Trace maximal paths from unpaired endpoints first, then any closed cycles
-        used_edges: set[tuple[int, int]] = set()
-        out_bare: list[_NetSegmentPlan] = []
-
-        def _trace_from(start_v: int, first_nb: int) -> None:
-            ek0 = (start_v, first_nb) if start_v < first_nb else (first_nb, start_v)
-            if ek0 in used_edges:
-                return
-            path = [start_v, first_nb]
-            used_edges.add(ek0)
-            prev_v, cur_v = start_v, first_nb
-            while True:
-                nxt = pair_map.get((cur_v, prev_v))
-                if nxt is None:
-                    break
-                ek = (cur_v, nxt) if cur_v < nxt else (nxt, cur_v)
-                if ek in used_edges:
-                    break
-                used_edges.add(ek)
-                path.append(nxt)
-                prev_v, cur_v = cur_v, nxt
-            out_bare.append(_NetSegmentPlan(layer=0, cells=path))
-
-        # 1. Start at every unpaired incident half-edge
-        for v in sorted(adj):
-            for nb in sorted(adj[v]):
-                if (v, nb) not in pair_map:
-                    _trace_from(v, nb)
-        # 2. Any leftover closed cycle
-        for u, v in sorted(edges_set):
-            if (u, v) not in used_edges:
-                _trace_from(u, v)
-
-        return [*out_bare, *top_list]
-
-    def _merge_bare_segments(plan: _NetRoutePlan) -> list[_NetSegmentPlan]:
-        return _redecompose_bare_collinear(plan)
-
     def _seg_bare_metrics(cells: Sequence[int]) -> tuple[int, int, int]:
         """Return (micro_bends, bends, grid_len) for a single bare trace cell sequence."""
         if len(cells) < 2:
@@ -3332,7 +3596,7 @@ def run_pathfinder_routing(
                                     not pad_ok_n[c_in]
                                     or _pad_has_foreign_usage(c_in, nid) > 0
                                     or any(u != nid for u in hole_via_users[c_in])
-                                    or _cell_bridge_risk_count(c_in, nid) > 0
+                                    or (c_in in pin_holes and _cell_soldered_bridge_risk(c_in, nid) > 0)
                                 ):
                                     legal_sub = False
                                     break
@@ -3382,6 +3646,44 @@ def run_pathfinder_routing(
     # Map cells -> bare trace IDs for crossed_trace_ids attribution on OK wires
     cell_bare_ids: dict[int, list[str]] = {}
 
+    merged_by_net: dict[str, list[_NetSegmentPlan]] = {}
+    all_bare_by_cell: dict[int, set[str]] = {}
+    for net in routable_nets:
+        nid = net.net_id
+        segs_m = _merge_bare_segments(plans[nid])
+        merged_by_net[nid] = segs_m
+        for s in segs_m:
+            if s.layer == 0:
+                for c in s.cells:
+                    all_bare_by_cell.setdefault(c, set()).add(nid)
+
+    def _is_safe_1grid_solder_bridge(nid: str, c0: int, c1: int) -> bool:
+        """Return True iff marking 1-grid bare segment (c0, c1) as solder_bridge introduces 0 DRC bridge risks."""
+        for c_sb in (c0, c1):
+            ex_here = single_pad_exempt.get(c_sb)
+            sc_sb = same_comp_nb[c_sb]
+            for nc_sb in cell_neighbors[c_sb]:
+                if sc_sb and nc_sb in sc_sb:
+                    continue
+                ex_nb = single_pad_exempt.get(nc_sb)
+                for other in pin_nets_at[nc_sb]:
+                    if other == nid:
+                        continue
+                    if (ex_here and nid in ex_here and other in ex_here) or (
+                        ex_nb and nid in ex_nb and other in ex_nb
+                    ):
+                        continue
+                    return False
+                for other in all_bare_by_cell.get(nc_sb, ()):
+                    if other == nid:
+                        continue
+                    if (ex_here and nid in ex_here and other in ex_here) or (
+                        ex_nb and nid in ex_nb and other in ex_nb
+                    ):
+                        continue
+                    return False
+        return True
+
     for net in routable_nets:
         nid = net.net_id
         n_obj = net_by_id[nid]
@@ -3391,15 +3693,17 @@ def run_pathfinder_routing(
             if (n_obj.electrical_spec and n_obj.electrical_spec.min_clearance_mm is not None)
             else 0.3
         )
-        pl = plans[nid]
-        final_segments = _merge_bare_segments(pl)
+        final_segments = merged_by_net[nid]
         for s in final_segments:
             wps = compress_grid_waypoints(s.cells, cols)
             grid_steps = len(s.cells) - 1
             if s.layer == 0:
                 tid = f"tr_{tr_idx:04d}"
                 tr_idx += 1
-                method = "solder_bridge" if grid_steps <= 2 else "tinned_copper_wire"
+                if grid_steps == 1 and _is_safe_1grid_solder_bridge(nid, s.cells[0], s.cells[1]):
+                    method = "solder_bridge"
+                else:
+                    method = "tinned_copper_wire"
                 bare_traces.append(
                     BottomBareTrace(
                         trace_id=tid,

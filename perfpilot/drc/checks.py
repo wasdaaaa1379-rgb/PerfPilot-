@@ -996,11 +996,42 @@ def run_soldering_drc(
                 )
 
     # 2. Routing-introduced solder-bridge risk (warning / confirm_required)
+    # Distinguish soldered / high-risk cells (pins, solder_bridge, trace/lead endpoints, T/cross junctions)
+    # from unsoldered 0.5mm silver-wire pass-through empty holes.
     bare_routed_by_net: dict[str, set[GridPoint]] = {}
+    bare_touch_count: dict[GridPoint, int] = {}
+    solder_bridge_cells: set[GridPoint] = set()
+    soldered_cells: set[GridPoint] = set(state.pin_pad_nets.keys())
+
     for tr in routing.bottom_bare_traces:
-        bare_routed_by_net.setdefault(tr.net_id, set()).update(gk.expand_ortho_grid_path(tr.path_points))
+        exp_pts = gk.expand_ortho_grid_path(tr.path_points)
+        bare_routed_by_net.setdefault(tr.net_id, set()).update(exp_pts)
+        soldered_cells.add(tr.start_pad)
+        soldered_cells.add(tr.end_pad)
+        if exp_pts:
+            soldered_cells.add(exp_pts[0])
+            soldered_cells.add(exp_pts[-1])
+        seen_tr = set(exp_pts)
+        for pt in seen_tr:
+            bare_touch_count[pt] = bare_touch_count.get(pt, 0) + 1
+        if tr.routing_method == "solder_bridge":
+            solder_bridge_cells.update(seen_tr)
+            soldered_cells.update(seen_tr)
+
     for br in routing.bent_lead_bridges:
-        bare_routed_by_net.setdefault(br.net_id, set()).update(gk.expand_ortho_grid_path(br.path_points))
+        exp_pts = gk.expand_ortho_grid_path(br.path_points)
+        bare_routed_by_net.setdefault(br.net_id, set()).update(exp_pts)
+        if exp_pts:
+            soldered_cells.add(exp_pts[0])
+            soldered_cells.add(exp_pts[-1])
+        soldered_cells.add(br.target_pad)
+        seen_br = set(exp_pts)
+        for pt in seen_br:
+            bare_touch_count[pt] = bare_touch_count.get(pt, 0) + 1
+
+    for pt, cnt in bare_touch_count.items():
+        if cnt >= 2:
+            soldered_cells.add(pt)
 
     pad_to_exposed_nets: dict[GridPoint, set[str]] = {}
     for nid, pts in bare_routed_by_net.items():
@@ -1018,7 +1049,7 @@ def run_soldering_drc(
                 if gk.manhattan_distance(pts[i], pts[j]) == 1:
                     same_comp_pin_pairs.add(frozenset((pts[i], pts[j])))
 
-    risk_pairs: set[tuple[str, str, frozenset[GridPoint]]] = set()
+    cand_pairs_by_nets: dict[tuple[str, str], set[tuple[GridPoint, GridPoint]]] = {}
     for na, bare_pts in sorted(bare_routed_by_net.items()):
         for pa in bare_pts:
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
@@ -1033,8 +1064,51 @@ def run_soldering_drc(
                         na, nb, pb, single_pad_ties
                     ):
                         continue
-                    n1, n2 = (na, nb) if na < nb else (nb, na)
-                    risk_pairs.add((n1, n2, pair))
+                    if na < nb:
+                        cand_pairs_by_nets.setdefault((na, nb), set()).add((pa, pb))
+                    else:
+                        cand_pairs_by_nets.setdefault((nb, na), set()).add((pb, pa))
+
+    risk_pairs: set[tuple[str, str, frozenset[GridPoint]]] = set()
+    for (n1, n2), directed_pairs in cand_pairs_by_nets.items():
+        pair_list = list(directed_pairs)
+        # Condition 1: both cells are soldered; Condition 2: either cell belongs to a solder_bridge
+        for p1, p2 in pair_list:
+            if (p1 in soldered_cells and p2 in soldered_cells) or (
+                p1 in solder_bridge_cells or p2 in solder_bridge_cells
+            ):
+                risk_pairs.add((n1, n2, frozenset((p1, p2))))
+        # Condition 3: >= 3 contiguous/adjacent 4-adjacent pairs along bare conductors for the same net pair
+        if len(pair_list) >= 3:
+            n_p = len(pair_list)
+            visited = [False] * n_p
+            for i in range(n_p):
+                if visited[i]:
+                    continue
+                comp_idx = [i]
+                visited[i] = True
+                head = 0
+                while head < len(comp_idx):
+                    cur = comp_idx[head]
+                    head += 1
+                    a1, b1 = pair_list[cur]
+                    for j in range(n_p):
+                        if visited[j]:
+                            continue
+                        a2, b2 = pair_list[j]
+                        da = abs(a1.x - a2.x) + abs(a1.y - a2.y)
+                        db = abs(b1.x - b2.x) + abs(b1.y - b2.y)
+                        if (
+                            max(abs(a1.x - a2.x), abs(a1.y - a2.y)) <= 1
+                            and max(abs(b1.x - b2.x), abs(b1.y - b2.y)) <= 1
+                            and (da + db) <= 2
+                        ):
+                            visited[j] = True
+                            comp_idx.append(j)
+                if len(comp_idx) >= 3:
+                    for idx_c in comp_idx:
+                        p1, p2 = pair_list[idx_c]
+                        risk_pairs.add((n1, n2, frozenset((p1, p2))))
 
     for na, nb, pair in sorted(risk_pairs, key=lambda x: (x[0], x[1])):
         pts = sorted(pair, key=lambda p: (p.x, p.y))

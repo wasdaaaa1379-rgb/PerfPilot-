@@ -139,21 +139,34 @@ def _build_bom_summary(
         )
 
     if routing.bottom_bare_traces:
-        bare_mm = 0.0
-        for tr in routing.bottom_bare_traces:
-            for i in range(len(tr.path_points) - 1):
-                p1 = gk.grid_to_mm(tr.path_points[i], project.board)
-                p2 = gk.grid_to_mm(tr.path_points[i + 1], project.board)
-                bare_mm += gk.euclidean_distance_mm(p1, p2)
-        bom.append(
-            BomItem(
-                item_type="wire_material",
-                name="背面镀锡铜线/焊锡走线",
-                value_or_spec="tinned_copper_wire (含15%余量)",
-                quantity=len(routing.bottom_bare_traces),
-                estimated_length_mm=round(bare_mm * 1.15, 1),
+        tinned_traces = [tr for tr in routing.bottom_bare_traces if tr.routing_method != "solder_bridge"]
+        solder_bridges = [tr for tr in routing.bottom_bare_traces if tr.routing_method == "solder_bridge"]
+        if tinned_traces:
+            bare_mm = 0.0
+            for tr in tinned_traces:
+                for i in range(len(tr.path_points) - 1):
+                    p1 = gk.grid_to_mm(tr.path_points[i], project.board)
+                    p2 = gk.grid_to_mm(tr.path_points[i + 1], project.board)
+                    bare_mm += gk.euclidean_distance_mm(p1, p2)
+            bom.append(
+                BomItem(
+                    item_type="wire_material",
+                    name="背面镀锡铜线",
+                    value_or_spec="tinned_copper_wire (含15%余量)",
+                    quantity=len(tinned_traces),
+                    estimated_length_mm=round(bare_mm * 1.15, 1),
+                )
             )
-        )
+        if solder_bridges:
+            bom.append(
+                BomItem(
+                    item_type="wire_material",
+                    name="背面 1 格拖锡连接",
+                    value_or_spec="solder_bridge (直接拖锡，无需剪线)",
+                    quantity=len(solder_bridges),
+                    estimated_length_mm=None,
+                )
+            )
 
     if routing.bottom_insulated_wires:
         ok_mm = sum(w.length_mm for w in routing.bottom_insulated_wires) * 1.15

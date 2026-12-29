@@ -105,6 +105,9 @@ def promote_traces_to_bent_leads(
     promoted_by_idx: dict[int, BentLeadBridge] = {}
 
     for idx, tr in indexed_traces:
+        # Keep safe 1-grid solder bridges directly as solder bridges (do not force-fold into 1-grid bent leads)
+        if tr.routing_method == "solder_bridge":
+            continue
         expanded = gk.expand_ortho_grid_path(tr.path_points)
         if len(expanded) < 2:
             continue

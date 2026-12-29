@@ -35,6 +35,7 @@ def _candidate_variants(
     strategy_profile: StrategyProfile,
     allow_upright: bool,
     prefer_compact_cap: bool = True,
+    allow_long_axial_bridge: bool = False,
 ) -> list[MountingVariant]:
     def _is_upright(v: MountingVariant) -> bool:
         return v.mounting_style == "axial_upright" or v.variant_id.startswith("axial_upright")
@@ -47,9 +48,17 @@ def _candidate_variants(
         if strategy_profile == "compact" and allow_upright:
             order = ["axial_upright_2", "axial_flat_3"]
         elif allow_upright:
-            order = ["axial_flat_3", "axial_upright_2", "axial_flat_4"]
+            order = (
+                ["axial_flat_3", "axial_upright_2", "axial_flat_4", "axial_flat_5"]
+                if allow_long_axial_bridge
+                else ["axial_flat_3", "axial_upright_2", "axial_flat_4"]
+            )
         else:
-            order = ["axial_flat_3", "axial_flat_4"]
+            order = (
+                ["axial_flat_3", "axial_flat_4", "axial_flat_5"]
+                if allow_long_axial_bridge
+                else ["axial_flat_3", "axial_flat_4"]
+            )
         by_id = {v.variant_id: v for v in fp.mounting_variants}
         res = [by_id[vid] for vid in order if vid in by_id and (allow_upright or not _is_upright(by_id[vid]))]
         if res:
@@ -193,12 +202,20 @@ def _build_comp_meta(
     allow_upright: bool,
     is_locked: bool,
     locked_variant_id: str | None = None,
+    allow_long_axial_bridge: bool = False,
 ) -> _CompMeta:
     if is_locked and locked_variant_id is not None:
         variants = [v for v in fp.mounting_variants if v.variant_id == locked_variant_id]
     else:
         prefer_compact_cap = (strategy_profile == "compact") or (board.cols * board.rows <= 500)
-        variants = _candidate_variants(comp, fp, strategy_profile, allow_upright, prefer_compact_cap=prefer_compact_cap)
+        variants = _candidate_variants(
+            comp,
+            fp,
+            strategy_profile,
+            allow_upright,
+            prefer_compact_cap=prefer_compact_cap,
+            allow_long_axial_bridge=allow_long_axial_bridge,
+        )
 
     rotations: tuple[RotationDeg, ...] = (0, 90, 180, 270)
     swaps_per_var: list[list[dict[str, str]]] = []
@@ -579,6 +596,7 @@ def place_components(
             allow_upright=allow_upright,
             is_locked=lp is not None,
             locked_variant_id=lp.variant_id if lp is not None else None,
+            allow_long_axial_bridge=(len(netlist.components) <= 18 and strategy_profile != "compact"),
         )
         metas.append(meta)
         meta_by_refdes[comp.refdes] = meta
@@ -833,6 +851,19 @@ def place_components(
             len(dip_ic_indices) >= 2
             or (multi_rail_power and flow_axis == "x")
         )
+    )
+    small_compact_board = (
+        (not spacious_large)
+        and (not dense_placement)
+        and len(metas) <= 18
+    )
+    oversized_small = (
+        small_compact_board
+        and (not strong_rail_strat)
+        and len(metas) <= 14
+        and area_fill_ratio <= 0.16
+        and not (has_top_ep and has_left_ep and has_right_ep)
+        and (board.cols >= 16 or board.rows >= 16)
     )
 
     multi_ic_horiz_band = (
@@ -1667,7 +1698,11 @@ def place_components(
             cy_pref = board.rows / 2.0
 
             if has_lr:
-                bx0, bx1 = 2.0, float(max(3, board.cols - 3))
+                if oversized_small and has_left_ep and has_right_ep:
+                    bw_os = float(min(board.cols - 5, max(10.0, target_side * 1.15)))
+                    bx0, bx1 = 2.0, min(float(max(3, board.cols - 3)), 2.0 + bw_os)
+                else:
+                    bx0, bx1 = 2.0, float(max(3, board.cols - 3))
             elif spacious_large:
                 bw = float(min(board.cols - 6, max(target_side * 1.15, board.cols * 0.72)))
                 bx0 = max(3.0, min(float(board.cols - 4) - bw, cx_pref - bw / 2.0))
@@ -1678,7 +1713,11 @@ def place_components(
                 bx1 = min(float(board.cols - 3), bx0 + bw)
 
             if has_top and has_bot:
-                by0, by1 = 2.0, float(max(3, board.rows - 3))
+                if oversized_small:
+                    bh_os = float(min(board.rows - 5, max(10.0, target_side * 1.15)))
+                    by0, by1 = 2.0, min(float(max(3, board.rows - 3)), 2.0 + bh_os)
+                else:
+                    by0, by1 = 2.0, float(max(3, board.rows - 3))
             elif has_top:
                 by0 = 2.0
                 if multi_ic_horiz_band:
@@ -2323,6 +2362,8 @@ def place_components(
             def _scan_origins(wt: tuple[float, float] | None, st: int, wr: int, band_edge: str | None = None) -> None:
                 nonlocal best_score, best_slot
                 for v_idx in range(len(meta.variants)):
+                    if len(meta.variants) > 1 and meta.variants[v_idx].variant_id == "axial_flat_5":
+                        continue
                     for r_idx, rdata in enumerate(meta.rot_data[v_idx]):
                         if rdata.x_lo > rdata.x_hi or rdata.y_lo > rdata.y_hi:
                             continue
@@ -2511,6 +2552,35 @@ def place_components(
                                 d_ab = abs(pa[0] - pb[0]) + abs(pa[1] - pb[1])
                                 if (pa[0] == pb[0] or pa[1] == pb[1]) and 1 <= d_ab <= 2:
                                     energy -= 2.5 if d_ab == 1 else 1.5
+                                    # Gentle 1-grid solder-bridge docking bonus for safe 2-pin series passives on small/medium boards
+                                    if (
+                                        small_compact_board
+                                        and d_ab == 1
+                                        and idx_a < idx_b
+                                        and 2 <= len(members) <= 3
+                                        and len(metas[mb].part.pins) == 2
+                                        and metas[ma].fp.category in ("axial", "radial")
+                                        and metas[mb].fp.category in ("axial", "radial")
+                                    ):
+                                        safe_dock = True
+                                        for c_chk in (ma, mb):
+                                            for lp_c, (px_c, py_c) in sl_list[c_chk].pin_coords.items():
+                                                my_nc = pin_net_idx.get((c_chk, lp_c), -1)
+                                                for ddx_d, ddy_d in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                                                    nx_d, ny_d = px_c + ddx_d, py_c + ddy_d
+                                                    if 0 <= nx_d < board.cols and 0 <= ny_d < board.rows:
+                                                        occ_d = hole_occ_list_sa[ny_d][nx_d]
+                                                        if occ_d >= 0 and occ_d != c_chk:
+                                                            on_d = pin_net_list_sa[ny_d][nx_d]
+                                                            if on_d >= 0 and on_d != my_nc:
+                                                                safe_dock = False
+                                                                break
+                                                if not safe_dock:
+                                                    break
+                                            if not safe_dock:
+                                                break
+                                        if safe_dock:
+                                            energy -= 3.5
                                     break
 
             # 3.1b Small-signal pin row/col direct alignment bonus (small/medium boards only)
@@ -2683,8 +2753,42 @@ def place_components(
                     energy += 0.5 * breathing_weight * float(np.count_nonzero(b_only))
             for sl in sl_list:
                 vid = metas[sl.comp_idx].variants[sl.var_idx].variant_id
-                if vid == "axial_flat_4" and not large_board and len(metas) > 18:
+                if vid in ("axial_flat_4", "axial_flat_5") and not large_board and len(metas) > 18:
                     energy += 2.0
+                elif small_compact_board and vid in ("axial_flat_4", "axial_flat_5"):
+                    # Mild default span preference, offset by a bridge bonus when straddling a foreign-net corridor
+                    energy += 0.4 if vid == "axial_flat_4" else 0.8
+                    p_xy_vals = list(sl.pin_coords.values())
+                    if len(p_xy_vals) == 2:
+                        (ax0_b, ay0_b), (ax1_b, ay1_b) = p_xy_vals
+                        my_nets_b = set(comp_nets[sl.comp_idx])
+                        straddles_foreign = False
+                        if ax0_b == ax1_b:
+                            ylo_b, yhi_b = (ay0_b, ay1_b) if ay0_b < ay1_b else (ay1_b, ay0_b)
+                            for iy_b in range(ylo_b + 1, yhi_b):
+                                for dx_b in (-1, 0, 1):
+                                    nx_b = ax0_b + dx_b
+                                    if 0 <= nx_b < board.cols:
+                                        fn_b = pin_net_list_sa[iy_b][nx_b]
+                                        if fn_b >= 0 and fn_b not in my_nets_b:
+                                            straddles_foreign = True
+                                            break
+                                if straddles_foreign:
+                                    break
+                        elif ay0_b == ay1_b:
+                            xlo_b, xhi_b = (ax0_b, ax1_b) if ax0_b < ax1_b else (ax1_b, ax0_b)
+                            for ix_b in range(xlo_b + 1, xhi_b):
+                                for dy_b in (-1, 0, 1):
+                                    ny_b = ay0_b + dy_b
+                                    if 0 <= ny_b < board.rows:
+                                        fn_b = pin_net_list_sa[ny_b][ix_b]
+                                        if fn_b >= 0 and fn_b not in my_nets_b:
+                                            straddles_foreign = True
+                                            break
+                                if straddles_foreign:
+                                    break
+                        if straddles_foreign:
+                            energy -= 2.2
                 elif metas[sl.comp_idx].fp.footprint_id == "radial_cap_ceramic" and vid == "standard":
                     energy += 2.0
                 elif strategy_profile == "compact" and vid == "standard" and metas[sl.comp_idx].fp.footprint_id == "radial_cap_ceramic":
@@ -2718,6 +2822,24 @@ def place_components(
                     energy += (prox_w_ov_sa * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
 
             # 3.6 Edge preferences
+            if oversized_small and edge_pref_by_idx:
+                non_ep_xs = [
+                    p[0]
+                    for sl_o in sl_list
+                    if sl_o.comp_idx not in edge_pref_by_idx
+                    for p in sl_o.pin_coords.values()
+                ]
+                non_ep_ys = [
+                    p[1]
+                    for sl_o in sl_list
+                    if sl_o.comp_idx not in edge_pref_by_idx
+                    for p in sl_o.pin_coords.values()
+                ]
+                cluster_x_max = max(non_ep_xs) if non_ep_xs else 0
+                cluster_y_max = max(non_ep_ys) if non_ep_ys else 0
+            else:
+                cluster_x_max = 0
+                cluster_y_max = 0
             for m_idx, ep in edge_pref_by_idx.items():
                 if ep.preferred_edge == "any":
                     continue
@@ -2741,7 +2863,25 @@ def place_components(
                 else:
                     dist = board.rows - 1 - max(ys)
                     center_pen = c_w * abs((sum(xs) / len(xs)) - edge_cx)
-                if board.cols >= 14 and board.rows >= 14 and metas[m_idx].fp.category != "module" and len(metas[m_idx].part.pins) <= 4:
+                # On oversized small boards with opposing edge connectors, keep the anchor side at the board edge
+                # and soften the opposite connector so it sits on the far perimeter of the compact cluster
+                # rather than dragging 8-10 grids of dead wire across blank perfboard.
+                is_soft_opposite = oversized_small and (
+                    (ep.preferred_edge == "right" and has_left_ep)
+                    or (ep.preferred_edge == "bottom" and has_top_ep)
+                )
+                if is_soft_opposite:
+                    e_pen = 2.0 * max(0, dist - 2)
+                    if ep.preferred_edge == "right":
+                        my_cx_e = sum(xs) / len(xs)
+                        if my_cx_e < cluster_x_max:
+                            e_pen += 12.0 * (cluster_x_max - my_cx_e)
+                    else:
+                        my_cy_e = sum(ys) / len(ys)
+                        if my_cy_e < cluster_y_max:
+                            e_pen += 12.0 * (cluster_y_max - my_cy_e)
+                    center_pen *= 0.4
+                elif board.cols >= 14 and board.rows >= 14 and metas[m_idx].fp.category != "module" and len(metas[m_idx].part.pins) <= 4:
                     e_pen = 45.0 * max(0, dist - 2) + (3.0 * max(0, 2 - dist) if len(metas) <= 18 else 0.0)
                 else:
                     e_pen = 2.0 * dist + (15.0 * max(0, dist - 2))
@@ -2901,6 +3041,13 @@ def place_components(
                         )
                     )
                     energy += comp_w * bbox_ratio
+                    if small_compact_board:
+                        bw_g = max(0.0, (all_x1 - all_x0) / max(1e-6, board.pitch_mm))
+                        bh_g = max(0.0, (all_y1 - all_y0) / max(1e-6, board.pitch_mm))
+                        if strong_rail_strat:
+                            energy += 0.35 * (bw_g + bh_g)
+                        else:
+                            energy += 1.6 * (bw_g + bh_g) + 0.14 * (bw_g * bh_g)
 
             # 3.10 Generic directed signal flow, DIP/IC orientation consistency, spine alignment, power corridors & passive tidiness
             if dip_rot_pen:

@@ -83,16 +83,44 @@ def _fast_count_routing_bridge_risks(
 ) -> int:
     """Lightweight grid-only count of routing_solder_bridge_risk pairs (aligned with checks.py)."""
     bare_by_net: dict[str, set[tuple[int, int]]] = {}
+    bare_touch_count: dict[tuple[int, int], int] = {}
+    solder_bridge_cells: set[tuple[int, int]] = set()
+    soldered_cells: set[tuple[int, int]] = set()
+
     for tr in routing.bottom_bare_traces:
         pts = bare_by_net.setdefault(tr.net_id, set())
-        for p in gk.expand_ortho_grid_path(tr.path_points):
-            pts.add((p.x, p.y))
+        exp = [(p.x, p.y) for p in gk.expand_ortho_grid_path(tr.path_points)]
+        pts.update(exp)
+        soldered_cells.add((tr.start_pad.x, tr.start_pad.y))
+        soldered_cells.add((tr.end_pad.x, tr.end_pad.y))
+        if exp:
+            soldered_cells.add(exp[0])
+            soldered_cells.add(exp[-1])
+        seen_tr = set(exp)
+        for xy in seen_tr:
+            bare_touch_count[xy] = bare_touch_count.get(xy, 0) + 1
+        if tr.routing_method == "solder_bridge":
+            solder_bridge_cells.update(seen_tr)
+            soldered_cells.update(seen_tr)
+
     for br in routing.bent_lead_bridges:
         pts = bare_by_net.setdefault(br.net_id, set())
-        for p in gk.expand_ortho_grid_path(br.path_points):
-            pts.add((p.x, p.y))
+        exp = [(p.x, p.y) for p in gk.expand_ortho_grid_path(br.path_points)]
+        pts.update(exp)
+        if exp:
+            soldered_cells.add(exp[0])
+            soldered_cells.add(exp[-1])
+        soldered_cells.add((br.target_pad.x, br.target_pad.y))
+        seen_br = set(exp)
+        for xy in seen_br:
+            bare_touch_count[xy] = bare_touch_count.get(xy, 0) + 1
+
     if not bare_by_net:
         return 0
+
+    for xy, cnt in bare_touch_count.items():
+        if cnt >= 2:
+            soldered_cells.add(xy)
 
     pad_exposed: dict[tuple[int, int], set[str]] = {}
     for nid, pts in bare_by_net.items():
@@ -107,7 +135,9 @@ def _fast_count_routing_bridge_risks(
             pl = pl_by_ref.get(nd.refdes)
             if pl is not None and nd.logical_pin in pl.pin_grid_map:
                 pt = pl.pin_grid_map[nd.logical_pin]
-                pad_exposed.setdefault((pt.x, pt.y), set()).add(net.net_id)
+                xy = (pt.x, pt.y)
+                pad_exposed.setdefault(xy, set()).add(net.net_id)
+                soldered_cells.add(xy)
 
     same_comp_pairs: set[tuple[tuple[int, int], tuple[int, int]]] = set()
     for pl in placements:
@@ -121,11 +151,15 @@ def _fast_count_routing_bridge_risks(
                     same_comp_pairs.add((a, b))
 
     single_pad_exempt: dict[tuple[int, int], set[str]] = {}
+    real_by_tie = {r.tie_id: r for r in routing.net_tie_realizations}
     for tie in project.netlist.net_ties:
-        if tie.confirmed_by_user and tie.implementation == "single_pad_bridge" and tie.anchor_pad is not None:
-            single_pad_exempt[(tie.anchor_pad.x, tie.anchor_pad.y)] = set(tie.connected_nets)
+        if tie.confirmed_by_user and tie.implementation == "single_pad_bridge":
+            real = real_by_tie.get(tie.tie_id)
+            anchor = (real.pad if real and real.pad is not None else None) or tie.anchor_pad
+            if anchor is not None:
+                single_pad_exempt[(anchor.x, anchor.y)] = set(tie.connected_nets)
 
-    risk_pairs: set[tuple[str, str, tuple[int, int], tuple[int, int]]] = set()
+    cand_by_nets: dict[tuple[str, str], set[tuple[tuple[int, int], tuple[int, int]]]] = {}
     for na, pts in bare_by_net.items():
         for pa in pts:
             ex_a = single_pad_exempt.get(pa)
@@ -143,8 +177,49 @@ def _fast_count_routing_bridge_risks(
                         continue
                     if (ex_a and na in ex_a and nb in ex_a) or (ex_b and na in ex_b and nb in ex_b):
                         continue
-                    n1, n2 = (na, nb) if na < nb else (nb, na)
-                    risk_pairs.add((n1, n2, pair_xy[0], pair_xy[1]))
+                    if na < nb:
+                        cand_by_nets.setdefault((na, nb), set()).add((pa, pb))
+                    else:
+                        cand_by_nets.setdefault((nb, na), set()).add((pb, pa))
+
+    risk_pairs: set[tuple[str, str, tuple[int, int], tuple[int, int]]] = set()
+    for (n1, n2), directed_pairs in cand_by_nets.items():
+        pair_list = list(directed_pairs)
+        for p1, p2 in pair_list:
+            if (p1 in soldered_cells and p2 in soldered_cells) or (
+                p1 in solder_bridge_cells or p2 in solder_bridge_cells
+            ):
+                a, b = (p1, p2) if p1 < p2 else (p2, p1)
+                risk_pairs.add((n1, n2, a, b))
+        if len(pair_list) >= 3:
+            n_p = len(pair_list)
+            visited = [False] * n_p
+            for i in range(n_p):
+                if visited[i]:
+                    continue
+                comp_idx = [i]
+                visited[i] = True
+                head = 0
+                while head < len(comp_idx):
+                    cur = comp_idx[head]
+                    head += 1
+                    a1, b1 = pair_list[cur]
+                    for j in range(n_p):
+                        if visited[j]:
+                            continue
+                        a2, b2 = pair_list[j]
+                        dax = abs(a1[0] - a2[0])
+                        day = abs(a1[1] - a2[1])
+                        dbx = abs(b1[0] - b2[0])
+                        dby = abs(b1[1] - b2[1])
+                        if max(dax, day) <= 1 and max(dbx, dby) <= 1 and (dax + day + dbx + dby) <= 2:
+                            visited[j] = True
+                            comp_idx.append(j)
+                if len(comp_idx) >= 3:
+                    for idx_c in comp_idx:
+                        p1, p2 = pair_list[idx_c]
+                        a, b = (p1, p2) if p1 < p2 else (p2, p1)
+                        risk_pairs.add((n1, n2, a, b))
     return len(risk_pairs)
 
 
@@ -187,13 +262,38 @@ def _bare_trace_bend_stats(routing: RoutingSolution) -> tuple[int, int]:
     return micro, total
 
 
+def _placement_bbox_grids(placements: Sequence[PlacementItem]) -> tuple[int, int]:
+    """Return (width_holes, height_holes) of the active pin bounding box."""
+    xs = [pt.x for pl in placements for pt in pl.pin_grid_map.values()]
+    ys = [pt.y for pl in placements for pt in pl.pin_grid_map.values()]
+    if not xs:
+        return (0, 0)
+    return (max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
+
+
 def _small_board_craft_score(cand: LayoutCandidate) -> float:
-    """Mild hand-solderability tie preference for small/medium boards (fewer jumpers & straighter bare traces)."""
+    """Hand-solderability tie preference for small/medium boards (fewer flying wires, straighter traces, compact bbox)."""
     sc = cand.evaluation.overall_score if cand.evaluation.overall_score is not None else -1.0
-    jp_cnt = cand.evaluation.metrics.top_jumper_count if cand.evaluation.metrics else 999
+    m = cand.evaluation.metrics
+    ok_cnt = m.bottom_ok_wire_count if m else 999
+    jp_cnt = m.top_jumper_count if m else 999
     multi_jp = _count_multi_bend_top_jumpers(cand.routing)
     bare_micro, bare_bends = _bare_trace_bend_stats(cand.routing)
-    return sc - 1.45 * jp_cnt - 1.6 * multi_jp - 0.22 * bare_bends - 0.60 * bare_micro
+    bw, bh = _placement_bbox_grids(cand.placements)
+    bbox_area = bw * bh
+    util = m.board_area_utilization if m else 0.5
+    zero_fly_bonus = 3.5 if (ok_cnt == 0 and jp_cnt == 0) else 0.0
+    return (
+        sc
+        + zero_fly_bonus
+        - 4.0 * ok_cnt
+        - 2.2 * jp_cnt
+        - 1.6 * multi_jp
+        - 0.24 * bare_bends
+        - 0.75 * bare_micro
+        - 0.012 * bbox_area
+        - 1.5 * util
+    )
 
 
 def _fast_estimate_routing_score(
@@ -827,6 +927,14 @@ def solve_project(
                 if (
                     sc_cand.evaluation.solderability_status == "pass_clean"
                     and (sc_cand.evaluation.overall_score or 0.0) >= 90.0
+                    and (
+                        n_comp > 18
+                        or (
+                            sc_cand.evaluation.metrics is not None
+                            and sc_cand.evaluation.metrics.bottom_ok_wire_count == 0
+                            and sc_cand.evaluation.metrics.top_jumper_count == 0
+                        )
+                    )
                 ):
                     break
                 now_d = time.monotonic()
@@ -975,11 +1083,35 @@ def solve_project(
             c
             for c in candidates
             if c.evaluation.software_solderable
+            and c.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
             and c.evaluation.metrics.bottom_ok_wire_count <= 2
             and (c.evaluation.overall_score or 0.0) >= (best_valid_cand.evaluation.overall_score or 0.0) - 5.0
         ]
         if ok2_cands:
-            polish_base = rank_candidates(ok2_cands)[0]
+            prox_max_pb = (
+                max(pr.max_manhattan_dist for pr in project.constraints.proximity_rules)
+                if project.constraints.proximity_rules
+                else None
+            )
+            polish_base = max(
+                ok2_cands,
+                key=lambda c: (
+                    1 if c.evaluation.solderability_status == "pass_clean" else 0,
+                    1 if _dip_orient_consistent(project, c.placements) else 0,
+                    1
+                    if (
+                        prox_max_pb is None
+                        or (
+                            c.evaluation.metrics is not None
+                            and c.evaluation.metrics.max_decoupling_dist_grids <= prox_max_pb
+                        )
+                    )
+                    else 0,
+                    _small_board_craft_score(c),
+                    -(c.evaluation.metrics.bottom_ok_wire_count if c.evaluation.metrics else 999),
+                    -(c.evaluation.metrics.top_jumper_count if c.evaluation.metrics else 999),
+                ),
+            )
     elif 19 <= n_comp <= 24 and best_valid_cand is not None:
         ok4_cands = [
             c
@@ -1807,7 +1939,13 @@ def _polish_placement_by_routing(
                             has_prox_viol = True
                             break
             alt_v_added = 0
-            for alt_v in _candidate_variants(comp, fp, strategy_profile, allow_upright):
+            for alt_v in _candidate_variants(
+                comp,
+                fp,
+                strategy_profile,
+                allow_upright,
+                allow_long_axial_bridge=(len(netlist.components) <= 18 and strategy_profile != "compact"),
+            ):
                 if alt_v.variant_id != pl_old.variant_id:
                     acx, acy = _var_rot_center(alt_v, pl_old.rotation)
                     base_ax = pl_old.origin.x + round(old_cx - acx)
@@ -1828,7 +1966,8 @@ def _polish_placement_by_routing(
                                 if cand_av2 is not None:
                                     prox_props.append(cand_av2)
                         proposals = [*prox_props[:6], *proposals]
-                    if alt_v_added >= (2 if len(logical_pins) == 2 else 1) and not has_prox_viol:
+                    alt_cap = 3 if (len(logical_pins) == 2 and len(netlist.components) <= 18) else (2 if len(logical_pins) == 2 else 1)
+                    if alt_v_added >= alt_cap and not has_prox_viol:
                         break
             # 4. Nudge or center-aligned centroid-snap toward connected signal/sensitive neighbor pins
             wx, wy, wt = 0.0, 0.0, 0.0
@@ -2038,21 +2177,30 @@ def _polish_placement_by_routing(
                     cur_best_br = best_cand.evaluation.metrics.routing_solder_bridge_risk_pairs if best_cand.evaluation.metrics else 999
                     cur_best_ok = best_cand.evaluation.metrics.bottom_ok_wire_count if best_cand.evaluation.metrics else 999
                     cur_best_jp = best_cand.evaluation.metrics.top_jumper_count if best_cand.evaluation.metrics else 999
+                    cur_best_dec = best_cand.evaluation.metrics.max_decoupling_dist_grids if best_cand.evaluation.metrics else 0.0
+                    tightening_prox = bool(prox_rule_map and cur_best_dec > 1.0 and ref in prox_rule_map)
                     trial_ok = len(trial_rt.bottom_insulated_wires)
                     trial_jp = len(trial_rt.top_insulated_jumpers)
-                    if cur_best_br == 0 and trial_ok > max(cur_best_ok, ok_target):
-                        continue
-                    if cur_best_br == 0 and trial_ok > cur_best_ok and trial_jp >= cur_best_jp:
-                        continue
-                    if cur_best_br == 0 and trial_ok == cur_best_ok and len(netlist.components) >= 10:
-                        if cur_best_ok > ok_target or trial_jp >= cur_best_jp:
-                            cur_bm, cur_bb = _bare_trace_bend_stats(best_cand.routing)
-                            tri_bm, tri_bb = _bare_trace_bend_stats(trial_rt)
-                            if tri_bm >= cur_bm and tri_bb >= cur_bb - 2:
-                                t_fast = _fast_est_p(trial_pls, trial_rt)
-                                cur_sc_ref = best_cand.evaluation.overall_score or 0.0
-                                if t_fast < cur_sc_ref - 0.5:
-                                    continue
+                    if not tightening_prox:
+                        if cur_best_br == 0 and trial_ok > max(cur_best_ok, ok_target):
+                            continue
+                        if cur_best_br == 0 and trial_ok > cur_best_ok and trial_jp >= cur_best_jp:
+                            continue
+                        if cur_best_br == 0 and trial_ok == cur_best_ok and len(netlist.components) >= 10:
+                            if cur_best_ok > ok_target or trial_jp >= cur_best_jp:
+                                cur_bm, cur_bb = _bare_trace_bend_stats(best_cand.routing)
+                                tri_bm, tri_bb = _bare_trace_bend_stats(trial_rt)
+                                cur_bw, cur_bh = _placement_bbox_grids(best_cand.placements)
+                                tri_bw, tri_bh = _placement_bbox_grids(trial_pls)
+                                if (
+                                    tri_bm >= cur_bm
+                                    and tri_bb >= cur_bb - 2
+                                    and (tri_bw * tri_bh) >= (cur_bw * cur_bh) - 6
+                                ):
+                                    t_fast = _fast_est_p(trial_pls, trial_rt)
+                                    cur_sc_ref = best_cand.evaluation.overall_score or 0.0
+                                    if t_fast < cur_sc_ref - 0.5:
+                                        continue
                 trial_cand = _make_candidate(
                     project=project,
                     candidate_id=f"cand_{strategy_profile}_polish",

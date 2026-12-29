@@ -1532,4 +1532,121 @@ def test_router_straight_bus_trunk_and_zero_micro_stair_bends() -> None:
     assert max_seg_bends <= 2, f"Expected no trace with >=3 bends on clean trunk board, got max={max_seg_bends}"
 
 
+def test_dip8_four_distinct_side_nets_solves_zero_jumpers_zero_ok_zero_bridge_risk() -> None:
+    """Synthetic small board with a DIP-8 having 4 distinct nets on one side solves cleanly with 0 jp, 0 ok, 0 br."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="U1", part_def_id="ic_ne555", footprint_id="dip_8_socket", value="DIP8_TEST"),
+                ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="1k"),
+                ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k"),
+                ComponentInstance(refdes="R3", part_def_id="res_generic", footprint_id="axial_0.25w", value="4.7k"),
+                ComponentInstance(refdes="R4", part_def_id="res_generic", footprint_id="axial_0.25w", value="2.2k"),
+                ComponentInstance(refdes="C1", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF"),
+                ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR", role_hint="connector"),
+            ],
+            nets=[
+                # Pins 1, 2, 3, 4 on the same side of DIP-8 belong to 4 distinct nets: GND, TRIG_N, OUT_N, VCC_5V
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="2"),
+                        NetNode(refdes="U1", logical_pin="1"),
+                        NetNode(refdes="C1", logical_pin="2"),
+                        NetNode(refdes="R4", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VCC_5V",
+                    name="VCC_5V",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="1"),
+                        NetNode(refdes="U1", logical_pin="4"),
+                        NetNode(refdes="U1", logical_pin="8"),
+                        NetNode(refdes="R1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="TRIG_N",
+                    name="TRIG_N",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="U1", logical_pin="2"),
+                        NetNode(refdes="U1", logical_pin="6"),
+                        NetNode(refdes="R2", logical_pin="2"),
+                        NetNode(refdes="C1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="OUT_N",
+                    name="OUT_N",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="U1", logical_pin="3"),
+                        NetNode(refdes="R3", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="LOAD_N",
+                    name="LOAD_N",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="R3", logical_pin="2"),
+                        NetNode(refdes="R4", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="DIS_N",
+                    name="DIS_N",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="U1", logical_pin="7"),
+                        NetNode(refdes="R1", logical_pin="2"),
+                        NetNode(refdes="R2", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-dip8-4side-nets",
+        name="Synthetic DIP-8 4-Distinct-Side-Nets",
+        created_at="2026-12-29T00:00:00+08:00",
+        updated_at="2026-12-29T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+
+    cand = solve_project(proj, strategy_profile="easy_solder", timeout_sec=15.0)
+    assert cand.solve_status == "success", cand.evaluation.violations
+    assert cand.routing.unrouted_nets == []
+    assert cand.evaluation.software_solderable is True
+    assert cand.evaluation.metrics.routing_solder_bridge_risk_pairs == 0
+    assert cand.evaluation.metrics.top_jumper_count == 0
+    assert cand.evaluation.metrics.bottom_ok_wire_count == 0
+    _attach_and_validate(proj, cand)
+
+
 

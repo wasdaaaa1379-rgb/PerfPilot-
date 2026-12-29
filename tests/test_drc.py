@@ -1631,3 +1631,225 @@ def test_tampered_wire_waypoints_with_stale_physical_segments_reports_out_of_bou
     assert tampered_rep.software_solderable is False
     assert tampered_rep.solderability_status == "blocked_invalid"
     assert any(v.code == "out_of_bounds" and v.severity == "error" for v in tampered_rep.violations)
+
+
+def test_unsoldered_pass_through_safe_while_soldered_bridge_and_long_parallel_flag_risk() -> None:
+    """Refined bridge-risk physics: unsoldered 1-2 grid pass-through is pass_clean; soldered/bridge/3-grid parallel warn."""
+    proj = get_benchmark_project("T1")
+    j1 = _place(proj, "J1", GridPoint(x=0, y=2), rotation=90)     # pins (0,2)=VCC_5V, (0,3)=GND
+    r1 = _place(proj, "R1", GridPoint(x=3, y=2), rotation=0)      # pins (3,2)=VCC_5V, (6,2)=V_DIV
+    r2 = _place(proj, "R2", GridPoint(x=6, y=5), rotation=90)     # pins (6,5)=V_DIV,  (6,8)=GND
+    d1 = _place(proj, "D1", GridPoint(x=8, y=5), rotation=0)      # pins (8,5)=LED_A,  (9,5)=GND
+    r3 = _place(proj, "R3", GridPoint(x=10, y=8), rotation=0)     # pins (10,8)=VCC_5V,(13,8)=LED_A
+    pls = [j1, r1, r2, d1, r3]
+
+    # (a) Straight unsoldered tinned_copper_wire (VCC_5V) passing directly through empty hole (7,5)
+    #     between two foreign-net pins R2.1 (6,5)=V_DIV and D1.1 (8,5)=LED_A -> 0 risk & pass_clean.
+    common_other_traces = [
+        BottomBareTrace(
+            trace_id="tr_vcc_a",
+            net_id="VCC_5V",
+            start_pad=GridPoint(x=0, y=2),
+            end_pad=GridPoint(x=3, y=2),
+            path_points=[GridPoint(x=0, y=2), GridPoint(x=0, y=0), GridPoint(x=3, y=0), GridPoint(x=3, y=2)],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+        BottomBareTrace(
+            trace_id="tr_vdiv",
+            net_id="V_DIV",
+            start_pad=GridPoint(x=6, y=2),
+            end_pad=GridPoint(x=6, y=5),
+            path_points=[
+                GridPoint(x=6, y=2),
+                GridPoint(x=5, y=2),
+                GridPoint(x=5, y=5),
+                GridPoint(x=6, y=5),
+            ],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+        BottomBareTrace(
+            trace_id="tr_gnd_a",
+            net_id="GND",
+            start_pad=GridPoint(x=0, y=3),
+            end_pad=GridPoint(x=6, y=8),
+            path_points=[
+                GridPoint(x=0, y=3),
+                GridPoint(x=2, y=3),
+                GridPoint(x=2, y=12),
+                GridPoint(x=4, y=12),
+                GridPoint(x=4, y=8),
+                GridPoint(x=6, y=8),
+            ],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+        BottomBareTrace(
+            trace_id="tr_gnd_b",
+            net_id="GND",
+            start_pad=GridPoint(x=4, y=12),
+            end_pad=GridPoint(x=9, y=5),
+            path_points=[
+                GridPoint(x=4, y=12),
+                GridPoint(x=16, y=12),
+                GridPoint(x=16, y=2),
+                GridPoint(x=9, y=2),
+                GridPoint(x=9, y=5),
+            ],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+        BottomBareTrace(
+            trace_id="tr_led",
+            net_id="LED_A",
+            start_pad=GridPoint(x=8, y=5),
+            end_pad=GridPoint(x=13, y=8),
+            path_points=[
+                GridPoint(x=8, y=5),
+                GridPoint(x=8, y=6),
+                GridPoint(x=13, y=6),
+                GridPoint(x=13, y=8),
+            ],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        ),
+    ]
+    clean_pass_routing = RoutingSolution(
+        bottom_bare_traces=[
+            *common_other_traces,
+            BottomBareTrace(
+                trace_id="tr_vcc_b",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=3, y=0),
+                end_pad=GridPoint(x=10, y=8),
+                path_points=[
+                    GridPoint(x=3, y=0),
+                    GridPoint(x=7, y=0),
+                    GridPoint(x=7, y=10),
+                    GridPoint(x=10, y=10),
+                    GridPoint(x=10, y=8),
+                ],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.6,
+                wire_diameter_mm=0.6,
+            ),
+        ]
+    )
+    rep_clean = evaluate_candidate(proj, pls, clean_pass_routing)
+    assert rep_clean.software_solderable is True, rep_clean.violations
+    assert rep_clean.metrics.routing_solder_bridge_risk_pairs == 0, rep_clean.violations
+    assert rep_clean.solderability_status == "pass_clean"
+
+    # (b1) Soldered endpoint/junction at (7,5) adjacent to foreign pins R2.1 (6,5) & D1.1 (8,5) -> confirm_required
+    rt_end_adj = RoutingSolution(
+        bottom_bare_traces=[
+            *common_other_traces,
+            BottomBareTrace(
+                trace_id="tr_vcc_b1",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=3, y=0),
+                end_pad=GridPoint(x=7, y=5),
+                path_points=[GridPoint(x=3, y=0), GridPoint(x=7, y=0), GridPoint(x=7, y=5)],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.6,
+                wire_diameter_mm=0.6,
+            ),
+            BottomBareTrace(
+                trace_id="tr_vcc_b2",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=7, y=5),
+                end_pad=GridPoint(x=10, y=8),
+                path_points=[GridPoint(x=7, y=5), GridPoint(x=7, y=10), GridPoint(x=10, y=10), GridPoint(x=10, y=8)],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.6,
+                wire_diameter_mm=0.6,
+            ),
+        ]
+    )
+    rep_end = evaluate_candidate(proj, pls, rt_end_adj)
+    assert any(
+        v.code == "routing_solder_bridge_risk" and v.action_level == "confirm_required"
+        for v in rep_end.violations
+    )
+
+    # (b2) solder_bridge at (7,5)~(7,6) adjacent to foreign pads -> confirm_required
+    rt_sb_adj = RoutingSolution(
+        bottom_bare_traces=[
+            *common_other_traces,
+            BottomBareTrace(
+                trace_id="tr_vcc_b1",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=3, y=0),
+                end_pad=GridPoint(x=7, y=5),
+                path_points=[GridPoint(x=3, y=0), GridPoint(x=7, y=0), GridPoint(x=7, y=5)],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.6,
+                wire_diameter_mm=0.6,
+            ),
+            BottomBareTrace(
+                trace_id="tr_vcc_sb",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=7, y=5),
+                end_pad=GridPoint(x=7, y=6),
+                path_points=[GridPoint(x=7, y=5), GridPoint(x=7, y=6)],
+                routing_method="solder_bridge",
+                trace_width_mm=0.8,
+                wire_diameter_mm=0.8,
+            ),
+            BottomBareTrace(
+                trace_id="tr_vcc_b2",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=7, y=6),
+                end_pad=GridPoint(x=10, y=8),
+                path_points=[GridPoint(x=7, y=6), GridPoint(x=7, y=10), GridPoint(x=10, y=10), GridPoint(x=10, y=8)],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.6,
+                wire_diameter_mm=0.6,
+            ),
+        ]
+    )
+    rep_sb = evaluate_candidate(proj, pls, rt_sb_adj)
+    assert any(
+        v.code == "routing_solder_bridge_risk" and v.action_level == "confirm_required"
+        for v in rep_sb.violations
+    )
+
+    # (b3) >= 3-grid parallel bare copper wires (even on unsoldered interiors) -> confirm_required
+    rt_par3 = clean_pass_routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *clean_pass_routing.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="tr_par_a",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=2, y=15),
+                    end_pad=GridPoint(x=8, y=15),
+                    path_points=[GridPoint(x=2, y=15), GridPoint(x=8, y=15)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+                BottomBareTrace(
+                    trace_id="tr_par_b",
+                    net_id="GND",
+                    start_pad=GridPoint(x=4, y=16),
+                    end_pad=GridPoint(x=6, y=16),
+                    path_points=[GridPoint(x=4, y=16), GridPoint(x=6, y=16)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+            ]
+        }
+    )
+    rep_par3 = evaluate_candidate(proj, pls, rt_par3)
+    assert any(
+        v.code == "routing_solder_bridge_risk" and v.action_level == "confirm_required"
+        for v in rep_par3.violations
+    )
