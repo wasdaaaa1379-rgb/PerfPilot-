@@ -111,3 +111,53 @@ def test_lm311_and_opa2140_definitions() -> None:
     assert opa2140.default_electrical_ratings is not None
     assert opa2140.default_electrical_ratings.max_voltage_v == 36.0
     validate_pin_swap_map(opa2140, dip8_variant, swap_ab)
+
+
+def test_lm358_and_pnp_s8550_definitions() -> None:
+    lm358 = get_part("ic_lm358")
+    s8550 = get_part("pnp_s8550")
+    dip8_variant = get_footprint("dip_8_socket").mounting_variants[0]
+    to92_variant = get_footprint("to92_transistor").mounting_variants[0]
+
+    assert lm358.part_family == "opamp"
+    assert len(lm358.pins) == 8
+    assert [(p.logical_pin, p.pin_name, p.electrical_type) for p in lm358.pins] == [
+        ("1", "OUT1", "output"),
+        ("2", "IN1-", "input"),
+        ("3", "IN1+", "input"),
+        ("4", "VCC-", "power"),
+        ("5", "IN2+", "input"),
+        ("6", "IN2-", "input"),
+        ("7", "OUT2", "output"),
+        ("8", "VCC+", "power"),
+    ]
+    assert lm358.is_polarized is True
+    assert len(lm358.swappable_subunits) == 1
+    assert lm358.swappable_subunits[0].group_id == "opamp_ab"
+    assert lm358.swappable_subunits[0].shared_fixed_pins == ["4", "8"]
+    assert [(u.unit_id, u.ordered_pins) for u in lm358.swappable_subunits[0].units] == [
+        ("A", ["1", "2", "3"]),
+        ("B", ["7", "6", "5"]),
+    ]
+    assert lm358.compatible_footprint_ids == ["dip_8_socket", "dip_8_direct"]
+    assert lm358.default_electrical_ratings is not None
+    assert lm358.default_electrical_ratings.max_voltage_v == 32.0
+    swap_ab = {"1": "7", "2": "6", "3": "5", "7": "1", "6": "2", "5": "3"}
+    validate_pin_swap_map(lm358, dip8_variant, swap_ab)
+
+    assert s8550.part_family == "transistor"
+    assert len(s8550.pins) == 3
+    assert [(p.logical_pin, p.pin_name, p.electrical_type) for p in s8550.pins] == [
+        ("1", "E", "passive"),
+        ("2", "B", "input"),
+        ("3", "C", "passive"),
+    ]
+    assert s8550.is_polarized is True
+    assert s8550.swappable_subunits == []
+    assert s8550.swappable_pin_groups == []
+    assert s8550.compatible_footprint_ids == ["to92_transistor"]
+    assert s8550.default_electrical_ratings is not None
+    assert s8550.default_electrical_ratings.max_voltage_v == 25.0
+    assert s8550.default_electrical_ratings.max_current_ma == 500.0
+    with pytest.raises(ValueError, match="Illegal pin swap"):
+        validate_pin_swap_map(s8550, to92_variant, {"1": "3", "3": "1"})

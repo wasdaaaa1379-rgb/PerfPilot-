@@ -242,6 +242,7 @@ def split_mixed_bare_headers(
                         role_hint=comp.role_hint,
                         polarity_verified=comp.polarity_verified,
                         header_interface_mode="bare_clip",
+                        header_group_id=comp.refdes,
                     )
                 )
                 for idx_p, old_pin in enumerate(old_pins, start=1):
@@ -262,6 +263,7 @@ def split_mixed_bare_headers(
                             role_hint=comp.role_hint,
                             polarity_verified=comp.polarity_verified,
                             header_interface_mode="bare_clip",
+                            header_group_id=comp.refdes,
                         )
                     )
                     pin_remap[(comp.refdes, old_pin)] = (new_ref, "1")
@@ -659,9 +661,14 @@ _SMD_FOOTPRINT_RE = re.compile(
 _PART_MODEL_CANONICAL_TOKENS: dict[str, tuple[str, ...]] = {
     "ic_ne5532": ("NE5532",),
     "ic_lm311": ("LM311",),
+    "ic_lm358": ("LM358",),
     "ic_opa2140": ("OPA2140",),
     "ic_lm324": ("LM324",),
     "ic_ne555": ("NE555",),
+    "reg_ams1117": ("AMS1117",),
+    "reg_7805": ("7805", "LM7805", "L7805"),
+    "npn_s8050": ("S8050",),
+    "pnp_s8550": ("S8550",),
 }
 
 
@@ -698,8 +705,12 @@ def _infer_part_and_footprint(
         return "ic_ne5532", "dip_8_socket", None
     if "LM311" in v:
         return "ic_lm311", "dip_8_socket", None
-    if any(tok in v for tok in ("OPA2140", "TL082", "LM358", "OPA2134")):
+    if "LM358" in v:
+        return "ic_lm358", "dip_8_socket", None
+    if any(tok in v for tok in ("OPA2140", "TL082", "OPA2134")):
         return "ic_opa2140", "dip_8_socket", None
+    if "LM324" in v:
+        return "ic_lm324", "dip_14_socket", None
     if "NE555" in v:
         return "ic_ne555", "dip_8_socket", None
     if "STM32" in v or "BLUEPILL" in fp:
@@ -718,6 +729,25 @@ def _infer_part_and_footprint(
         if "LED" in v or "LED" in fp:
             return "led_generic", "led_5mm", None
         return "diode_1n4148", "axial_diode_do35", None
+    if (
+        r.startswith("Q")
+        or any(
+            tok in v
+            for tok in ("S8050", "S8550", "2N2222", "2N3904", "2N3906", "2N2905", "BC547", "BC557")
+        )
+        or "TO-92" in fp
+        or "TO92" in fp
+    ):
+        if any(tok in v for tok in ("S8550", "2N3906", "2N2905", "BC557", "PNP")):
+            return "pnp_s8550", "to92_transistor", None
+        if any(tok in v for tok in ("S8050", "2N2222", "2N3904", "BC547", "NPN")):
+            return "npn_s8050", "to92_transistor", None
+        return (
+            "npn_s8050",
+            "to92_transistor",
+            f"Unrecognized transistor {refdes} ({value}, {kicad_fp}); "
+            "defaulted to npn_s8050/to92_transistor and requires manual NPN/PNP and EBC pinout confirmation",
+        )
     if r.startswith("RV") or "3296" in fp or "POTENTIOMETER" in fp:
         return "trimmer_pot", "trimmer_3296", None
     if r.startswith("R"):
@@ -845,7 +875,7 @@ def import_kicad_netlist(
             warnings.append(smd_msg)
 
         inferred_part_number: str | None = None
-        if value and value.upper() != "UNKNOWN" and part_def_id.startswith(("ic_", "reg_")):
+        if value and value.upper() != "UNKNOWN" and part_def_id.startswith(("ic_", "reg_", "npn_", "pnp_")):
             inferred_part_number = value
 
         components.append(
@@ -866,6 +896,12 @@ def import_kicad_netlist(
     _DIODE_CATHODE_TOKENS = {"K", "C", "CATHODE", "-", "NEG", "NEGATIVE", "N"}
     _CAP_POS_TOKENS = {"+", "POS", "POSITIVE", "P", "A", "ANODE"}
     _CAP_NEG_TOKENS = {"-", "NEG", "NEGATIVE", "N", "K", "CATHODE"}
+    _REG_IN_TOKENS = {"VI", "VIN", "IN", "INPUT", "V_IN"}
+    _REG_GND_TOKENS = {"GND", "GROUND", "ADJ", "ADJ/GND", "GND/ADJ", "COM", "COMMON"}
+    _REG_OUT_TOKENS = {"VO", "VOUT", "OUT", "OUTPUT", "V_OUT"}
+    _BJT_EMITTER_TOKENS = {"E", "EMITTER"}
+    _BJT_BASE_TOKENS = {"B", "BASE"}
+    _BJT_COLLECTOR_TOKENS = {"C", "COLLECTOR"}
 
     def _resolve_polarized_pin_from_func(part_def: PartDefinition, pin_func: str) -> str | None:
         tok = pin_func.strip().upper()
@@ -882,6 +918,20 @@ def import_kicad_netlist(
                 return pin_by_name.get("POS", "1")
             if tok in _CAP_NEG_TOKENS:
                 return pin_by_name.get("NEG", "2")
+        elif part_def.part_family == "regulator":
+            if tok in _REG_IN_TOKENS:
+                return pin_by_name.get("VIN", pin_by_name.get("IN", "1"))
+            if tok in _REG_GND_TOKENS:
+                return pin_by_name.get("GND", "2")
+            if tok in _REG_OUT_TOKENS:
+                return pin_by_name.get("VOUT", pin_by_name.get("OUT", "3"))
+        elif part_def.part_family == "transistor":
+            if tok in _BJT_EMITTER_TOKENS:
+                return pin_by_name.get("E", "1")
+            if tok in _BJT_BASE_TOKENS:
+                return pin_by_name.get("B", "2")
+            if tok in _BJT_COLLECTOR_TOKENS:
+                return pin_by_name.get("C", "3")
         return None
 
     # Pass 1: collect raw KiCad nodes including optional (pinfunction ...) metadata
@@ -906,14 +956,16 @@ def import_kicad_netlist(
                 kicad_pin_funcs.setdefault(ref_s, {})[pin_s] = pfunc_s
         raw_nets_with_fn.append({"net_id": net_name, "name": net_name, "nodes_fn": nodes_fn})
 
-    # Pass 2: resolve 2-pin polarized component polarity from KiCad (pinfunction ...)
-    # Standard KiCad Device:D / Device:LED use Pin 1=K, Pin 2=A whereas PerfPilot uses Pin 1=A, Pin 2=K.
+    # Pass 2: resolve 2-pin and 3-pin polarized component pinouts from KiCad (pinfunction ...)
+    # Standard KiCad Device:D/LED use Pin 1=K, Pin 2=A; AMS1117 uses 1=GND,2=VO,3=VI; BJTs vary (CBE/EBC/BCE).
     kicad_pin_remap: dict[tuple[str, str], str] = {}
     for comp in components:
         part_def = eff_parts_lib.get(comp.part_def_id)
-        if part_def is None or not part_def.is_polarized or len(part_def.pins) != 2:
+        if part_def is None or not part_def.is_polarized:
             continue
-        if part_def.part_family not in ("diode", "led", "capacitor"):
+        is_2pin_pol = len(part_def.pins) == 2 and part_def.part_family in ("diode", "led", "capacitor")
+        is_3pin_pol = len(part_def.pins) == 3 and part_def.part_family in ("regulator", "transistor")
+        if not (is_2pin_pol or is_3pin_pol):
             continue
         seen_raw = kicad_pin_funcs.get(comp.refdes, {})
         if not seen_raw:
@@ -945,12 +997,27 @@ def import_kicad_netlist(
                     f"Remapped polarized component {comp.refdes} ({comp.part_def_id}) using KiCad pinfunction: {mapping_desc}"
                 )
         else:
-            if part_def.part_family in ("diode", "led") or (proposed and len(set(proposed.values())) < len(proposed)):
-                pol_msg = (
-                    f"Polarized component {comp.refdes} ({comp.part_def_id}) in KiCad .net has missing or ambiguous "
-                    f"pinfunction ({', '.join(missing_or_unknown) or seen_raw}); note KiCad Device:D/LED defaults to "
-                    "Pin 1=K, Pin 2=A whereas PerfPilot uses Pin 1=A, Pin 2=K — verify anode/cathode mapping"
-                )
+            if (
+                part_def.part_family in ("diode", "led", "regulator", "transistor")
+                or (proposed and len(set(proposed.values())) < len(proposed))
+            ):
+                if part_def.part_family in ("regulator", "transistor"):
+                    expected_desc = (
+                        "1=VIN/IN, 2=GND, 3=VOUT/OUT"
+                        if part_def.part_family == "regulator"
+                        else "1=E, 2=B, 3=C"
+                    )
+                    pol_msg = (
+                        f"Polarized 3-pin {part_def.part_family} {comp.refdes} ({comp.part_def_id}) in KiCad .net has "
+                        f"missing, unknown, or conflicting pinfunction ({', '.join(missing_or_unknown) or seen_raw}); "
+                        f"PerfPilot expects {expected_desc} — verify pinout before routing"
+                    )
+                else:
+                    pol_msg = (
+                        f"Polarized component {comp.refdes} ({comp.part_def_id}) in KiCad .net has missing or ambiguous "
+                        f"pinfunction ({', '.join(missing_or_unknown) or seen_raw}); note KiCad Device:D/LED defaults to "
+                        "Pin 1=K, Pin 2=A whereas PerfPilot uses Pin 1=A, Pin 2=K — verify anode/cathode mapping"
+                    )
                 uncertains.append(
                     UncertainItem(
                         item_id=f"unc_polarity_pinout_{comp.refdes}",

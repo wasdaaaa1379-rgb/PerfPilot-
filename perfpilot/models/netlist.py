@@ -65,6 +65,7 @@ class ComponentInstance(PerfModel):
     pin_aliases: dict[str, str] = Field(default_factory=dict)
     polarity_verified: bool = False
     header_interface_mode: HeaderInterfaceMode = "bare_clip"
+    header_group_id: str | None = None
 
 
 class NetNode(PerfModel):

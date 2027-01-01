@@ -524,6 +524,105 @@ def _count_clean_pin_escapes(
     return clean
 
 
+def _bare_header_sibling_eval_cost(
+    cur_bare_sibs: Sequence[int],
+    pin_coords: Mapping[str, tuple[int, int]],
+    ep: EdgePreference | None,
+    slots: Sequence[_PlacedSlot | None],
+    edge_pref_by_idx: Mapping[int, EdgePreference],
+) -> float:
+    """Soft pairing cost for a split bare_clip header against already-placed siblings."""
+    best_sib_d: int | None = None
+    best_sib_idx = -1
+    best_sib_pair: tuple[tuple[int, int], tuple[int, int]] | None = None
+    my_hdr_pts = tuple(pin_coords.values())
+    for sib_idx in cur_bare_sibs:
+        sib_sl = slots[sib_idx]
+        if sib_sl is None:
+            continue
+        for pa in my_hdr_pts:
+            for pb in sib_sl.pin_coords.values():
+                d_ab = abs(pa[0] - pb[0]) + abs(pa[1] - pb[1])
+                if best_sib_d is None or d_ab < best_sib_d:
+                    best_sib_d = d_ab
+                    best_sib_idx = sib_idx
+                    best_sib_pair = (pa, pb)
+    if best_sib_d is None or best_sib_pair is None:
+        return 0.0
+    cost = 18.0 * max(0, best_sib_d - 5) + 1.5 * max(0, best_sib_d - 3)
+    ep_sib = edge_pref_by_idx.get(best_sib_idx)
+    if (
+        ep is not None
+        and ep_sib is not None
+        and ep.preferred_edge != "any"
+        and ep.preferred_edge == ep_sib.preferred_edge
+    ):
+        pa_b, pb_b = best_sib_pair
+        perp_diff = (
+            abs(pa_b[0] - pb_b[0])
+            if ep.preferred_edge in ("left", "right")
+            else abs(pa_b[1] - pb_b[1])
+        )
+        cost += 1.5 * perp_diff
+    return cost
+
+
+def _bare_header_sibling_mst_energy(
+    bare_header_sibling_groups: Sequence[Sequence[int]],
+    sl_list: Sequence[_PlacedSlot],
+    edge_pref_by_idx: Mapping[int, EdgePreference],
+) -> float:
+    """SA energy Section 3.7c: Prim MST soft pairing (3..5 grids) + same-edge alignment for split bare headers."""
+    energy = 0.0
+    for grp in bare_header_sibling_groups:
+        k_g = len(grp)
+        pts_g = [tuple(sl_list[ci].pin_coords.values()) for ci in grp]
+        in_mst = [False] * k_g
+        in_mst[0] = True
+        for _ in range(k_g - 1):
+            best_len = 10**9
+            best_u = -1
+            best_v = -1
+            best_pair: tuple[tuple[int, int], tuple[int, int]] | None = None
+            for ui in range(k_g):
+                if not in_mst[ui]:
+                    continue
+                pts_u = pts_g[ui]
+                for vi in range(k_g):
+                    if in_mst[vi]:
+                        continue
+                    pts_v = pts_g[vi]
+                    for pa in pts_u:
+                        for pb in pts_v:
+                            d_uv = abs(pa[0] - pb[0]) + abs(pa[1] - pb[1])
+                            if d_uv < best_len:
+                                best_len = d_uv
+                                best_u = ui
+                                best_v = vi
+                                best_pair = (pa, pb)
+            if best_v < 0 or best_pair is None:
+                break
+            in_mst[best_v] = True
+            e_len = float(best_len)
+            energy += 18.0 * max(0.0, e_len - 5.0) + 1.5 * max(0.0, e_len - 3.0)
+            ep_u = edge_pref_by_idx.get(grp[best_u])
+            ep_v = edge_pref_by_idx.get(grp[best_v])
+            if (
+                ep_u is not None
+                and ep_v is not None
+                and ep_u.preferred_edge != "any"
+                and ep_u.preferred_edge == ep_v.preferred_edge
+            ):
+                pa_m, pb_m = best_pair
+                perp_diff = (
+                    abs(pa_m[0] - pb_m[0])
+                    if ep_u.preferred_edge in ("left", "right")
+                    else abs(pa_m[1] - pb_m[1])
+                )
+                energy += 1.5 * perp_diff
+    return energy
+
+
 def place_components(
     project: ProjectDocument,
     strategy_profile: StrategyProfile = "easy_solder",
@@ -773,6 +872,19 @@ def place_components(
             m_h = meta_by_refdes.get(node.refdes)
             if m_h is not None and is_header_comp[m_h.idx] and node.logical_pin not in m_h.comp.nc_pins:
                 header_pin_net[m_h.idx][node.logical_pin] = net.net_id
+
+    # Same-origin split bare_clip header sibling groups (soft pairing within 3..5 grids)
+    _hdr_grp_map: dict[str, list[int]] = {}
+    for m in metas:
+        if is_bare_clip_header[m.idx] and m.comp.header_group_id:
+            _hdr_grp_map.setdefault(m.comp.header_group_id, []).append(m.idx)
+    bare_header_sibling_groups: list[list[int]] = [
+        grp for grp in _hdr_grp_map.values() if len(grp) >= 2
+    ]
+    bare_header_siblings_by_idx: dict[int, list[int]] = {}
+    for grp in bare_header_sibling_groups:
+        for idx_i in grp:
+            bare_header_siblings_by_idx[idx_i] = [idx_j for idx_j in grp if idx_j != idx_i]
 
     def _violates_bare_header_clearance(
         ci: int,
@@ -1915,6 +2027,8 @@ def place_components(
                         max(p[1] for p in act_pts),
                     )
 
+            cur_bare_sibs = bare_header_siblings_by_idx.get(comp_idx)
+
             def _eval_origin(
                 v_idx: int, r_idx: int, ox: int, oy: int, rdata: _RotData
             ) -> tuple[float, _PlacedSlot] | None:
@@ -2039,6 +2153,12 @@ def place_components(
                                 )
                                 prox_w_ov = 105.0 if strong_rail_strat else 80.0
                                 cost += (prox_w_ov * prio * (d - max_d)) if d > max_d else (10.0 * prio * d)
+
+                    # Same-origin split bare_clip header soft pairing (keep within 3..5 grids)
+                    if cur_bare_sibs:
+                        cost += _bare_header_sibling_eval_cost(
+                            cur_bare_sibs, pin_coords, ep, slots, edge_pref_by_idx
+                        )
 
                     # Edge preference (small connectors may float to dist<=2; modules stay at dist==0)
                     if ep is not None and ep.preferred_edge != "any":
@@ -3009,6 +3129,12 @@ def place_components(
                                 cheb = max(abs(ax - bx), abs(ay - by))
                                 if cheb < _BARE_HDR_MIN_CHEB:
                                     energy += 5000.0 * (_BARE_HDR_MIN_CHEB - cheb)
+
+            # 3.7c Same-origin split bare-header soft pairing (MST 3..5 grids + same-edge alignment)
+            if bare_header_sibling_groups:
+                energy += _bare_header_sibling_mst_energy(
+                    bare_header_sibling_groups, sl_list, edge_pref_by_idx
+                )
 
             # 3.8 Grounding rules (split/single-point/star/forbidden)
             for gr in grounding_rules:

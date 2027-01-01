@@ -223,6 +223,34 @@ def _build_part_library() -> dict[str, PartDefinition]:
             compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
         ),
         PartDefinition(
+            part_def_id="ic_lm358",
+            name="LM358 Dual Operational Amplifier",
+            part_family="opamp",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="OUT1", electrical_type="output"),
+                LogicalPinDef(logical_pin="2", pin_name="IN1-", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="IN1+", electrical_type="input"),
+                LogicalPinDef(logical_pin="4", pin_name="VCC-", electrical_type="power"),
+                LogicalPinDef(logical_pin="5", pin_name="IN2+", electrical_type="input"),
+                LogicalPinDef(logical_pin="6", pin_name="IN2-", electrical_type="input"),
+                LogicalPinDef(logical_pin="7", pin_name="OUT2", electrical_type="output"),
+                LogicalPinDef(logical_pin="8", pin_name="VCC+", electrical_type="power"),
+            ],
+            is_polarized=True,
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="opamp_ab",
+                    shared_fixed_pins=["4", "8"],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2", "3"]),
+                        SubunitDef(unit_id="B", ordered_pins=["7", "6", "5"]),
+                    ],
+                )
+            ],
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=32.0),
+            compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
+        ),
+        PartDefinition(
             part_def_id="ic_opa2140",
             name="OPA2140 / TL082 Precision JFET Dual Op-Amp",
             part_family="opamp",
@@ -333,6 +361,19 @@ def _build_part_library() -> dict[str, PartDefinition]:
         PartDefinition(
             part_def_id="npn_s8050",
             name="S8050 NPN Transistor",
+            part_family="transistor",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="E", electrical_type="passive"),
+                LogicalPinDef(logical_pin="2", pin_name="B", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="C", electrical_type="passive"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=25.0, max_current_ma=500.0),
+            compatible_footprint_ids=["to92_transistor"],
+        ),
+        PartDefinition(
+            part_def_id="pnp_s8550",
+            name="S8550 PNP Transistor",
             part_family="transistor",
             pins=[
                 LogicalPinDef(logical_pin="1", pin_name="E", electrical_type="passive"),

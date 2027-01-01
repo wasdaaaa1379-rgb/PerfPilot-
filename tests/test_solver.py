@@ -1725,5 +1725,115 @@ def test_solver_enforces_bare_header_7_62mm_clearance_on_same_edge() -> None:
     _attach_and_validate(proj, cand)
 
 
+def test_split_bare_header_siblings_stay_paired_within_soft_band_and_safe_clearance() -> None:
+    """Split bare_clip header siblings keep >= 3-grid diff-net clearance and <= 5-grid MST soft pairing."""
+    from perfpilot.ingestion import apply_confirm_verified, build_project_document, import_json_netlist
+    from perfpilot.library import get_board_preset
+
+    payload = {
+        "source_type": "manual",
+        "components": [
+            {"refdes": "U1", "part_def_id": "ic_lm358", "footprint_id": "dip_8_socket", "value": "LM358", "role_hint": "opamp"},
+            {"refdes": "R1", "part_def_id": "res_generic", "footprint_id": "axial_0.25w", "value": "10k"},
+            {"refdes": "R2", "part_def_id": "res_generic", "footprint_id": "axial_0.25w", "value": "10k"},
+            {"refdes": "R3", "part_def_id": "res_generic", "footprint_id": "axial_0.25w", "value": "1k"},
+            {"refdes": "R4", "part_def_id": "res_generic", "footprint_id": "axial_0.25w", "value": "10k"},
+            {"refdes": "C1", "part_def_id": "cap_ceramic", "footprint_id": "radial_cap_ceramic", "value": "100nF"},
+            {"refdes": "C2", "part_def_id": "cap_ceramic", "footprint_id": "radial_cap_ceramic", "value": "100nF"},
+            {"refdes": "J_PWR", "part_def_id": "conn_header_3p", "footprint_id": "header_1x3", "value": "DUAL_PWR", "role_hint": "connector"},
+            {"refdes": "J_IN", "part_def_id": "conn_header_2p", "footprint_id": "header_1x2", "value": "SIG_IN", "role_hint": "connector"},
+            {"refdes": "J_OUT", "part_def_id": "conn_header_2p", "footprint_id": "header_1x2", "value": "SIG_OUT", "role_hint": "connector"},
+        ],
+        "nets": [
+            {"net_id": "VCC_12V", "name": "VCC_12V", "net_class": "power", "nodes": [{"refdes": "J_PWR", "logical_pin": "1"}, {"refdes": "U1", "logical_pin": "8"}, {"refdes": "C1", "logical_pin": "1"}]},
+            {"net_id": "VEE_N12V", "name": "VEE_N12V", "net_class": "power", "nodes": [{"refdes": "J_PWR", "logical_pin": "3"}, {"refdes": "U1", "logical_pin": "4"}, {"refdes": "C2", "logical_pin": "1"}]},
+            {"net_id": "GND", "name": "GND", "net_class": "ground", "nodes": [{"refdes": "J_PWR", "logical_pin": "2"}, {"refdes": "J_IN", "logical_pin": "2"}, {"refdes": "J_OUT", "logical_pin": "2"}, {"refdes": "C1", "logical_pin": "2"}, {"refdes": "C2", "logical_pin": "2"}, {"refdes": "R1", "logical_pin": "2"}, {"refdes": "R4", "logical_pin": "2"}]},
+            {"net_id": "VIN", "name": "VIN", "net_class": "analog_sensitive", "nodes": [{"refdes": "J_IN", "logical_pin": "1"}, {"refdes": "U1", "logical_pin": "3"}]},
+            {"net_id": "FB", "name": "FB", "net_class": "analog_sensitive", "nodes": [{"refdes": "U1", "logical_pin": "2"}, {"refdes": "R1", "logical_pin": "1"}, {"refdes": "R2", "logical_pin": "1"}]},
+            {"net_id": "MID", "name": "MID", "net_class": "analog_sensitive", "nodes": [{"refdes": "U1", "logical_pin": "1"}, {"refdes": "R2", "logical_pin": "2"}, {"refdes": "U1", "logical_pin": "5"}]},
+            {"net_id": "BUF_OUT", "name": "BUF_OUT", "net_class": "signal", "nodes": [{"refdes": "U1", "logical_pin": "6"}, {"refdes": "U1", "logical_pin": "7"}, {"refdes": "R3", "logical_pin": "1"}]},
+            {"net_id": "VOUT", "name": "VOUT", "net_class": "signal", "nodes": [{"refdes": "R3", "logical_pin": "2"}, {"refdes": "R4", "logical_pin": "1"}, {"refdes": "J_OUT", "logical_pin": "1"}]},
+        ],
+        "constraints": {
+            "edge_preferences": [
+                {"refdes": "J_PWR", "preferred_edge": "top", "face_outward": True},
+                {"refdes": "J_IN", "preferred_edge": "left", "face_outward": True},
+                {"refdes": "J_OUT", "preferred_edge": "right", "face_outward": True},
+            ]
+        },
+    }
+
+    ing = import_json_netlist(payload, split_bare_headers=True)
+    ing.netlist = apply_confirm_verified(ing.netlist)
+    proj = build_project_document(
+        ing,
+        get_board_preset("perf_7x9cm"),
+        name="Split Bare Header Sibling Pairing",
+        project_id="test-split-bare-header-pairing",
+    )
+
+    cand = solve_project(proj, strategy_profile="easy_solder", timeout_sec=12.0)
+    assert cand.solve_status == "success", cand.evaluation.violations
+    assert cand.evaluation.software_solderable is True
+    assert not any(v.code.startswith("bare_header_") for v in cand.evaluation.violations)
+
+    pl_by_ref = {p.refdes: p for p in cand.placements}
+    pin_net = {
+        (n.refdes, n.logical_pin): net.net_id
+        for net in proj.netlist.nets
+        for n in net.nodes
+    }
+
+    bare_headers = [
+        c for c in proj.netlist.components
+        if proj.footprints[c.footprint_id].category == "header" and c.header_interface_mode == "bare_clip"
+    ]
+    for i in range(len(bare_headers)):
+        ca = bare_headers[i]
+        for j in range(i + 1, len(bare_headers)):
+            cb = bare_headers[j]
+            for lpa, pa in pl_by_ref[ca.refdes].pin_grid_map.items():
+                na = pin_net.get((ca.refdes, lpa))
+                if na is None:
+                    continue
+                for lpb, pb in pl_by_ref[cb.refdes].pin_grid_map.items():
+                    nb = pin_net.get((cb.refdes, lpb))
+                    if nb is None or nb == na:
+                        continue
+                    cheb = max(abs(pa.x - pb.x), abs(pa.y - pb.y))
+                    assert cheb >= 3, f"{ca.refdes}.{lpa}({pa}) vs {cb.refdes}.{lpb}({pb}) cheb={cheb} < 3"
+
+    groups: dict[str, list[str]] = {}
+    for c in bare_headers:
+        if c.header_group_id:
+            groups.setdefault(c.header_group_id, []).append(c.refdes)
+    assert set(groups.keys()) == {"J_IN", "J_OUT", "J_PWR"}
+
+    for gid, refs in groups.items():
+        assert len(refs) >= 2
+        in_mst = {refs[0]}
+        mst_edges: list[tuple[str, str, int]] = []
+        while len(in_mst) < len(refs):
+            best: tuple[int, str, str] | None = None
+            for u in in_mst:
+                for v in refs:
+                    if v in in_mst:
+                        continue
+                    d = min(
+                        abs(pa.x - pb.x) + abs(pa.y - pb.y)
+                        for pa in pl_by_ref[u].pin_grid_map.values()
+                        for pb in pl_by_ref[v].pin_grid_map.values()
+                    )
+                    if best is None or d < best[0]:
+                        best = (d, u, v)
+            assert best is not None
+            mst_edges.append((best[1], best[2], best[0]))
+            in_mst.add(best[2])
+        max_edge = max(e[2] for e in mst_edges)
+        assert max_edge <= 5, f"Sibling header group {gid} MST max edge {max_edge} > 5: {mst_edges}"
+
+    _attach_and_validate(proj, cand)
+
+
 
 

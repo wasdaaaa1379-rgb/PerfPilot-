@@ -165,7 +165,17 @@ def test_analog_ic_inference_and_net_class_rules() -> None:
         "dip_8_socket",
         None,
     )
-    for val in ("OPA2140", "TL082", "LM358", "OPA2134"):
+    assert _infer_part_and_footprint("U2", "LM358", "Package_DIP:DIP-8") == (
+        "ic_lm358",
+        "dip_8_socket",
+        None,
+    )
+    assert _infer_part_and_footprint("U3", "LM324", "Package_DIP:DIP-14") == (
+        "ic_lm324",
+        "dip_14_socket",
+        None,
+    )
+    for val in ("OPA2140", "TL082", "OPA2134"):
         assert _infer_part_and_footprint("U1", val, "Package_DIP:DIP-8") == (
             "ic_opa2140",
             "dip_8_socket",
@@ -247,18 +257,18 @@ def test_import_json_netlist_preserves_constraints() -> None:
 
 def test_kicad_smd_and_reused_ic_model_require_confirmation_and_rv_potentiometer() -> None:
     """SMD-to-THT mapping and reused IC pinout models must emit unresolved uncertains/warnings; exact DIP-8 & RV1 stay clean."""
-    # 1. LM358 + SOIC-8: preserves source_footprint/part_number, emits unresolved uncertains & warnings, blocks gate
+    # 1. TL082 + SOIC-8: preserves source_footprint/part_number, emits unresolved uncertains & warnings, blocks gate
     smd_source = """(export
       (components
-        (comp (ref U1) (value LM358) (footprint Package_SO:SOIC-8_3.9x4.9mm_P1.27mm))
+        (comp (ref U1) (value TL082) (footprint Package_SO:SOIC-8_3.9x4.9mm_P1.27mm))
         (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial)))
       (nets
         (net (code 1) (name SIG) (node (ref U1) (pin 1)) (node (ref R1) (pin 1)))
         (net (code 2) (name GND) (node (ref U1) (pin 4)) (node (ref R1) (pin 2)))))"""
     res_smd = import_kicad_netlist(smd_source)
     u1 = next(c for c in res_smd.netlist.components if c.refdes == "U1")
-    assert u1.value == "LM358"
-    assert u1.part_number == "LM358"
+    assert u1.value == "TL082"
+    assert u1.part_number == "TL082"
     assert u1.source_footprint == "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm"
     assert u1.part_def_id == "ic_opa2140"
     assert u1.footprint_id == "dip_8_socket"
@@ -266,11 +276,11 @@ def test_kicad_smd_and_reused_ic_model_require_confirmation_and_rv_potentiometer
     u1_uncertains = [u for u in res_smd.netlist.uncertain_items if u.target_ref == "U1"]
     assert len(u1_uncertains) >= 2
     assert all(u.resolved is False for u in u1_uncertains)
-    assert any("SOIC-8" in u.message and "dip_8_socket" in u.message for u in u1_uncertains)
-    assert any("LM358" in u.message and "ic_opa2140" in u.message for u in u1_uncertains)
+    assert any(u.item_id == "unc_smd_fp_U1" and "SOIC-8" in u.message and "dip_8_socket" in u.message for u in u1_uncertains)
+    assert any(u.item_id == "unc_part_alias_U1" and "TL082" in u.message and "ic_opa2140" in u.message for u in u1_uncertains)
     assert len(res_smd.warnings) >= 2
     assert any("SOIC-8" in w and "dip_8_socket" in w for w in res_smd.warnings)
-    assert any("LM358" in w and "ic_opa2140" in w for w in res_smd.warnings)
+    assert any("TL082" in w and "ic_opa2140" in w for w in res_smd.warnings)
 
     # Even if other checklist items are checked, unresolved uncertains must block check_verification_gate
     nl_partial = res_smd.netlist.model_copy(deep=True)
@@ -293,6 +303,31 @@ def test_kicad_smd_and_reused_ic_model_require_confirmation_and_rv_potentiometer
     )
     assert res_ovr.netlist.uncertain_items == []
     assert res_ovr.warnings == []
+
+    # 1b. Exact LM358 + DIP-8 maps to ic_lm358 cleanly; LM358 + SOIC-8 still triggers unc_smd_fp_U1
+    lm358_dip_source = """(export
+      (components
+        (comp (ref U1) (value LM358) (footprint Package_DIP:DIP-8_W7.62mm))
+        (comp (ref R1) (value 10k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name SIG) (node (ref U1) (pin 1)) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 4)) (node (ref R1) (pin 2)))))"""
+    res_lm358_dip = import_kicad_netlist(lm358_dip_source)
+    u1_lm358 = next(c for c in res_lm358_dip.netlist.components if c.refdes == "U1")
+    assert u1_lm358.part_def_id == "ic_lm358"
+    assert u1_lm358.footprint_id == "dip_8_socket"
+    assert res_lm358_dip.netlist.uncertain_items == []
+    assert res_lm358_dip.warnings == []
+
+    lm358_smd_source = """(export
+      (components
+        (comp (ref U1) (value LM358) (footprint Package_SO:SOIC-8_3.9x4.9mm_P1.27mm))
+        (comp (ref R1) (value 10k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name SIG) (node (ref U1) (pin 1)) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 4)) (node (ref R1) (pin 2)))))"""
+    res_lm358_smd = import_kicad_netlist(lm358_smd_source)
+    assert [u.item_id for u in res_lm358_smd.netlist.uncertain_items] == ["unc_smd_fp_U1"]
 
     # 2. Exact match OPA2140 + DIP-8 produces zero false-positive uncertains/warnings
     exact_source = """(export
@@ -365,8 +400,12 @@ def test_split_mixed_bare_headers_and_unsplit_warning_and_mated_plug() -> None:
     assert "J_PWR" not in refs
     assert "J_PWR_P1" in refs and refs["J_PWR_P1"].footprint_id == "header_1x1"
     assert "J_PWR_P2" in refs and refs["J_PWR_P2"].footprint_id == "header_1x1"
+    assert refs["J_PWR_P1"].header_group_id == "J_PWR"
+    assert refs["J_PWR_P2"].header_group_id == "J_PWR"
     assert "J_GND2" in refs and refs["J_GND2"].footprint_id == "header_1x2"
+    assert refs["J_GND2"].header_group_id is None
     assert "J_BUS" in refs and refs["J_BUS"].header_interface_mode == "mated_plug"
+    assert refs["J_BUS"].header_group_id is None
     assert "conn_header_1p" in res_split.parts and "header_1x1" in res_split.footprints
     assert res_split.constraints is not None
     assert {ep.refdes for ep in res_split.constraints.edge_preferences} == {"J_PWR_P1", "J_PWR_P2"}
@@ -432,5 +471,174 @@ def test_kicad_diode_led_and_electrolytic_polarity_pinfunction_mapping() -> None
     assert any(u.item_id == "unc_polarity_pinout_D1" and not u.resolved for u in res_no_pf.netlist.uncertain_items)
     gate = check_verification_gate(res_no_pf.netlist, res_no_pf.parts)
     assert gate.passed is False
+
+
+def test_kicad_3pin_regulators_transistors_and_lm324_pinfunction_safeguards() -> None:
+    """3-pin regulators/BJTs map KiCad pinfunctions accurately, block on missing/conflicting metadata, and LM324 maps cleanly."""
+
+    def _pin_name_by_net(res, ref: str) -> dict[str, str]:
+        comp = next(c for c in res.netlist.components if c.refdes == ref)
+        pin_names = {p.logical_pin: p.pin_name for p in res.parts[comp.part_def_id].pins}
+        return {
+            net.net_id: pin_names[n.logical_pin]
+            for net in res.netlist.nets
+            for n in net.nodes
+            if n.refdes == ref
+        }
+
+    # a) KiCad standard AMS1117 (1=GND, 2=VO, 3=VI) -> PerfPilot (1=VIN, 2=GND, 3=VOUT) + SOT-223 triggers SMD gate
+    kicad_ams_sot = """(export (version "E")
+      (components
+        (comp (ref U1) (value AMS1117-3.3) (footprint Package_TO_SOT_SMD:SOT-223-3_TabPin2))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207))
+        (comp (ref R2) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name VIN_5V) (node (ref U1) (pin 3) (pinfunction "VI")) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 1) (pinfunction "GND")) (node (ref R1) (pin 2)) (node (ref R2) (pin 2)))
+        (net (code 3) (name VOUT_3V3) (node (ref U1) (pin 2) (pinfunction "VO")) (node (ref R2) (pin 1)))))"""
+    res_ams = import_kicad_netlist(kicad_ams_sot)
+    u1_ams = next(c for c in res_ams.netlist.components if c.refdes == "U1")
+    assert u1_ams.part_def_id == "reg_ams1117"
+    assert u1_ams.footprint_id == "mod_buck_ams1117"
+    assert _pin_name_by_net(res_ams, "U1") == {"VIN_5V": "VIN", "GND": "GND", "VOUT_3V3": "VOUT"}
+    assert u1_ams.pin_aliases == {
+        "1": "kicad_pin_3(VI)",
+        "2": "kicad_pin_1(GND)",
+        "3": "kicad_pin_2(VO)",
+    }
+    assert any("Remapped polarized component U1" in w for w in res_ams.warnings)
+    assert [u.item_id for u in res_ams.netlist.uncertain_items] == ["unc_smd_fp_U1"]
+
+    # a2) 4-pin SOT-223 with duplicate VO pins conflicts and emits unc_polarity_pinout_U1
+    kicad_ams_4pin_conflict = """(export (version "E")
+      (components
+        (comp (ref U1) (value AMS1117-3.3) (footprint Package_TO_SOT_SMD:SOT-223))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name VIN_5V) (node (ref U1) (pin 3) (pinfunction "VI")) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 1) (pinfunction "GND")) (node (ref R1) (pin 2)))
+        (net (code 3) (name VOUT_3V3) (node (ref U1) (pin 2) (pinfunction "VO")) (node (ref U1) (pin 4) (pinfunction "VO")))))"""
+    res_ams_conflict = import_kicad_netlist(kicad_ams_4pin_conflict)
+    assert any(u.item_id == "unc_polarity_pinout_U1" and not u.resolved for u in res_ams_conflict.netlist.uncertain_items)
+    assert check_verification_gate(res_ams_conflict.netlist, res_ams_conflict.parts).passed is False
+
+    # b) AMS1117 omitting pinfunction generates unresolved unc_polarity_pinout_U1 and blocks gate
+    kicad_ams_no_pf = """(export (version "D")
+      (components
+        (comp (ref U1) (value AMS1117-3.3) (footprint Module:AMS1117_THT))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name VIN_5V) (node (ref U1) (pin 1)) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 2)) (node (ref R1) (pin 2)))
+        (net (code 3) (name VOUT_3V3) (node (ref U1) (pin 3)))))"""
+    res_ams_no_pf = import_kicad_netlist(kicad_ams_no_pf)
+    assert any(u.item_id == "unc_polarity_pinout_U1" and not u.resolved for u in res_ams_no_pf.netlist.uncertain_items)
+    assert check_verification_gate(res_ams_no_pf.netlist, res_ams_no_pf.parts).passed is False
+
+    # c) LM7805 omitting pinfunction blocks gate; full IN/GND/OUT imports cleanly with 0 uncertains/warnings
+    kicad_7805_no_pf = """(export (version "D")
+      (components
+        (comp (ref U1) (value LM7805) (footprint Package_TO_SOT_THT:TO-220-3_Vertical))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name VIN_12V) (node (ref U1) (pin 1)) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 2)) (node (ref R1) (pin 2)))
+        (net (code 3) (name VCC_5V) (node (ref U1) (pin 3)))))"""
+    res_7805_no_pf = import_kicad_netlist(kicad_7805_no_pf)
+    assert any(u.item_id == "unc_polarity_pinout_U1" and not u.resolved for u in res_7805_no_pf.netlist.uncertain_items)
+    assert check_verification_gate(res_7805_no_pf.netlist, res_7805_no_pf.parts).passed is False
+
+    kicad_7805_clean = """(export (version "E")
+      (components
+        (comp (ref U1) (value LM7805) (footprint Package_TO_SOT_THT:TO-220-3_Vertical))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207))
+        (comp (ref R2) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name VIN_12V) (node (ref U1) (pin 1) (pinfunction "IN")) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 2) (pinfunction "GND")) (node (ref R1) (pin 2)) (node (ref R2) (pin 2)))
+        (net (code 3) (name VCC_5V) (node (ref U1) (pin 3) (pinfunction "OUT")) (node (ref R2) (pin 1)))))"""
+    res_7805_clean = import_kicad_netlist(kicad_7805_clean)
+    assert _pin_name_by_net(res_7805_clean, "U1") == {"VIN_12V": "IN", "GND": "GND", "VCC_5V": "OUT"}
+    assert res_7805_clean.netlist.uncertain_items == []
+    assert res_7805_clean.warnings == []
+
+    # d) Q_NPN_CBE (2N2222) and Q_PNP_EBC (S8550 / 2N2905): pinout remap, alias checks, exact S8550 clean, missing pf blocks
+    kicad_bjt_mix = """(export (version "E")
+      (components
+        (comp (ref Q1) (value 2N2222) (footprint Package_TO_SOT_THT:TO-92_Inline))
+        (comp (ref Q2) (value S8550) (footprint Package_TO_SOT_THT:TO-92_Inline))
+        (comp (ref Q3) (value 2N2905) (footprint Package_TO_SOT_THT:TO-92_Inline))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207))
+        (comp (ref R2) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name COL_NET)
+          (node (ref Q1) (pin 1) (pinfunction "C"))
+          (node (ref Q2) (pin 3) (pinfunction "C"))
+          (node (ref Q3) (pin 3) (pinfunction "C"))
+          (node (ref R1) (pin 1)))
+        (net (code 2) (name BASE_NET)
+          (node (ref Q1) (pin 2) (pinfunction "B"))
+          (node (ref Q2) (pin 2) (pinfunction "B"))
+          (node (ref Q3) (pin 2) (pinfunction "B"))
+          (node (ref R2) (pin 1)))
+        (net (code 3) (name EMIT_NET)
+          (node (ref Q1) (pin 3) (pinfunction "E"))
+          (node (ref Q2) (pin 1) (pinfunction "E"))
+          (node (ref Q3) (pin 1) (pinfunction "E"))
+          (node (ref R1) (pin 2))
+          (node (ref R2) (pin 2)))))"""
+    res_bjt = import_kicad_netlist(kicad_bjt_mix)
+    q1 = next(c for c in res_bjt.netlist.components if c.refdes == "Q1")
+    q2 = next(c for c in res_bjt.netlist.components if c.refdes == "Q2")
+    q3 = next(c for c in res_bjt.netlist.components if c.refdes == "Q3")
+    assert (q1.part_def_id, q1.footprint_id, q1.part_number) == ("npn_s8050", "to92_transistor", "2N2222")
+    assert (q2.part_def_id, q2.footprint_id, q2.part_number) == ("pnp_s8550", "to92_transistor", "S8550")
+    assert (q3.part_def_id, q3.footprint_id, q3.part_number) == ("pnp_s8550", "to92_transistor", "2N2905")
+    for ref in ("Q1", "Q2", "Q3"):
+        assert _pin_name_by_net(res_bjt, ref) == {"COL_NET": "C", "BASE_NET": "B", "EMIT_NET": "E"}
+    assert q1.pin_aliases == {"1": "kicad_pin_3(E)", "3": "kicad_pin_1(C)"}
+    assert q2.pin_aliases == {}
+    unc_ids = {u.item_id for u in res_bjt.netlist.uncertain_items}
+    assert unc_ids == {"unc_part_alias_Q1", "unc_part_alias_Q3"}
+
+    kicad_s8550_clean = """(export (version "E")
+      (components
+        (comp (ref Q1) (value S8550) (footprint Package_TO_SOT_THT:TO-92_Inline))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207))
+        (comp (ref R2) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name E_NET) (node (ref Q1) (pin 1) (pinfunction "E")) (node (ref R1) (pin 1)))
+        (net (code 2) (name B_NET) (node (ref Q1) (pin 2) (pinfunction "B")) (node (ref R1) (pin 2)) (node (ref R2) (pin 1)))
+        (net (code 3) (name C_NET) (node (ref Q1) (pin 3) (pinfunction "C")) (node (ref R2) (pin 2)))))"""
+    res_s8550_clean = import_kicad_netlist(kicad_s8550_clean)
+    assert res_s8550_clean.netlist.uncertain_items == []
+    assert res_s8550_clean.warnings == []
+
+    kicad_bjt_no_pf = """(export (version "D")
+      (components
+        (comp (ref Q1) (value S8550) (footprint Package_TO_SOT_THT:TO-92_Inline))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name E_NET) (node (ref Q1) (pin 1)) (node (ref R1) (pin 1)))
+        (net (code 2) (name B_NET) (node (ref Q1) (pin 2)) (node (ref R1) (pin 2)))
+        (net (code 3) (name C_NET) (node (ref Q1) (pin 3)))))"""
+    res_bjt_no_pf = import_kicad_netlist(kicad_bjt_no_pf)
+    assert any(u.item_id == "unc_polarity_pinout_Q1" and not u.resolved for u in res_bjt_no_pf.netlist.uncertain_items)
+    assert check_verification_gate(res_bjt_no_pf.netlist, res_bjt_no_pf.parts).passed is False
+
+    # e) LM324 + DIP-14 maps cleanly to ic_lm324 / dip_14_socket with 0 uncertains/warnings
+    kicad_lm324 = """(export (version "E")
+      (components
+        (comp (ref U1) (value LM324) (footprint Package_DIP:DIP-14_W7.62mm))
+        (comp (ref R1) (value 10k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name VCC_5V) (node (ref U1) (pin 4)) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref U1) (pin 11)) (node (ref R1) (pin 2)))))"""
+    res_lm324 = import_kicad_netlist(kicad_lm324)
+    u1_324 = next(c for c in res_lm324.netlist.components if c.refdes == "U1")
+    assert u1_324.part_def_id == "ic_lm324"
+    assert u1_324.footprint_id == "dip_14_socket"
+    assert res_lm324.netlist.uncertain_items == []
+    assert res_lm324.warnings == []
 
 
