@@ -279,3 +279,32 @@ def test_geometry_kernel_module_boundaries() -> None:
     assert "_rotate_rect_tuple" not in func_names
     assert "_tuple_sets_overlap" not in func_names
     assert "_is_body_tuples_within_board" not in func_names
+
+
+def test_unified_printed_grid_labels_bijective_and_large_boards() -> None:
+    """Printed grid labels are bijective across large boards (>=26 rows) and consistent across label styles."""
+    from perfpilot.library import get_board_preset
+
+    b57 = get_board_preset("perf_5x7cm")
+    assert gk.format_grid_label(GridPoint(x=0, y=0), b57) == "A1"
+    assert gk.format_grid_label(GridPoint(x=1, y=6), b57) == "G2"
+    assert gk.format_grid_label(GridPoint(x=17, y=23), b57) == "X18"
+
+    # Large board (>26 rows): row 26 must be AA (not A1, which would collide with row A col 11!)
+    b915 = get_board_preset("perf_9x15cm")
+    assert gk.format_row_label(25, "A-Z") == "Z"
+    assert gk.format_row_label(26, "A-Z") == "AA"
+    assert gk.format_row_label(51, "A-Z") == "AZ"
+    assert gk.format_row_label(52, "A-Z") == "BA"
+    all_labels = [
+        gk.format_grid_label(GridPoint(x=x, y=y), b915)
+        for y in range(b915.rows)
+        for x in range(b915.cols)
+    ]
+    assert len(all_labels) == len(set(all_labels))
+
+    # Alternate col=A-Z / row=1-N style
+    alt_board = b57.model_copy(
+        update={"coordinate_labels": b57.coordinate_labels.model_copy(update={"col_style": "A-Z", "row_style": "1-N"})}
+    )
+    assert gk.format_grid_label(GridPoint(x=1, y=6), alt_board) == "B7"

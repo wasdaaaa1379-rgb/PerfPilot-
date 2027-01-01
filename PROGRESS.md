@@ -1,14 +1,14 @@
 # PerfPilot 开发进度
 
-> 状态记录日期为 2026-12-29。当天已在 `CMD-027` 收口基线上重跑全量默认回归、`-m slow` 专项压测与 6 组求解器基准，结果见“当前验证状态”和“求解器基准记录”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
+> 状态记录日期为 2027-01-01。当天已完成 `TestPointPad` 占孔冲突与 Phase 10 测试点混合/直测指引修复、CLI `--nets-csv`、KiCad 二极管/LED/电解电容极性 `(pinfunction ...)` 导入映射及 MIT `LICENSE` 补齐，并在最新基线上重跑全量默认回归（111 项）；`-m slow` 专项压测（2 项）沿用同日未变求解器基线记录（本轮未重跑），结果见“当前验证状态”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
 
 ## 三维度状态总览（实现 / 软件验证 / 实物验证）
 
 | 维度 | 当前状态 | 证据与边界说明 |
 | --- | --- | --- |
-| **实现** | 本地 CLI 原型核心链路已完整实现 | 覆盖网表导入与人工核对门禁、模拟/数字常用器件库、SA 布局与 PathFinder 布线、四层 DRC（含 `CMD-027` 精细化手焊桥连物理模型）、4 类权威走线单一真相源（实时重建 `physical_segments`）、SVG 纸模、Markdown/JSON 指南（BOM 拆分镀锡铜线与 1 格拖锡连接）与离线 3D 视图 `board_3d.html` |
-| **软件验证** | 全量 96 项自动化测试通过 | 2026-12-29 实测默认回归 `94 passed, 2 deselected`（`275.43s`），`-m slow` 压测 `2 passed, 94 deselected`（`153.08s`）；其中 50 组随机压测为固定种子（`20261214..+49`）随机回归样本，不代表独立真实 EDA 泛化证明 |
-| **实物验证** | `prototype_verified = false`（未完成） | 1:1 纸模打印比例校准、实焊样机、通断与上电验收与同学独立试用均尚未开展（3D 视图已定案保留 3D 杜邦胶壳醒目示意外观，并在 3D 界面与文档中显式注明实物焊接、物料表与 DRC 均按 30AWG OK 细线（0.55 mm，无胶壳）执行）；自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过 |
+| **实现** | 本地 CLI 原型核心链路、首块实焊前可信度修复、全局裸排针防短路规则及 4 项确定性工程 Bug 修复已实现 | 覆盖网表导入与人工核对门禁（含 CLI `--nets-csv`、KiCad 二极管/LED/电解电容 `(pinfunction ...)` 极性映射与缺失拦截、混网裸排针按网自动拆分与 `--mated-plug` 显式豁免）、模拟/数字常用器件库（含 `header_1x1` / `conn_header_1p`）、SA 布局与 PathFinder 布线（强制异网裸排针至少间隔 2 空孔 / 中心距 >= 7.62mm）、四层 DRC（含 `bare_header_mixed_nets` / `bare_header_insufficient_clearance`、`TestPointPad` 占孔/本体/网络校验与 `dedicated_pin`/`probe_existing_pad` 区分、4 类走线端点/弯脚校验与中间焊点附件统计）、纸模与指南统一行列坐标、全端点导通万用表检查、`verify` 无默认通过与哈希/DRC 绑定、离线 3D 视图 `board_3d.html` 及 MIT `LICENSE` |
+| **软件验证** | 全量 113 项自动化测试（默认回归 111 项实测通过；2 项 slow 沿用同日记录） | 2027-01-01 实测默认回归 `111 passed, 2 deselected`（`249.67s`）；`-m slow` 压测沿用 2027-01-01 同日未变求解器基线记录 `2 passed, 110 deselected`（`139.56s`，本轮未重跑）；其中 50 组随机压测为固定种子（`20261214..+49`）随机回归样本，不代表独立真实 EDA 泛化证明 |
+| **实物验证** | `prototype_verified = false`（未完成） | 1:1 纸模打印比例校准、实焊样机（优先使用未手工改线且 4 颗 `header_1x1` 排针已按 >= 7.62mm 隔孔生成的 `exports/ne555-pwm-auto/`）、通断与上电验收及同学独立试用均尚未开展（3D 视图保留 3D 杜邦胶壳示意外观，并在 3D 界面与文档中注明实物、BOM 与 DRC 按 30AWG OK 细线 0.55 mm 执行）；自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过 |
 
 ## 当前阶段
 
@@ -39,29 +39,41 @@
 
 ## 未完成事项
 
-1. 对 T2（NE5532 运放滤波板）和 T3（STM32 加 OLED 模块板）导出的纸模进行 1:1 打印，测量 X/Y 校准标尺。
-2. 按焊接指南完成实物样机，记录器件、线材、板型、工具、耗时、失败点、返工和通断/上电结果。
-3. 让未参与开发的同学独立完成一次流程，观察导入映射、镜像理解和焊接步骤中的困惑。
-4. 持续维护 T1–T4 基准结果与工程文件（如 `projects/t2.perfproj.json`、`projects/t3.perfproj.json`）的同步，并按实焊反馈校准启发式约束。
-5. 再评估交互焊台、草图输入、.tel 导入和图形界面的优先级。
+### 当前首要目标（实物闭环）
 
-在完成第 1、2 项之前，不应将 prototype_verified 标记为 true。
+1. 使用基于原始 `projects/ne555_pwm_user.netlist.json` 自动拆分裸排针并自动求解且未经手工改线的 `exports/ne555-pwm-auto/`（`cand_easy_solder_scr2`，`pass_clean / 93.45`，4 颗独立 `header_1x1` 排针异网最小间距 4 格 / 3 空孔 / >= 10.16mm）完成 1:1 纸模打印与 `25.40mm` 校验标尺实测。
+2. 按焊接指南完成第一块实物样机，记录器件（焊前核对 `C1` 容量、二极管极性、电位器方向）、线材、工具、耗时、卡点、返工与万用表 19 项导通 / 10 项防连锡及上电结果，并用 `verify` 命令记录实测状态。
+3. 后续对 T2（NE5532 运放滤波板）和 T3（STM32 加 OLED 模块板）补充打印与实焊验证，并邀请未参与开发的同学独立完成一次流程。
+
+在完成实物打印、焊接与上电验证之前，不应将 `prototype_verified` 标记为 `true`。
+
+### 后续开发计划（暂不与实物验证混做）
+
+1. **输入与导入可靠性（剩余项）**：继续补齐更复杂 KiCad 符号/多单元器件的导入兼容性（二极管/LED/电解电容 `(pinfunction ...)` 极性映射与 CLI `--nets-csv` 已完成）。
+2. **基准与评估体系**：`T6` 基准定位处置（转为负面用例或替换为可解真实板型）；统一 DRC、求解器与快速估算的评分体系；开展未参与调参电路的求解器泛化与过拟合对照验证。
+3. **代码维护与扩展功能**：拆分大型模块（`pathfinder.py`、`placement.py`、`engine.py`、`viewer_3d.py`），在实物反馈后再评估交互焊台、草图输入、`.tel` 导入和图形界面的优先级（`TestPointPad` 占孔冲突与 MIT `LICENSE` 已完成）。
 
 ## 当前验证状态
 
-2026-12-29 在软件收口基线（`CMD-027`，含精细化手焊桥连物理模型区分未上锡 0.5mm 银线短直穿与真实焊点/拖锡/3 格长并行风险、中小板紧凑占板面积与卧式阻容搭桥、安全 1 格 `solder_bridge` 拖锡连接与 BOM 分离统计）上完成以下自动化验证（自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过，也不代表桌面浏览器实机手感验收通过）：
+2027-01-01 在完成 4 项确定性工程收尾（`TestPointPad` 占孔冲突修复与 `dedicated_pin`/`probe_existing_pad` 区分、CLI `--nets-csv`、KiCad 二极管/LED/电解电容 `(pinfunction ...)` 极性映射与缺失拦截、MIT `LICENSE`）及 Phase 10 测试点混合/直测指引修复后完成以下自动化验证（自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过，也不代表桌面浏览器实机操作或实焊验收通过）：
 
 1. **全量默认回归**：
    - 命令：`uv run pytest -v --tb=short`（退出码：`0`）
-   - 结果：`94 passed, 0 failed, 2 deselected`，耗时 `275.43s`（0:04:35）。
-   - 说明：当前测试集共 96 项，默认选择 94 项，跳过 2 项 `slow` 压测；软件默认回归全绿。
-2. **专项压测（`-m slow`）**：
-   - 命令：`uv run pytest -m slow -v -s`（退出码：`0`）
-   - 结果：`2 passed, 0 failed, 94 deselected`，耗时 `153.08s`（0:02:33）。
-   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`[Cat2 30x40] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | status=partial time=17.547s drc=False unrouted=7 score=None`。
-   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`[Cat7 50-Random] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | success_rate=96.0% (48/50) partial_rate=4.0% (2/50) failed=0/50 crash_rate=0.0% p50=2.235s p95=3.386s drc_consistency=100.0%`。该统计为固定种子（`20261214..+49`）随机回归样本下的合成网表结果，不作为独立真实 EDA 泛化证明或用户采用意愿依据。
+   - 结果：`111 passed, 0 failed, 2 deselected`，耗时 `249.67s`（0:04:09）。
+   - 说明：当前测试集共 113 项（较上轮新增 1 项 `test_guide_test_point_mixed_and_probe_modes` 回归测试），默认选择 111 项，跳过 2 项 `slow` 压测。
+2. **专项压测（`-m slow`，沿用 2027-01-01 同日未变求解器基线记录，本轮未重跑）**：
+   - 命令：`uv run pytest -m slow -v -s --tb=short`（退出码：`0`）
+   - 结果：`2 passed, 0 failed, 110 deselected`，耗时 `139.56s`（0:02:19）。
+   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`[Cat2 30x40] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | status=partial time=14.112s drc=False unrouted=8 score=None`。
+   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`[Cat7 50-Random] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | success_rate=100.0% (50/50) partial_rate=0.0% (0/50) failed=0/50 crash_rate=0.0% p50=2.215s p95=3.016s drc_consistency=100.0%`。该统计为固定种子（`20261214..+49`）随机回归样本下的合成网表结果，不作为独立真实 EDA 泛化证明或用户采用意愿依据。
 
 ### 历史记录（旧测试记录）
+
+- **2026-12-29 全局裸排针防短路规则基线**：默认回归 `107 passed, 0 failed, 2 deselected`（`236.34s`，总计 109 项）；`-m slow` 压测 `2 passed, 0 failed, 107 deselected`（`139.22s`，30×40 `partial unrouted=6 13.181s`，50 组随机 `96.0% (48/50)`、`p50=2.218s`、`p95=3.018s`）。
+
+- **2026-12-29 首块实焊前 4 项可信度修复基线**：默认回归 `102 passed, 0 failed, 2 deselected`（`230.26s`，总计 104 项）；`-m slow` 压测 `2 passed, 0 failed, 102 deselected`（`136.96s`，30×40 `partial unrouted=6 13.072s`，50 组随机 `100.0% (50/50)`、`p50=2.095s`、`p95=2.987s`）。
+
+- **2026-12-29 `CMD-027` 基线**：默认回归 `94 passed, 0 failed, 2 deselected`（`275.43s`，总计 96 项）；`-m slow` 专项压测 `2 passed, 0 failed, 94 deselected`（`153.08s`，30×40 `partial` `unrouted=7` `17.547s`，50 组随机 `96.0% (48/50)`、`partial_rate=4.0%`、`p50=2.235s`、`p95=3.386s`、`drc_consistency=100.0%`）。
 
 - **2026-12-27 CMD-024 基线**：默认回归 `91 passed, 0 failed, 2 deselected`（`303.62s`，总计 93 项）；`-m slow` 专项压测 `2 passed, 0 failed, 91 deselected`（`155.94s`，30×40 `partial` `unrouted=6` `13.984s`，50 组随机 `100.0% (50/50)`、`partial_rate=0.0%`、`p50=2.570s`、`p95=3.230s`、`drc_consistency=100.0%`）。
 

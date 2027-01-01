@@ -38,6 +38,7 @@ NetlistSourceType = Literal[
     "schematic_image_exp",
     "manual",
 ]
+HeaderInterfaceMode = Literal["bare_clip", "mated_plug"]
 
 
 class InstanceOverrides(PerfModel):
@@ -63,6 +64,7 @@ class ComponentInstance(PerfModel):
     instance_overrides: InstanceOverrides | None = None
     pin_aliases: dict[str, str] = Field(default_factory=dict)
     polarity_verified: bool = False
+    header_interface_mode: HeaderInterfaceMode = "bare_clip"
 
 
 class NetNode(PerfModel):

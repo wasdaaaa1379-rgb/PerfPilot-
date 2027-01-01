@@ -143,3 +143,72 @@ def test_record_prototype_verification_consistency(tmp_path: Path) -> None:
     )
     assert updated.candidates[0].prototype_verification is not None
     assert updated.candidates[0].prototype_verification.prototype_verified is True
+    assert updated.candidates[0].prototype_verification.candidate_content_hash == cand.candidate_content_hash
+    assert updated.candidates[0].prototype_verification.drc_status_at_verification == cand.evaluation.solderability_status
+    assert updated.candidates[0].prototype_verification.drc_software_solderable_at_verification is True
+    assert len(updated.candidates[0].prototype_verification_history) == 1
+
+
+def test_record_prototype_verification_partial_failed_history_and_blocked_drc(tmp_path: Path) -> None:
+    """Partial and failed bench records preserve history with hash/DRC snapshot; blocked DRC refuses prototype_verified=True."""
+    from perfpilot.models.common import GridRect
+
+    proj_path = tmp_path / "verify_hist.perfproj.json"
+    proj = build_t1_divider_led()
+    cand = solve_project(proj)
+    proj = proj.model_copy(update={"candidates": [cand], "active_candidate_id": cand.candidate_id})
+    s1 = save_project(proj, proj_path)
+
+    # 1. Partial bench record (continuity passed, power-on not yet tested)
+    v_partial = PrototypeVerification(
+        prototype_verified=False,
+        verified_by="student_a",
+        continuity_passed=True,
+        power_on_passed=None,
+        bench_notes="Continuity checked, awaiting power-on",
+    )
+    s2 = record_prototype_verification(proj_path, cand.candidate_id, v_partial, expected_project_revision=s1.revision)
+    pv2 = s2.candidates[0].prototype_verification
+    assert pv2 is not None
+    assert pv2.prototype_verified is False
+    assert pv2.continuity_passed is True
+    assert pv2.power_on_passed is None
+    assert pv2.candidate_content_hash == cand.candidate_content_hash
+    assert pv2.drc_status_at_verification == "pass_clean"
+
+    # 2. Failed bench record appends to history without discarding earlier record
+    v_fail = PrototypeVerification(
+        prototype_verified=False,
+        verified_by="student_a",
+        continuity_passed=True,
+        power_on_passed=False,
+        bench_notes="LED reversed on first try",
+    )
+    s3 = record_prototype_verification(proj_path, cand.candidate_id, v_fail, expected_project_revision=s2.revision)
+    assert len(s3.candidates[0].prototype_verification_history) == 2
+    assert s3.candidates[0].prototype_verification_history[0].power_on_passed is None
+    assert s3.candidates[0].prototype_verification_history[1].power_on_passed is False
+
+    # 3. Candidate failing live DRC cannot be marked prototype_verified=True
+    pin_pt = next(iter(cand.placements[0].pin_grid_map.values()))
+    blocked_board = s3.board.model_copy(
+        update={
+            "keepout_zones": [
+                *s3.board.keepout_zones,
+                GridRect(x_min=pin_pt.x, y_min=pin_pt.y, x_max=pin_pt.x, y_max=pin_pt.y),
+            ]
+        }
+    )
+    s4 = save_project(s3.model_copy(update={"board": blocked_board}), proj_path, expected_project_revision=s3.revision)
+    with pytest.raises(ValueError, match="failed live DRC"):
+        record_prototype_verification(
+            proj_path,
+            cand.candidate_id,
+            PrototypeVerification(
+                prototype_verified=True,
+                verified_by="student_a",
+                continuity_passed=True,
+                power_on_passed=True,
+            ),
+            expected_project_revision=s4.revision,
+        )

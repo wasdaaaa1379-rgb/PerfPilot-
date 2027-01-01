@@ -1832,6 +1832,12 @@ def _polish_placement_by_routing(
             other_pins: set[tuple[int, int]] = set()
             other_bodies: list[RectMM] = []
             other_keepouts: list[RectMM] = []
+            other_header_pins: list[tuple[bool, int, int, str]] = []
+            pin_net_lookup: dict[tuple[str, str], str] = {}
+            if fp.category == "header":
+                for net_h in netlist.nets:
+                    for node_h in net_h.nodes:
+                        pin_net_lookup[(node_h.refdes, node_h.logical_pin)] = net_h.net_id
             pin_by_ref_lp: dict[tuple[str, str], tuple[int, int]] = {}
             for j, opl in enumerate(cur_pls):
                 for olp, opt in opl.pin_grid_map.items():
@@ -1844,6 +1850,15 @@ def _polish_placement_by_routing(
                 oc = comp_by_refdes.get(opl.refdes)
                 if oc and oc.footprint_id in project.footprints:
                     ofp = project.footprints[oc.footprint_id]
+                    if fp.category == "header" and ofp.category == "header":
+                        obare = oc.header_interface_mode == "bare_clip"
+                        onc = set(oc.nc_pins)
+                        for olp, opt in opl.pin_grid_map.items():
+                            if olp in onc:
+                                continue
+                            onid = pin_net_lookup.get((opl.refdes, olp))
+                            if onid is not None:
+                                other_header_pins.append((obare, opt.x, opt.y, onid))
                     ovar = next((v for v in ofp.mounting_variants if v.variant_id == opl.variant_id), None)
                     if ovar is not None and ovar.clearance_keepout_mm is not None:
                         other_keepouts.append(
@@ -1876,6 +1891,20 @@ def _polish_placement_by_routing(
                         return None
                 court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, orig, rot, board)
                 p_map = {lp: phys_pts[swap_map.get(lp, lp)] for lp in logical_pins}
+                if fp.category == "header" and other_header_pins:
+                    my_bare = comp.header_interface_mode == "bare_clip"
+                    my_nc = set(comp.nc_pins)
+                    for lp_h, pt_h in p_map.items():
+                        if lp_h in my_nc:
+                            continue
+                        my_nid = pin_net_lookup.get((ref, lp_h))
+                        if my_nid is None:
+                            continue
+                        for obare, ox_h, oy_h, onid in other_header_pins:
+                            if not (my_bare or obare) or onid == my_nid:
+                                continue
+                            if max(abs(pt_h.x - ox_h), abs(pt_h.y - oy_h)) < 3:
+                                return None
                 return PlacementItem(
                     refdes=ref,
                     variant_id=var_id,

@@ -8,7 +8,8 @@ from collections.abc import Sequence
 
 from perfpilot import geometry_kernel as gk
 from perfpilot.drc import evaluate_candidate
-from perfpilot.models.board import BoardSpec
+from perfpilot.drc.grid_state import ProjectedBoardState, project_board_state
+from perfpilot.models.board import BoardSpec, LeadTerminal, WireTerminal
 from perfpilot.models.common import GridPoint
 from perfpilot.models.guide import (
     BomItem,
@@ -63,8 +64,8 @@ def _classify_component_phase(fp: FootprintDef, variant: MountingVariant) -> Sol
     return "ic_socket_header"
 
 
-def _compute_bend_dir(src_pt: GridPoint, next_pt: GridPoint, cols: int) -> str:
-    """Describe bend direction in front coordinates and mirrored back-view coordinates."""
+def _compute_bend_dir(src_pt: GridPoint, next_pt: GridPoint, board: BoardSpec) -> str:
+    """Describe bend direction using unified front/back printed board labels."""
     dx = next_pt.x - src_pt.x
     dy = next_pt.y - src_pt.y
     if dx > 0:
@@ -77,9 +78,39 @@ def _compute_bend_dir(src_pt: GridPoint, next_pt: GridPoint, cols: int) -> str:
         front_dir, back_dir = "上(-Y)", "上"
     else:
         front_dir, back_dir = "原地", "原地"
-    src_back = gk.front_to_back_grid(src_pt, cols)
-    next_back = gk.front_to_back_grid(next_pt, cols)
-    return f"正面{front_dir} / 镜像背面{back_dir} ({src_back.x},{src_back.y})->({next_back.x},{next_back.y})"
+    src_lbl = gk.format_grid_label(src_pt, board)
+    next_lbl = gk.format_grid_label(next_pt, board)
+    return f"正面{front_dir} / 镜像背面{back_dir} ({src_lbl}→{next_lbl})"
+
+
+def _format_path_labels(points: Sequence[GridPoint], board: BoardSpec) -> str:
+    """Format polyline waypoints using unified printed board labels (start → turns → end)."""
+    return " → ".join(gk.format_grid_label(pt, board) for pt in points)
+
+
+def _format_intermediate_nodes(
+    route_id: str,
+    state: ProjectedBoardState,
+    board: BoardSpec,
+) -> str:
+    """Format intermediate soldered junctions along a bare/bent route from shared ProjectedBoardState."""
+    mid_pads = state.intermediate_solder_pads_by_route.get(route_id, [])
+    if not mid_pads:
+        return ""
+    entries: list[str] = []
+    for pt in mid_pads:
+        partners: list[str] = []
+        for term in state.solder_attachments.get(pt, []):
+            if isinstance(term, LeadTerminal):
+                partners.append(format_pin_label(term.refdes, term.physical_pin, term.logical_pin))
+            elif isinstance(term, WireTerminal) and term.routing_id != route_id:
+                partners.append(term.routing_id)
+        pad_lbl = gk.format_grid_label(pt, board)
+        if partners:
+            entries.append(f"{pad_lbl}({', '.join(partners)})")
+        else:
+            entries.append(pad_lbl)
+    return f" [沿途必焊: {'；'.join(entries)}]"
 
 
 def _format_component_pin_swaps(pl: PlacementItem) -> list[str]:
@@ -187,14 +218,17 @@ def _build_multimeter_checks(
     project: ProjectDocument,
     cand: LayoutCandidate,
 ) -> list[ContinuityCheck]:
-    """Build multimeter continuity (must_be_connected) and short-circuit (must_not_short) checks."""
+    """Build full physical-endpoint continuity (must_be_connected) and short-circuit (must_not_short) checks."""
     checks: list[ContinuityCheck] = []
+    board = project.board
     pl_by_refdes = {pl.refdes: pl for pl in cand.placements}
-    comp_by_refdes = {c.refdes: c for c in project.netlist.components}
 
-    # 1. must_be_connected for every multi-pin net
+    # 1. must_be_connected spanning star covering EVERY physical terminal of every multi-pin net
     for net in project.netlist.nets:
-        pad_labels: list[tuple[GridPoint, str]] = []
+        if net.net_status == "single_pin_floating":
+            continue
+        pad_order: list[GridPoint] = []
+        labels_by_pad: dict[GridPoint, list[str]] = {}
         for node in net.nodes:
             pl = pl_by_refdes.get(node.refdes)
             if pl is None:
@@ -203,19 +237,27 @@ def _build_multimeter_checks(
             if pt is None:
                 continue
             ppin = pl.pin_swap_map.get(node.logical_pin, node.logical_pin)
-            pad_labels.append((pt, format_pin_label(node.refdes, ppin, node.logical_pin)))
-        if len(pad_labels) >= 2:
-            pa, la = pad_labels[0]
-            pb, lb = pad_labels[-1]
-            if pa != pb:
+            lbl = format_pin_label(node.refdes, ppin, node.logical_pin)
+            if pt not in labels_by_pad:
+                pad_order.append(pt)
+                labels_by_pad[pt] = [lbl]
+            elif lbl not in labels_by_pad[pt]:
+                labels_by_pad[pt].append(lbl)
+        if len(pad_order) >= 2:
+            pa = pad_order[0]
+            la = " / ".join(labels_by_pad[pa])
+            grid_a = gk.format_grid_label(pa, board)
+            for pb in pad_order[1:]:
+                lb = " / ".join(labels_by_pad[pb])
+                grid_b = gk.format_grid_label(pb, board)
                 checks.append(
                     ContinuityCheck(
                         check_type="must_be_connected",
                         risk_origin="actual_contact",
-                        label=f"网络 {net.name}: {la} <-> {lb}",
+                        label=f"网络 {net.name}: {la} ({grid_a}) <-> {lb} ({grid_b})",
                         pad_a=pa,
                         pad_b=pb,
-                        reason=f"验证网络 {net.name} ({net.net_class}) 导通",
+                        reason=f"验证网络 {net.name} ({net.net_class}) 端点导通",
                     )
                 )
 
@@ -232,7 +274,10 @@ def _build_multimeter_checks(
                     ContinuityCheck(
                         check_type="must_be_connected",
                         risk_origin="actual_contact",
-                        label=f"NetTie {tie.tie_id} 单焊盘汇接 ({' + '.join(tie.connected_nets)})",
+                        label=(
+                            f"NetTie {tie.tie_id} 单焊盘汇接 ({' + '.join(tie.connected_nets)}) "
+                            f"@ {gk.format_grid_label(anchor, board)}"
+                        ),
                         pad_a=anchor,
                         pad_b=anchor,
                         reason="确认星型单焊盘汇接点导通",
@@ -246,7 +291,10 @@ def _build_multimeter_checks(
                     ContinuityCheck(
                         check_type="must_be_connected",
                         risk_origin="actual_contact",
-                        label=f"NetTie {tie.tie_id} 0Ω 电阻 {tie.bound_resistor_refdes}",
+                        label=(
+                            f"NetTie {tie.tie_id} 0Ω 电阻 {tie.bound_resistor_refdes} "
+                            f"({gk.format_grid_label(pts[0], board)} <-> {gk.format_grid_label(pts[1], board)})"
+                        ),
                         pad_a=pts[0],
                         pad_b=pts[1],
                         reason=f"确认 0Ω 电阻已可靠桥接 {' + '.join(tie.connected_nets)}",
@@ -268,16 +316,10 @@ def _build_multimeter_checks(
             if pair_key in seen_pairs:
                 continue
             seen_pairs.add(pair_key)
-            la = (
-                f"{' / '.join(pad_pin_labels[pa])} ({pa.x},{pa.y})"
-                if pad_pin_labels.get(pa)
-                else f"({pa.x},{pa.y})"
-            )
-            lb = (
-                f"{' / '.join(pad_pin_labels[pb])} ({pb.x},{pb.y})"
-                if pad_pin_labels.get(pb)
-                else f"({pb.x},{pb.y})"
-            )
+            ga = gk.format_grid_label(pa, board)
+            gb = gk.format_grid_label(pb, board)
+            la = f"{' / '.join(pad_pin_labels[pa])} ({ga})" if pad_pin_labels.get(pa) else ga
+            lb = f"{' / '.join(pad_pin_labels[pb])} ({gb})" if pad_pin_labels.get(pb) else gb
             checks.append(
                 ContinuityCheck(
                     check_type="must_not_short",
@@ -289,7 +331,7 @@ def _build_multimeter_checks(
                 )
             )
 
-    # 4. Explicit power vs ground check if not yet covered
+    # 4. Explicit power-vs-ground and power-vs-power rail short checks if not yet covered
     power_pads: list[tuple[str, GridPoint]] = []
     ground_pads: list[tuple[str, GridPoint]] = []
     for net in project.netlist.nets:
@@ -305,20 +347,44 @@ def _build_multimeter_checks(
             elif net.net_class == "ground":
                 ground_pads.append((net.net_id, pt))
             break
-    if power_pads and ground_pads:
-        p_id, p_pt = power_pads[0]
-        g_id, g_pt = ground_pads[0]
-        if p_pt != g_pt and frozenset((p_pt, g_pt)) not in seen_pairs:
-            checks.append(
-                ContinuityCheck(
-                    check_type="must_not_short",
-                    risk_origin="package_inherent",
-                    label=f"电源-地防短路 ({p_id} vs {g_id})",
-                    pad_a=p_pt,
-                    pad_b=g_pt,
-                    reason="上电前必须用蜂鸣档确认电源与地之间无短路",
+    for p_id, p_pt in power_pads:
+        for g_id, g_pt in ground_pads:
+            pair_key = frozenset((p_pt, g_pt))
+            if p_pt != g_pt and pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                checks.append(
+                    ContinuityCheck(
+                        check_type="must_not_short",
+                        risk_origin="package_inherent",
+                        label=(
+                            f"电源-地防短路 ({p_id} @ {gk.format_grid_label(p_pt, board)} "
+                            f"vs {g_id} @ {gk.format_grid_label(g_pt, board)})"
+                        ),
+                        pad_a=p_pt,
+                        pad_b=g_pt,
+                        reason="上电前必须用蜂鸣档确认电源与地之间无短路",
+                    )
                 )
-            )
+    for i in range(len(power_pads)):
+        for j in range(i + 1, len(power_pads)):
+            p_id_a, p_pt_a = power_pads[i]
+            p_id_b, p_pt_b = power_pads[j]
+            pair_key = frozenset((p_pt_a, p_pt_b))
+            if p_pt_a != p_pt_b and pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                checks.append(
+                    ContinuityCheck(
+                        check_type="must_not_short",
+                        risk_origin="package_inherent",
+                        label=(
+                            f"电源轨间防短路 ({p_id_a} @ {gk.format_grid_label(p_pt_a, board)} "
+                            f"vs {p_id_b} @ {gk.format_grid_label(p_pt_b, board)})"
+                        ),
+                        pad_a=p_pt_a,
+                        pad_b=p_pt_b,
+                        reason="上电前必须用蜂鸣档确认不同电源轨之间无短路",
+                    )
+                )
 
     return checks
 
@@ -352,6 +418,14 @@ def _build_soldering_guide_with_live_eval(
         )
 
     live_cand = cand.model_copy(update={"evaluation": live_eval})
+    proj_state = project_board_state(
+        project.board,
+        project.netlist,
+        project.parts,
+        project.footprints,
+        live_cand.placements,
+        live_cand.routing,
+    )
 
     content_hash = compute_candidate_content_hash(
         project.board,
@@ -438,8 +512,8 @@ def _build_soldering_guide_with_live_eval(
 
     # Phase 1: Top insulated jumpers (before flush/low components)
     if cand.routing.top_insulated_jumpers:
-        jumper_desc = "; ".join(
-            f"{j.jumper_id}({j.net_id}: ({j.start_hole.x},{j.start_hole.y})->({j.end_hole.x},{j.end_hole.y}))"
+        jumper_desc = "；".join(
+            f"{j.jumper_id}[{j.net_id} | 24AWG正面绝缘跨线]: {_format_path_labels(j.waypoints, project.board)}"
             for j in cand.routing.top_insulated_jumpers
         )
         _add_step(
@@ -464,12 +538,32 @@ def _build_soldering_guide_with_live_eval(
         keep_pins: list[KeepLeadPin] = []
         swap_notes: list[str] = []
         polarity_notes: list[str] = []
+        mated_plug_notes: list[str] = []
+        bare_clip_refs: list[str] = []
+
+        pin_net_by_ref_lp: dict[tuple[str, str], str] = {}
+        for net_h in project.netlist.nets:
+            for node_h in net_h.nodes:
+                pin_net_by_ref_lp[(node_h.refdes, node_h.logical_pin)] = net_h.net_id
 
         for ref in refs:
             pl = pl_by_refdes[ref]
             comp = comp_by_refdes[ref]
             fp = project.footprints[comp.footprint_id]
             swap_notes.extend(_format_component_pin_swaps(pl))
+            if fp.category == "header":
+                nc_set_h = set(comp.nc_pins)
+                hdr_nets = sorted(
+                    {
+                        pin_net_by_ref_lp[(ref, lp)]
+                        for lp in pl.pin_grid_map
+                        if lp not in nc_set_h and (ref, lp) in pin_net_by_ref_lp
+                    }
+                )
+                if comp.header_interface_mode == "mated_plug" and len(hdr_nets) >= 2:
+                    mated_plug_notes.append(f"{ref}({comp.value})")
+                elif comp.header_interface_mode == "bare_clip":
+                    bare_clip_refs.append(ref)
             if fp.polarity_marker is not None:
                 rot_side = gk.rotate_side(fp.polarity_marker.local_side, pl.rotation)
                 polarity_notes.append(
@@ -485,7 +579,7 @@ def _build_soldering_guide_with_live_eval(
                 lpin = _logical_pin_for_physical(pl, br.source_physical_pin)
                 src_pt = br.path_points[0]
                 next_pt = br.path_points[1]
-                bend_dir = _compute_bend_dir(src_pt, next_pt, project.board.cols)
+                bend_dir = _compute_bend_dir(src_pt, next_pt, project.board)
                 keep_len = round(br.bend_length_grids * project.board.pitch_mm + 3.0, 2)
                 note = (
                     f"目标孔器件({', '.join(sorted(trefs))})尚未插装，引脚留长勿剪、暂不弯折以防堵孔"
@@ -511,6 +605,18 @@ def _build_soldering_guide_with_live_eval(
             inst_lines.append("极性/缺口方向确认：" + "；".join(polarity_notes) + "。")
         if swap_notes:
             inst_lines.append("引脚互换注意（按物理引脚焊接）：" + "；".join(swap_notes) + "。")
+        if mated_plug_notes:
+            inst_lines.append(
+                "固定插头排针安全提示（相邻 2.54mm 异网排针严禁裸鳄鱼夹直接夹持，须使用带绝缘胶壳的杜邦线/整体插头连接）："
+                + "、".join(mated_plug_notes)
+                + "。"
+            )
+        if bare_clip_refs:
+            inst_lines.append(
+                "裸排针防短路确认（"
+                + "、".join(bare_clip_refs)
+                + "）：单排连针仅接同一网络，异网排针已至少间隔 2 个空孔（中心距 >= 7.62mm）。"
+            )
         if keep_pins:
             inst_lines.append("两段式留脚提示：下列引脚暂留长勿剪短，也勿提前弯折。")
 
@@ -543,8 +649,10 @@ def _build_soldering_guide_with_live_eval(
             pl = pl_by_refdes[br.source_refdes]
             lpin = _logical_pin_for_physical(pl, br.source_physical_pin)
             pin_label = format_pin_label(br.source_refdes, br.source_physical_pin, lpin)
-            bend_dir = _compute_bend_dir(br.path_points[0], br.path_points[1], project.board.cols)
-            target_back = gk.front_to_back_grid(br.target_pad, project.board.cols)
+            bend_dir = _compute_bend_dir(br.path_points[0], br.path_points[1], project.board)
+            path_lbl = _format_path_labels(br.path_points, project.board)
+            target_lbl = gk.format_grid_label(br.target_pad, project.board)
+            mid_str = _format_intermediate_nodes(br.bridge_id, proj_state, project.board)
             fold_keep_pins.append(
                 KeepLeadPin(
                     refdes=br.source_refdes,
@@ -554,10 +662,10 @@ def _build_soldering_guide_with_live_eval(
                     keep_length_mm=round(br.bend_length_grids * project.board.pitch_mm + 2.0, 2),
                     bend_dir=bend_dir,
                     target_pad=br.target_pad,
-                    note=f"弯折至背面孔 ({target_back.x},{target_back.y}) 焊接",
+                    note=f"沿 {path_lbl} 弯折至孔位 {target_lbl} 焊接{mid_str}",
                 )
             )
-            fold_descs.append(f"{pin_label} -> 背面({target_back.x},{target_back.y}) [{br.net_id}]")
+            fold_descs.append(f"{br.bridge_id}[{br.net_id} | 背面弯脚]: {pin_label} ({path_lbl}){mid_str}")
 
         _add_step(
             phase="bent_lead_fold_and_solder",
@@ -579,14 +687,13 @@ def _build_soldering_guide_with_live_eval(
         if tie.implementation == "single_pad_bridge":
             anchor = (real.pad if real else None) or tie.anchor_pad
             if anchor is not None:
-                anchor_back = gk.front_to_back_grid(anchor, project.board.cols)
+                anchor_lbl = gk.format_grid_label(anchor, project.board)
                 _add_step(
                     phase="net_tie_bridge",
                     view_side="bottom_mirror",
                     title=f"NetTie 单焊盘星型汇接 ({tie.tie_id})",
                     instruction=(
-                        f"单焊盘星型汇接点（{nets_str} 仅在正面孔 ({anchor.x},{anchor.y}) / "
-                        f"背面镜像孔 ({anchor_back.x},{anchor_back.y}) 汇接，其余位置严禁短接）。"
+                        f"单焊盘星型汇接点（{nets_str} 仅在纸模孔位 {anchor_lbl} 汇接，其余位置严禁短接）。"
                     ),
                     depends_on=all_install_steps or ([last_step_idx] if last_step_idx is not None else []),
                     highlight_ids=[tie.tie_id],
@@ -619,44 +726,39 @@ def _build_soldering_guide_with_live_eval(
     ]
     signal_traces = [tr for tr in cand.routing.bottom_bare_traces if tr not in power_traces]
 
+    def _format_bare_trace_desc(tr) -> str:
+        mat = "背面1格拖锡" if tr.routing_method == "solder_bridge" else "背面镀锡铜线"
+        path_lbl = _format_path_labels(tr.path_points, project.board)
+        mid_str = _format_intermediate_nodes(tr.trace_id, proj_state, project.board)
+        return f"{tr.trace_id}[{tr.net_id} | {mat}]: {path_lbl}{mid_str}"
+
     if power_traces:
-        trace_desc = "; ".join(
-            f"{tr.trace_id}({tr.net_id}: 背面({gk.front_to_back_grid(tr.start_pad, project.board.cols).x},"
-            f"{gk.front_to_back_grid(tr.start_pad, project.board.cols).y})->"
-            f"({gk.front_to_back_grid(tr.end_pad, project.board.cols).x},"
-            f"{gk.front_to_back_grid(tr.end_pad, project.board.cols).y}))"
-            for tr in power_traces
-        )
+        trace_desc = "；".join(_format_bare_trace_desc(tr) for tr in power_traces)
         _add_step(
             phase="power_bus",
             view_side="bottom_mirror",
             title="背面焊接电源与地干线",
-            instruction=f"在镜像背面使用镀锡铜线或拖锡完成电源/地干线：{trace_desc}",
+            instruction=f"在镜像背面按纸模行列号完成电源/地干线（直线经过的空孔无需逐孔上锡，方括号内为沿途必焊交点）：{trace_desc}",
             depends_on=[last_step_idx] if last_step_idx is not None else all_install_steps,
             highlight_ids=[tr.trace_id for tr in power_traces],
         )
 
     # Phase 8: Bare signal traces
     if signal_traces:
-        sig_desc = "; ".join(
-            f"{tr.trace_id}({tr.net_id})" for tr in signal_traces
-        )
+        sig_desc = "；".join(_format_bare_trace_desc(tr) for tr in signal_traces)
         _add_step(
             phase="bare_signal_trace",
             view_side="bottom_mirror",
-            title="背面焊接信号裸线",
-            instruction=f"在镜像背面完成信号裸线走线（注意与相邻异网焊盘保持间距防连锡）：{sig_desc}",
+            title="背面焊接信号裸线与拖锡",
+            instruction=f"在镜像背面按纸模行列号完成信号裸线与1格拖锡（注意与相邻异网焊盘保持间距防连锡）：{sig_desc}",
             depends_on=[last_step_idx] if last_step_idx is not None else all_install_steps,
             highlight_ids=[tr.trace_id for tr in signal_traces],
         )
 
     # Phase 9: Bottom 30AWG OK wires
     if cand.routing.bottom_insulated_wires:
-        ok_desc = "; ".join(
-            f"{w.wire_id}({w.net_id}: 背面({gk.front_to_back_grid(w.start_pad, project.board.cols).x},"
-            f"{gk.front_to_back_grid(w.start_pad, project.board.cols).y})->"
-            f"({gk.front_to_back_grid(w.end_pad, project.board.cols).x},"
-            f"{gk.front_to_back_grid(w.end_pad, project.board.cols).y}))"
+        ok_desc = "；".join(
+            f"{w.wire_id}[{w.net_id} | 背面30AWG OK绝缘线]: {_format_path_labels(w.waypoints, project.board)}"
             for w in cand.routing.bottom_insulated_wires
         )
         _add_step(
@@ -670,17 +772,38 @@ def _build_soldering_guide_with_live_eval(
 
     # Phase 10: Test points
     if cand.routing.test_point_pads:
-        tp_desc = "; ".join(
-            f"{tp.label}({tp.net_id} @ ({tp.pad.x},{tp.pad.y})"
-            + (f", GND @ ({tp.paired_gnd_pad.x},{tp.paired_gnd_pad.y})" if tp.paired_gnd_pad else "")
-            + ")"
-            for tp in cand.routing.test_point_pads
-        )
+        gnd_net_ids = {n.net_id for n in project.netlist.nets if n.net_class == "ground"}
+        dedicated_descs: list[str] = []
+        probe_descs: list[str] = []
+        for tp in cand.routing.test_point_pads:
+            pad_lbl = gk.format_grid_label(tp.pad, project.board)
+            main_entry = f"{tp.label}({tp.net_id} @ {pad_lbl})"
+            if tp.realization_mode == "dedicated_pin":
+                dedicated_descs.append(main_entry)
+            else:
+                probe_descs.append(main_entry)
+            if tp.paired_gnd_pad is not None:
+                gnd_lbl = gk.format_grid_label(tp.paired_gnd_pad, project.board)
+                matched_gnd = next(
+                    (nid for nid in sorted(proj_state.pad_nets.get(tp.paired_gnd_pad, set())) if nid in gnd_net_ids),
+                    "GND",
+                )
+                if tp.paired_gnd_mode == "dedicated_pin":
+                    dedicated_descs.append(f"{tp.label} 配对独立地针({matched_gnd} @ {gnd_lbl})")
+                else:
+                    probe_descs.append(f"{tp.label} 参考地焊盘({matched_gnd} @ {gnd_lbl})")
+
+        inst_parts: list[str] = []
+        if dedicated_descs:
+            inst_parts.append("正面空孔插装并焊接独立测试针：" + "；".join(dedicated_descs) + "。")
+        if probe_descs:
+            inst_parts.append("背面已有焊盘直接搭表笔测量（孔已被器件/跨线占用，勿另插表笔座）：" + "；".join(probe_descs) + "。")
+        step_title = "安装与核对测试点" if dedicated_descs else "核对背面直测测试点"
         _add_step(
             phase="test_point",
-            view_side="top",
-            title="焊接测试点表笔座",
-            instruction=f"正面插装并焊接测试点（及配对地测试针）：{tp_desc}",
+            view_side="top" if dedicated_descs else "bottom_mirror",
+            title=step_title,
+            instruction=" ".join(inst_parts),
             depends_on=[last_step_idx] if last_step_idx is not None else all_install_steps,
             highlight_ids=[tp.label for tp in cand.routing.test_point_pads],
         )

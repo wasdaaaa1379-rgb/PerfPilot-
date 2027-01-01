@@ -6,6 +6,7 @@ import unicodedata
 from xml.sax.saxutils import escape
 
 from perfpilot import geometry_kernel as gk
+from perfpilot.drc.grid_state import project_board_state
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import GridPoint, LocalSide, PointMM, RectMM, ViewSide
 from perfpilot.models.guide import SolderingGuide, format_pin_label
@@ -15,15 +16,11 @@ from perfpilot.models.project import ProjectDocument
 
 
 def _col_label(idx: int, style: str) -> str:
-    if style == "A-Z":
-        return chr(ord("A") + idx) if idx < 26 else f"A{idx - 25}"
-    return str(idx + 1)
+    return gk.format_col_label(idx, style)
 
 
 def _row_label(idx: int, style: str) -> str:
-    if style == "A-Z":
-        return chr(ord("A") + idx) if idx < 26 else f"A{idx - 25}"
-    return str(idx + 1)
+    return gk.format_row_label(idx, style)
 
 
 def _char_width_mm(ch: str, font_size: float, bold: bool = False) -> float:
@@ -187,7 +184,7 @@ def _build_header_elements(
             )
             cur_y += meta_fs + 1.1
 
-    # 4. Pin-1 legend & book-page flip diagram
+    # 4. Pin-1 legend & book-page flip diagram (+ back-view routing material legend)
     legend_y = cur_y - 0.8
     parts.append(
         f'<g data-legend="pin1-and-flip" transform="translate(8.0, {legend_y:.2f})">'
@@ -199,6 +196,24 @@ def _build_header_elements(
         "</g>"
     )
     cur_y = legend_y + 8.5
+    if view_side == "bottom_mirror":
+        mat_y = cur_y - 0.8
+        parts.append(
+            f'<g data-legend="back-routing-materials" transform="translate(8.0, {mat_y:.2f})">'
+            '<rect x="0" y="0" width="136.0" height="6.2" rx="1.0" fill="#f8fafc" stroke="#94a3b8" stroke-width="0.25"/>'
+            '<line x1="2.5" y1="3.1" x2="8.5" y2="3.1" stroke="#d97706" stroke-width="0.7" stroke-linecap="round"/>'
+            '<text x="10.0" y="3.8" font-size="1.95" fill="#1e293b">镀锡铜线</text>'
+            '<line x1="29.0" y1="3.1" x2="35.0" y2="3.1" stroke="#334155" stroke-width="1.35" stroke-linecap="round"/>'
+            '<text x="36.8" y="3.8" font-size="1.95" fill="#1e293b">1格拖锡</text>'
+            '<line x1="55.5" y1="3.1" x2="61.5" y2="3.1" stroke="#16a34a" stroke-width="0.65" stroke-dasharray="1.2,0.5"/>'
+            '<text x="63.0" y="3.8" font-size="1.95" fill="#1e293b">背面弯脚</text>'
+            '<line x1="82.5" y1="3.1" x2="88.5" y2="3.1" stroke="#9333ea" stroke-width="0.55" stroke-linecap="round"/>'
+            '<text x="90.0" y="3.8" font-size="1.95" fill="#1e293b">OK飞线</text>'
+            '<circle cx="110.5" cy="3.1" r="1.15" fill="none" stroke="#b91c1c" stroke-width="0.35"/>'
+            '<text x="113.0" y="3.8" font-size="1.95" fill="#991b1b">沿途必焊点</text>'
+            "</g>"
+        )
+        cur_y = mat_y + 7.6
 
     # 5. Unacknowledged risks banner (auto-wrapped, dynamic height)
     if guide.unacknowledged_risks:
@@ -337,10 +352,9 @@ def _render_pin_swap_legend(
         for lpin, ppin in sorted(pl.pin_swap_map.items()):
             if ppin != lpin:
                 f_pt = pl.pin_grid_map[lpin]
-                b_pt = gk.front_to_back_grid(f_pt, board.cols)
                 full_lbl = format_pin_label(pl.refdes, ppin, lpin)
                 entries.append(
-                    f"{full_lbl} [正面({f_pt.x},{f_pt.y}) / 背面({b_pt.x},{b_pt.y})]"
+                    f"{full_lbl} [孔位 {gk.format_grid_label(f_pt, board)}]"
                 )
     if not entries:
         return [], start_y
@@ -571,13 +585,27 @@ def _render_svg_common(
                 f'points="{pt_str}" fill="none" stroke="#0284c7" stroke-width="0.7" stroke-linecap="round"/>'
             )
     else:
+        proj_state = project_board_state(
+            board,
+            project.netlist,
+            project.parts,
+            project.footprints,
+            cand.placements,
+            cand.routing,
+        )
         for tr in cand.routing.bottom_bare_traces:
             pts = [gk.front_to_back_mm(gk.grid_to_mm(wp, board), board) for wp in tr.path_points]
             pt_str = " ".join(f"{bx + p.x_mm:.3f},{by + p.y_mm:.3f}" for p in pts)
-            sw = 0.85 if tr.is_power_trunk else 0.55
+            if tr.routing_method == "solder_bridge":
+                stroke_col = "#334155"
+                sw = 1.35
+            else:
+                stroke_col = "#d97706"
+                sw = 0.85 if tr.is_power_trunk else 0.55
             elems.append(
-                f'<polyline data-layer="bottom_bare" data-net="{escape(tr.net_id)}" '
-                f'points="{pt_str}" fill="none" stroke="#d97706" stroke-width="{sw:.2f}" stroke-linecap="round"/>'
+                f'<polyline data-layer="bottom_bare" data-method="{escape(tr.routing_method)}" '
+                f'data-net="{escape(tr.net_id)}" points="{pt_str}" fill="none" '
+                f'stroke="{stroke_col}" stroke-width="{sw:.2f}" stroke-linecap="round"/>'
             )
         for br in cand.routing.bent_lead_bridges:
             pts = [gk.front_to_back_mm(gk.grid_to_mm(wp, board), board) for wp in br.path_points]
@@ -593,6 +621,20 @@ def _render_svg_common(
                 f'<polyline data-layer="bottom_insulated" data-net="{escape(wire.net_id)}" '
                 f'points="{pt_str}" fill="none" stroke="#9333ea" stroke-width="0.5" stroke-linecap="round"/>'
             )
+        # Highlight shared intermediate solder junctions on mirrored back view
+        mid_nodes_seen: set[GridPoint] = set()
+        for mid_pts in proj_state.intermediate_solder_pads_by_route.values():
+            for mpt in mid_pts:
+                if mpt in mid_nodes_seen:
+                    continue
+                mid_nodes_seen.add(mpt)
+                pmm = gk.front_to_back_mm(gk.grid_to_mm(mpt, board), board)
+                glbl = gk.format_grid_label(mpt, board)
+                elems.append(
+                    f'<circle data-role="intermediate-solder-node" data-grid-label="{escape(glbl)}" '
+                    f'cx="{bx + pmm.x_mm:.3f}" cy="{by + pmm.y_mm:.3f}" r="1.15" '
+                    f'fill="none" stroke="#b91c1c" stroke-width="0.34"/>'
+                )
 
     # NetTie callouts
     for real in cand.routing.net_tie_realizations:

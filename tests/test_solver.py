@@ -279,6 +279,7 @@ def test_router_exempts_same_comp_adjacent_pins_and_eliminates_bare_bridge_risk(
                     footprint_id="header_1x3",
                     value="1x3",
                     preferred_variant_id="standard",
+                    header_interface_mode="mated_plug",
                 ),
                 ComponentInstance(
                     refdes="XR1",
@@ -773,8 +774,8 @@ def test_spacious_large_board_spatial_spread_and_high_wall_compliance() -> None:
     comps = [
         ComponentInstance(refdes="XA1", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="OP1"),
         ComponentInstance(refdes="XA2", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="OP2"),
-        ComponentInstance(refdes="XH1", part_def_id="conn_header_4p", footprint_id="header_1x4", value="IN_HDR"),
-        ComponentInstance(refdes="XH2", part_def_id="conn_header_4p", footprint_id="header_1x4", value="OUT_HDR"),
+        ComponentInstance(refdes="XH1", part_def_id="conn_header_4p", footprint_id="header_1x4", value="IN_HDR", header_interface_mode="mated_plug"),
+        ComponentInstance(refdes="XH2", part_def_id="conn_header_4p", footprint_id="header_1x4", value="OUT_HDR", header_interface_mode="mated_plug"),
         *[
             ComponentInstance(refdes=f"XR{i}", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k")
             for i in range(1, 15)
@@ -1159,9 +1160,9 @@ def test_generic_dual_dip_dual_supply_cascade_orientation_and_flow() -> None:
                 ComponentInstance(refdes="CD2B", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF", role_hint="decoupling_cap"),
                 ComponentInstance(refdes="CB_POS", part_def_id="cap_electrolytic", footprint_id="radial_cap_elec_5mm", value="10uF"),
                 ComponentInstance(refdes="CB_NEG", part_def_id="cap_electrolytic", footprint_id="radial_cap_elec_5mm", value="10uF"),
-                ComponentInstance(refdes="J_SUP", part_def_id="conn_header_3p", footprint_id="header_1x3", value="PWR", role_hint="connector"),
-                ComponentInstance(refdes="J_SIG_IN", part_def_id="conn_header_2p", footprint_id="header_1x2", value="IN", role_hint="connector"),
-                ComponentInstance(refdes="J_SIG_OUT", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", role_hint="connector"),
+                ComponentInstance(refdes="J_SUP", part_def_id="conn_header_3p", footprint_id="header_1x3", value="PWR", role_hint="connector", header_interface_mode="mated_plug"),
+                ComponentInstance(refdes="J_SIG_IN", part_def_id="conn_header_2p", footprint_id="header_1x2", value="IN", role_hint="connector", header_interface_mode="mated_plug"),
+                ComponentInstance(refdes="J_SIG_OUT", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", role_hint="connector", header_interface_mode="mated_plug"),
             ],
             nets=[
                 NetDef(
@@ -1352,11 +1353,11 @@ def test_generic_vertical_flow_axis_cascaded_stage() -> None:
         CanonicalNetlist(
             source_type="manual",
             components=[
-                ComponentInstance(refdes="J_TOP", part_def_id="conn_header_2p", footprint_id="header_1x2", value="IN", role_hint="connector"),
+                ComponentInstance(refdes="J_TOP", part_def_id="conn_header_2p", footprint_id="header_1x2", value="IN", role_hint="connector", header_interface_mode="mated_plug"),
                 ComponentInstance(refdes="R_S1", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
                 ComponentInstance(refdes="R_S2", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="2.2k"),
                 ComponentInstance(refdes="R_SH", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="10k"),
-                ComponentInstance(refdes="J_BOT", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", role_hint="connector"),
+                ComponentInstance(refdes="J_BOT", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", role_hint="connector", header_interface_mode="mated_plug"),
             ],
             nets=[
                 NetDef(net_id="V_IN", name="V_IN", net_class="signal", nodes=[NetNode(refdes="J_TOP", logical_pin="1"), NetNode(refdes="R_S1", logical_pin="1")], verified_by_user=True),
@@ -1416,13 +1417,13 @@ def test_router_straight_bus_trunk_and_zero_micro_stair_bends() -> None:
         CanonicalNetlist(
             source_type="manual",
             components=[
-                ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR_IN"),
+                ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR_IN", header_interface_mode="mated_plug"),
                 ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
                 ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="2k"),
                 ComponentInstance(refdes="R3", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="4.7k"),
                 ComponentInstance(refdes="R4", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="10k"),
                 ComponentInstance(refdes="R5", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="10k"),
-                ComponentInstance(refdes="J2", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT"),
+                ComponentInstance(refdes="J2", part_def_id="conn_header_2p", footprint_id="header_1x2", value="OUT", header_interface_mode="mated_plug"),
             ],
             nets=[
                 NetDef(
@@ -1551,7 +1552,7 @@ def test_dip8_four_distinct_side_nets_solves_zero_jumpers_zero_ok_zero_bridge_ri
                 ComponentInstance(refdes="R3", part_def_id="res_generic", footprint_id="axial_0.25w", value="4.7k"),
                 ComponentInstance(refdes="R4", part_def_id="res_generic", footprint_id="axial_0.25w", value="2.2k"),
                 ComponentInstance(refdes="C1", part_def_id="cap_ceramic", footprint_id="radial_cap_ceramic", value="100nF"),
-                ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR", role_hint="connector"),
+                ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR", role_hint="connector", header_interface_mode="mated_plug"),
             ],
             nets=[
                 # Pins 1, 2, 3, 4 on the same side of DIP-8 belong to 4 distinct nets: GND, TRIG_N, OUT_N, VCC_5V
@@ -1647,6 +1648,82 @@ def test_dip8_four_distinct_side_nets_solves_zero_jumpers_zero_ok_zero_bridge_ri
     assert cand.evaluation.metrics.top_jumper_count == 0
     assert cand.evaluation.metrics.bottom_ok_wire_count == 0
     _attach_and_validate(proj, cand)
+
+
+def test_solver_enforces_bare_header_7_62mm_clearance_on_same_edge() -> None:
+    """Solver places different-net bare_clip headers on the same edge with >= 2 empty holes (Chebyshev >= 3)."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, EdgePreference
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_5x7cm")
+    nl = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="J_PWR_VCC", part_def_id="conn_header_1p", footprint_id="header_1x1", value="5V", role_hint="connector"),
+                ComponentInstance(refdes="J_PWR_GND", part_def_id="conn_header_1p", footprint_id="header_1x1", value="GND", role_hint="connector"),
+                ComponentInstance(refdes="J_SIG_OUT", part_def_id="conn_header_1p", footprint_id="header_1x1", value="OUT", role_hint="connector"),
+                ComponentInstance(refdes="J_OUT_GND", part_def_id="conn_header_1p", footprint_id="header_1x1", value="GND", role_hint="connector"),
+                ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="1k"),
+                ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", value="2k"),
+                ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="RED"),
+            ],
+            nets=[
+                NetDef(net_id="VCC_5V", name="VCC_5V", net_class="power", nodes=[NetNode(refdes="J_PWR_VCC", logical_pin="1"), NetNode(refdes="R1", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="OUT", name="OUT", net_class="signal", nodes=[NetNode(refdes="R1", logical_pin="2"), NetNode(refdes="R2", logical_pin="1"), NetNode(refdes="J_SIG_OUT", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="LED_A", name="LED_A", net_class="signal", nodes=[NetNode(refdes="R2", logical_pin="2"), NetNode(refdes="D1", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="GND", name="GND", net_class="ground", nodes=[NetNode(refdes="J_PWR_GND", logical_pin="1"), NetNode(refdes="J_OUT_GND", logical_pin="1"), NetNode(refdes="D1", logical_pin="2")], verified_by_user=True),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(nl)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-bare-hdr-clearance-solve",
+        name="Bare Header 7.62mm Clearance Solve",
+        created_at="2026-12-29T00:00:00+08:00",
+        updated_at="2026-12-29T00:00:00+08:00",
+        board=board,
+        netlist=nl,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            edge_preferences=[
+                EdgePreference(refdes="J_PWR_VCC", preferred_edge="left", face_outward=True),
+                EdgePreference(refdes="J_PWR_GND", preferred_edge="left", face_outward=True),
+                EdgePreference(refdes="J_SIG_OUT", preferred_edge="right", face_outward=True),
+                EdgePreference(refdes="J_OUT_GND", preferred_edge="right", face_outward=True),
+            ]
+        ),
+    )
+
+    cand = solve_project(proj, strategy_profile="easy_solder", timeout_sec=10.0)
+    assert cand.solve_status == "success", cand.evaluation.violations
+    assert cand.evaluation.software_solderable is True
+    assert not any(v.code.startswith("bare_header_") for v in cand.evaluation.violations)
+
+    pl_by_ref = {p.refdes: p for p in cand.placements}
+    hdr_nets = {
+        "J_PWR_VCC": "VCC_5V",
+        "J_PWR_GND": "GND",
+        "J_SIG_OUT": "OUT",
+        "J_OUT_GND": "GND",
+    }
+    hdr_refs = list(hdr_nets.keys())
+    for i in range(len(hdr_refs)):
+        for j in range(i + 1, len(hdr_refs)):
+            ra, rb = hdr_refs[i], hdr_refs[j]
+            if hdr_nets[ra] == hdr_nets[rb]:
+                continue
+            pa = pl_by_ref[ra].pin_grid_map["1"]
+            pb = pl_by_ref[rb].pin_grid_map["1"]
+            cheb = max(abs(pa.x - pb.x), abs(pa.y - pb.y))
+            assert cheb >= 3, f"{ra}({pa}) vs {rb}({pb}) Chebyshev={cheb} < 3"
+    _attach_and_validate(proj, cand)
+
 
 
 

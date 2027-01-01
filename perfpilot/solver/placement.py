@@ -759,6 +759,66 @@ def place_components(
                 if m_b != m_a:
                     comp_pin_links[m_a].append((m_b, lp_b, w))
 
+    # Bare pin-header alligator-clip safety lookup (Chebyshev >= 3 grids = >= 2 empty holes / 7.62mm)
+    _BARE_HDR_MIN_CHEB = 3
+    is_header_comp = [m.fp.category == "header" for m in metas]
+    is_bare_clip_header = [
+        (m.fp.category == "header" and m.comp.header_interface_mode == "bare_clip")
+        for m in metas
+    ]
+    header_comp_indices = [m.idx for m in metas if m.fp.category == "header"]
+    header_pin_net: list[dict[str, str]] = [{} for _ in metas]
+    for net in netlist.nets:
+        for node in net.nodes:
+            m_h = meta_by_refdes.get(node.refdes)
+            if m_h is not None and is_header_comp[m_h.idx] and node.logical_pin not in m_h.comp.nc_pins:
+                header_pin_net[m_h.idx][node.logical_pin] = net.net_id
+
+    def _violates_bare_header_clearance(
+        ci: int,
+        pin_coords: dict[str, tuple[int, int]],
+        slots_ref: Sequence[_PlacedSlot | None],
+        *,
+        exclude_a: int = -1,
+        exclude_b: int = -1,
+        extra_slot: _PlacedSlot | None = None,
+    ) -> bool:
+        if not is_header_comp[ci]:
+            return False
+        my_nets = header_pin_net[ci]
+        if not my_nets:
+            return False
+        ci_bare = is_bare_clip_header[ci]
+
+        def _pair_hits(oj: int, o_coords: dict[str, tuple[int, int]]) -> bool:
+            if not (ci_bare or is_bare_clip_header[oj]):
+                return False
+            o_nets = header_pin_net[oj]
+            if not o_nets:
+                return False
+            for lp_a, (ax, ay) in pin_coords.items():
+                na = my_nets.get(lp_a)
+                if na is None:
+                    continue
+                for lp_b, (bx, by) in o_coords.items():
+                    nb = o_nets.get(lp_b)
+                    if nb is None or nb == na:
+                        continue
+                    if max(abs(ax - bx), abs(ay - by)) < _BARE_HDR_MIN_CHEB:
+                        return True
+            return False
+
+        for oj in header_comp_indices:
+            if oj == ci or oj == exclude_a or oj == exclude_b:
+                continue
+            osl = slots_ref[oj]
+            if osl is not None and _pair_hits(oj, osl.pin_coords):
+                return True
+        if extra_slot is not None and is_header_comp[extra_slot.comp_idx]:
+            if _pair_hits(extra_slot.comp_idx, extra_slot.pin_coords):
+                return True
+        return False
+
     # Constraints lookup
     edge_pref_by_idx = {
         meta_by_refdes[ep.refdes].idx: ep
@@ -1924,6 +1984,8 @@ def place_components(
                 local_best_sl: _PlacedSlot | None = None
                 for s_idx, swap_map in enumerate(meta.swaps_per_var[v_idx]):
                     pin_coords = _resolve_pin_coords(meta.logical_pins, phys_pts_xy, swap_map)
+                    if _violates_bare_header_clearance(comp_idx, pin_coords, slots):
+                        continue
                     cost = base_cost
 
                     # Wirelength to already placed neighbors
@@ -2919,6 +2981,35 @@ def place_components(
                     if gap < min_gap:
                         energy += 90.0 * (min_gap - gap)
 
+            # 3.7b Bare pin-header alligator-clip spacing hard penalty (Chebyshev >= 3 grids)
+            if len(header_comp_indices) >= 2:
+                for hi_pos in range(len(header_comp_indices)):
+                    hi = header_comp_indices[hi_pos]
+                    nets_hi = header_pin_net[hi]
+                    if not nets_hi:
+                        continue
+                    bare_hi = is_bare_clip_header[hi]
+                    coords_hi = sl_list[hi].pin_coords
+                    for hj_pos in range(hi_pos + 1, len(header_comp_indices)):
+                        hj = header_comp_indices[hj_pos]
+                        if not (bare_hi or is_bare_clip_header[hj]):
+                            continue
+                        nets_hj = header_pin_net[hj]
+                        if not nets_hj:
+                            continue
+                        coords_hj = sl_list[hj].pin_coords
+                        for lpa, (ax, ay) in coords_hi.items():
+                            na = nets_hi.get(lpa)
+                            if na is None:
+                                continue
+                            for lpb, (bx, by) in coords_hj.items():
+                                nb = nets_hj.get(lpb)
+                                if nb is None or nb == na:
+                                    continue
+                                cheb = max(abs(ax - bx), abs(ay - by))
+                                if cheb < _BARE_HDR_MIN_CHEB:
+                                    energy += 5000.0 * (_BARE_HDR_MIN_CHEB - cheb)
+
             # 3.8 Grounding rules (split/single-point/star/forbidden)
             for gr in grounding_rules:
                 if gr.topology in ("single_point_connection", "split_ground") and len(gr.ground_nets) >= 2:
@@ -3430,6 +3521,10 @@ def place_components(
                     new_s = _best_swap_for_slot(ci, new_v, phys_pts_xy, cur_slots)
                 swap_map = meta.swaps_per_var[new_v][new_s]
                 pin_coords = _resolve_pin_coords(meta.logical_pins, phys_pts_xy, swap_map)
+                if _violates_bare_header_clearance(ci, pin_coords, cur_slots, exclude_a=ci):
+                    _set_grid_slot(old_sl, True)
+                    temp *= cooling
+                    continue
                 new_sl = _PlacedSlot(
                     comp_idx=ci,
                     var_idx=new_v,
@@ -3504,6 +3599,12 @@ def place_components(
                 phys_a, body_a, court_a, ko_a = chk_a
                 best_sa = _best_swap_for_slot(ca, old_a.var_idx, phys_a, cur_slots)
                 swap_a = ma.swaps_per_var[old_a.var_idx][best_sa]
+                pin_coords_a = _resolve_pin_coords(ma.logical_pins, phys_a, swap_a)
+                if _violates_bare_header_clearance(ca, pin_coords_a, cur_slots, exclude_a=ca, exclude_b=cb):
+                    _set_grid_slot(old_a, True)
+                    _set_grid_slot(old_b, True)
+                    temp *= cooling
+                    continue
                 new_a = _PlacedSlot(
                     comp_idx=ca,
                     var_idx=old_a.var_idx,
@@ -3512,7 +3613,7 @@ def place_components(
                     oy=nudge_oy,
                     swap_idx=best_sa,
                     phys_pts_xy=phys_a,
-                    pin_coords=_resolve_pin_coords(ma.logical_pins, phys_a, swap_a),
+                    pin_coords=pin_coords_a,
                     body_tuples=body_a,
                     court_tuple=court_a,
                     keepout_tuple=ko_a,
@@ -3556,6 +3657,15 @@ def place_components(
                 phys_b, body_b, court_b, ko_b = chk_b
                 best_sb = _best_swap_for_slot(cb, old_b.var_idx, phys_b, cur_slots)
                 swap_b = mb.swaps_per_var[old_b.var_idx][best_sb]
+                pin_coords_b = _resolve_pin_coords(mb.logical_pins, phys_b, swap_b)
+                if _violates_bare_header_clearance(
+                    cb, pin_coords_b, cur_slots, exclude_a=ca, exclude_b=cb, extra_slot=new_a
+                ):
+                    _set_grid_slot(new_a, False)
+                    _set_grid_slot(old_a, True)
+                    _set_grid_slot(old_b, True)
+                    temp *= cooling
+                    continue
                 new_b = _PlacedSlot(
                     comp_idx=cb,
                     var_idx=old_b.var_idx,
@@ -3564,7 +3674,7 @@ def place_components(
                     oy=nudge_by,
                     swap_idx=best_sb,
                     phys_pts_xy=phys_b,
-                    pin_coords=_resolve_pin_coords(mb.logical_pins, phys_b, swap_b),
+                    pin_coords=pin_coords_b,
                     body_tuples=body_b,
                     court_tuple=court_b,
                     keepout_tuple=ko_b,
@@ -3657,6 +3767,9 @@ def place_components(
                     phys_pts_xy, body_tuples, court_tuple, keepout_tuple = chk
                     s_idx = _best_swap_for_slot(ci, v_idx, phys_pts_xy, cur_slots)
                     swap_map = meta.swaps_per_var[v_idx][s_idx]
+                    pin_coords = _resolve_pin_coords(meta.logical_pins, phys_pts_xy, swap_map)
+                    if _violates_bare_header_clearance(ci, pin_coords, cur_slots, exclude_a=ci):
+                        continue
                     cand_sl = _PlacedSlot(
                         comp_idx=ci,
                         var_idx=v_idx,
@@ -3665,7 +3778,7 @@ def place_components(
                         oy=ny_,
                         swap_idx=s_idx,
                         phys_pts_xy=phys_pts_xy,
-                        pin_coords=_resolve_pin_coords(meta.logical_pins, phys_pts_xy, swap_map),
+                        pin_coords=pin_coords,
                         body_tuples=body_tuples,
                         court_tuple=court_tuple,
                         keepout_tuple=keepout_tuple,

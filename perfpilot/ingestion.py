@@ -144,10 +144,315 @@ def _finalize_nets_and_nc(
     return final_nets
 
 
+def _header_connected_net_groups(
+    comp: ComponentInstance,
+    pin_to_net: Mapping[tuple[str, str], str],
+    parts_map: Mapping[str, PartDefinition],
+) -> list[tuple[str, list[str]]]:
+    """Return ordered (net_id, [logical_pin, ...]) groups for connected non-NC pins on a component."""
+    part = parts_map.get(comp.part_def_id)
+    nc_set = set(comp.nc_pins)
+    pin_order = [p.logical_pin for p in part.pins] if part is not None else []
+    grouped: dict[str, list[str]] = {}
+    order: list[str] = []
+    for lpin in pin_order:
+        if lpin in nc_set:
+            continue
+        nid = pin_to_net.get((comp.refdes, lpin))
+        if nid is None:
+            continue
+        if nid not in grouped:
+            grouped[nid] = []
+            order.append(nid)
+        grouped[nid].append(lpin)
+    return [(nid, grouped[nid]) for nid in order]
+
+
+def split_mixed_bare_headers(
+    result: IngestionResult,
+    *,
+    mated_plug_refdes: set[str] | None = None,
+    parts_lib: dict[str, PartDefinition] | None = None,
+    footprints_lib: dict[str, FootprintDef] | None = None,
+) -> IngestionResult:
+    """Split multi-net bare_clip pin headers into single-net headers (header_1x1 or single-net 1xN strips)."""
+    p_lib = {**PART_LIBRARY, **(parts_lib or {}), **result.parts}
+    f_lib = {**FOOTPRINT_LIBRARY, **(footprints_lib or {}), **result.footprints}
+    mated_set = set(mated_plug_refdes or ())
+
+    netlist = result.netlist.model_copy(deep=True)
+    constraints = result.constraints.model_copy(deep=True) if result.constraints is not None else None
+    warnings = list(result.warnings)
+
+    for comp in netlist.components:
+        if comp.refdes in mated_set:
+            comp.header_interface_mode = "mated_plug"
+
+    pin_to_net: dict[tuple[str, str], str] = {}
+    for net in netlist.nets:
+        for node in net.nodes:
+            pin_to_net[(node.refdes, node.logical_pin)] = net.net_id
+
+    used_refdes = {c.refdes for c in netlist.components}
+
+    def _alloc_ref(base: str) -> str:
+        cand = base
+        idx = 2
+        while cand in used_refdes:
+            cand = f"{base}_{idx}"
+            idx += 1
+        used_refdes.add(cand)
+        return cand
+
+    new_components: list[ComponentInstance] = []
+    pin_remap: dict[tuple[str, str], tuple[str, str]] = {}
+    split_children_by_ref: dict[str, list[str]] = {}
+    split_old_refs: set[str] = set()
+
+    for comp in netlist.components:
+        fp = f_lib.get(comp.footprint_id)
+        if fp is None or fp.category != "header" or comp.header_interface_mode != "bare_clip":
+            new_components.append(comp)
+            continue
+
+        net_groups = _header_connected_net_groups(comp, pin_to_net, p_lib)
+        if len(net_groups) <= 1:
+            new_components.append(comp)
+            continue
+
+        split_old_refs.add(comp.refdes)
+        children: list[str] = []
+        summary_parts: list[str] = []
+        for nid, old_pins in net_groups:
+            k = len(old_pins)
+            pid_k = f"conn_header_{k}p"
+            fid_k = f"header_1x{k}"
+            if pid_k in p_lib and fid_k in f_lib:
+                new_ref = _alloc_ref(f"{comp.refdes}_P{old_pins[0]}")
+                children.append(new_ref)
+                summary_parts.append(f"{new_ref}[{nid}:{fid_k}]")
+                new_components.append(
+                    ComponentInstance(
+                        refdes=new_ref,
+                        part_def_id=pid_k,
+                        footprint_id=fid_k,
+                        value=f"{comp.value}[{nid}]",
+                        part_number=comp.part_number,
+                        source_footprint=comp.source_footprint,
+                        role_hint=comp.role_hint,
+                        polarity_verified=comp.polarity_verified,
+                        header_interface_mode="bare_clip",
+                    )
+                )
+                for idx_p, old_pin in enumerate(old_pins, start=1):
+                    pin_remap[(comp.refdes, old_pin)] = (new_ref, str(idx_p))
+            else:
+                for old_pin in old_pins:
+                    new_ref = _alloc_ref(f"{comp.refdes}_P{old_pin}")
+                    children.append(new_ref)
+                    summary_parts.append(f"{new_ref}[{nid}:header_1x1]")
+                    new_components.append(
+                        ComponentInstance(
+                            refdes=new_ref,
+                            part_def_id="conn_header_1p",
+                            footprint_id="header_1x1",
+                            value=f"{comp.value}[{nid}]",
+                            part_number=comp.part_number,
+                            source_footprint=comp.source_footprint,
+                            role_hint=comp.role_hint,
+                            polarity_verified=comp.polarity_verified,
+                            header_interface_mode="bare_clip",
+                        )
+                    )
+                    pin_remap[(comp.refdes, old_pin)] = (new_ref, "1")
+
+        split_children_by_ref[comp.refdes] = children
+        warnings.append(
+            f"已按裸排针防短路规则将混网排针 {comp.refdes} ({comp.footprint_id}) "
+            f"拆分为独立单网排针: {', '.join(summary_parts)}（异网排针至少间隔 2 个空孔 / 7.62mm）"
+        )
+
+    if not split_old_refs:
+        parts, fps = resolve_libraries_for_netlist(netlist, p_lib, f_lib)
+        return IngestionResult(
+            netlist=netlist,
+            parts=parts,
+            footprints=fps,
+            warnings=warnings,
+            constraints=constraints,
+        )
+
+    new_nets: list[NetDef] = []
+    for net in netlist.nets:
+        remapped_nodes = [
+            NetNode(
+                refdes=pin_remap[(n.refdes, n.logical_pin)][0],
+                logical_pin=pin_remap[(n.refdes, n.logical_pin)][1],
+            )
+            if (n.refdes, n.logical_pin) in pin_remap
+            else n
+            for n in net.nodes
+        ]
+        new_nets.append(net.model_copy(update={"nodes": remapped_nodes}))
+
+    filtered_uncertains = [
+        u
+        for u in netlist.uncertain_items
+        if not (u.target_ref in split_old_refs and u.item_id.startswith("unc_bare_header_mixed_"))
+    ]
+    new_netlist = netlist.model_copy(
+        update={
+            "components": new_components,
+            "nets": new_nets,
+            "uncertain_items": filtered_uncertains,
+        }
+    )
+
+    if constraints is not None:
+        new_edge_prefs = []
+        for ep in constraints.edge_preferences:
+            if ep.refdes in split_children_by_ref:
+                for child_ref in split_children_by_ref[ep.refdes]:
+                    new_edge_prefs.append(ep.model_copy(update={"refdes": child_ref}))
+            else:
+                new_edge_prefs.append(ep)
+
+        new_groups = []
+        for fg in constraints.functional_groups:
+            expanded_members: list[str] = []
+            for mem in fg.member_refdes:
+                if mem in split_children_by_ref:
+                    expanded_members.extend(split_children_by_ref[mem])
+                else:
+                    expanded_members.append(mem)
+            new_groups.append(fg.model_copy(update={"member_refdes": expanded_members}))
+
+        new_prox = []
+        for pr in constraints.proximity_rules:
+            if pr.source_refdes in split_children_by_ref:
+                for child_ref in split_children_by_ref[pr.source_refdes]:
+                    new_prox.append(pr.model_copy(update={"source_refdes": child_ref}))
+            elif pr.target_refdes in split_children_by_ref:
+                if pr.target_pins:
+                    by_child: dict[str, list[str]] = {}
+                    for tp in pr.target_pins:
+                        mapped = pin_remap.get((pr.target_refdes, tp))
+                        if mapped is not None:
+                            by_child.setdefault(mapped[0], []).append(mapped[1])
+                    for child_ref, child_pins in by_child.items():
+                        new_prox.append(pr.model_copy(update={"target_refdes": child_ref, "target_pins": child_pins}))
+                else:
+                    for child_ref in split_children_by_ref[pr.target_refdes]:
+                        new_prox.append(pr.model_copy(update={"target_refdes": child_ref}))
+            else:
+                new_prox.append(pr)
+
+        new_locked = []
+        for lp in constraints.locked_placements:
+            if lp.refdes in split_old_refs:
+                warnings.append(
+                    f"Dropped locked_placement for split bare header {lp.refdes}; re-lock split children if needed"
+                )
+                continue
+            new_locked.append(lp)
+
+        constraints = constraints.model_copy(
+            update={
+                "edge_preferences": new_edge_prefs,
+                "functional_groups": new_groups,
+                "proximity_rules": new_prox,
+                "locked_placements": new_locked,
+            }
+        )
+
+    parts, fps = resolve_libraries_for_netlist(new_netlist, p_lib, f_lib)
+    return IngestionResult(
+        netlist=new_netlist,
+        parts=parts,
+        footprints=fps,
+        warnings=warnings,
+        constraints=constraints,
+    )
+
+
+def _finalize_header_policy(
+    result: IngestionResult,
+    *,
+    split_bare_headers: bool = False,
+    mated_plug_refdes: set[str] | None = None,
+    parts_lib: dict[str, PartDefinition] | None = None,
+    footprints_lib: dict[str, FootprintDef] | None = None,
+) -> IngestionResult:
+    if mated_plug_refdes:
+        updated_nl = result.netlist.model_copy(deep=True)
+        for comp in updated_nl.components:
+            if comp.refdes in mated_plug_refdes:
+                comp.header_interface_mode = "mated_plug"
+        result = IngestionResult(
+            netlist=updated_nl,
+            parts=result.parts,
+            footprints=result.footprints,
+            warnings=list(result.warnings),
+            constraints=result.constraints,
+        )
+
+    if split_bare_headers:
+        return split_mixed_bare_headers(
+            result,
+            mated_plug_refdes=mated_plug_refdes,
+            parts_lib=parts_lib,
+            footprints_lib=footprints_lib,
+        )
+
+    pin_to_net: dict[tuple[str, str], str] = {}
+    for net in result.netlist.nets:
+        for node in net.nodes:
+            pin_to_net[(node.refdes, node.logical_pin)] = net.net_id
+
+    existing_unc_ids = {u.item_id for u in result.netlist.uncertain_items}
+    extra_uncertains: list[UncertainItem] = []
+    warnings = list(result.warnings)
+    for comp in result.netlist.components:
+        fp = result.footprints.get(comp.footprint_id)
+        if fp is None or fp.category != "header" or comp.header_interface_mode != "bare_clip":
+            continue
+        net_groups = _header_connected_net_groups(comp, pin_to_net, result.parts)
+        if len(net_groups) > 1:
+            nets_desc = ", ".join(nid for nid, _ in net_groups)
+            msg = (
+                f"Bare pin header {comp.refdes} ({comp.footprint_id}) mixes multiple nets ({nets_desc}) on "
+                "contiguous 2.54mm pins; split into single-net headers spaced >= 2 empty holes (7.62mm) apart "
+                "or set header_interface_mode='mated_plug' if using an insulated housing plug"
+            )
+            warnings.append(msg)
+            uid = f"unc_bare_header_mixed_{comp.refdes}"
+            if uid not in existing_unc_ids:
+                extra_uncertains.append(
+                    UncertainItem(item_id=uid, target_ref=comp.refdes, message=msg, resolved=False)
+                )
+
+    if not extra_uncertains and len(warnings) == len(result.warnings):
+        return result
+
+    updated_nl = result.netlist.model_copy(
+        update={"uncertain_items": [*result.netlist.uncertain_items, *extra_uncertains]}
+    )
+    return IngestionResult(
+        netlist=updated_nl,
+        parts=result.parts,
+        footprints=result.footprints,
+        warnings=warnings,
+        constraints=result.constraints,
+    )
+
+
 def import_json_netlist(
     source: str | Path | Mapping[str, Any],
     parts_lib: dict[str, PartDefinition] | None = None,
     footprints_lib: dict[str, FootprintDef] | None = None,
+    *,
+    split_bare_headers: bool = False,
+    mated_plug_refdes: set[str] | None = None,
 ) -> IngestionResult:
     """Import a JSON netlist (dict, JSON string, or file path) into CanonicalNetlist."""
     if isinstance(source, Mapping):
@@ -182,12 +487,19 @@ def import_json_netlist(
         else None
     )
     parts, fps = resolve_libraries_for_netlist(netlist, parts_lib, footprints_lib)
-    return IngestionResult(
+    res = IngestionResult(
         netlist=netlist,
         parts=parts,
         footprints=fps,
         warnings=warnings,
         constraints=constraints,
+    )
+    return _finalize_header_policy(
+        res,
+        split_bare_headers=split_bare_headers,
+        mated_plug_refdes=mated_plug_refdes,
+        parts_lib=parts_lib,
+        footprints_lib=footprints_lib,
     )
 
 
@@ -196,6 +508,9 @@ def import_csv_netlist(
     nets_csv: str | Path,
     parts_lib: dict[str, PartDefinition] | None = None,
     footprints_lib: dict[str, FootprintDef] | None = None,
+    *,
+    split_bare_headers: bool = False,
+    mated_plug_refdes: set[str] | None = None,
 ) -> IngestionResult:
     """Import component and net CSVs (supports both compact `nodes` column and long format)."""
     comp_text = _read_text_or_path(components_csv)
@@ -205,6 +520,7 @@ def import_csv_netlist(
     for row in csv.DictReader(io.StringIO(comp_text)):
         nc_raw = (row.get("nc_pins") or "").strip()
         nc_pins = [p.strip() for p in nc_raw.replace(";", ",").split(",") if p.strip()]
+        hdr_mode = (row.get("header_interface_mode") or "bare_clip").strip() or "bare_clip"
         components.append(
             ComponentInstance(
                 refdes=row["refdes"].strip(),
@@ -215,6 +531,7 @@ def import_csv_netlist(
                 preferred_variant_id=(row.get("preferred_variant_id") or "").strip() or None,
                 role_hint=(row.get("role_hint") or "generic").strip(),  # type: ignore[arg-type]
                 nc_pins=nc_pins,
+                header_interface_mode=hdr_mode,  # type: ignore[arg-type]
             )
         )
     comp_map = {c.refdes: c for c in components}
@@ -252,7 +569,14 @@ def import_csv_netlist(
     nets = _finalize_nets_and_nc(list(nets_by_id.values()), comp_map, warnings)
     netlist = CanonicalNetlist(source_type="csv_json", components=components, nets=nets)
     parts, fps = resolve_libraries_for_netlist(netlist, parts_lib, footprints_lib)
-    return IngestionResult(netlist=netlist, parts=parts, footprints=fps, warnings=warnings)
+    res = IngestionResult(netlist=netlist, parts=parts, footprints=fps, warnings=warnings)
+    return _finalize_header_policy(
+        res,
+        split_bare_headers=split_bare_headers,
+        mated_plug_refdes=mated_plug_refdes,
+        parts_lib=parts_lib,
+        footprints_lib=footprints_lib,
+    )
 
 
 # --- KiCad / EasyEDA S-expression parser ---
@@ -405,6 +729,8 @@ def _infer_part_and_footprint(
             return "cap_electrolytic", "radial_cap_elec_5mm", None
         return "cap_ceramic", "radial_cap_ceramic", None
     if r.startswith("J") or r.startswith("P") or r.startswith("H"):
+        if "1X01" in fp or "1X1" in fp:
+            return "conn_header_1p", "header_1x1", None
         if "1X02" in fp or "1X2" in fp:
             return "conn_header_2p", "header_1x2", None
         if "1X03" in fp or "1X3" in fp:
@@ -437,6 +763,9 @@ def import_kicad_netlist(
     footprints_lib: dict[str, FootprintDef] | None = None,
     part_overrides: Mapping[str, str] | None = None,
     footprint_overrides: Mapping[str, str] | None = None,
+    *,
+    split_bare_headers: bool = False,
+    mated_plug_refdes: set[str] | None = None,
 ) -> IngestionResult:
     """Import a KiCad .net (or EasyEDA-exported KiCad .net) S-expression file."""
     text = _read_text_or_path(source)
@@ -531,20 +860,117 @@ def import_kicad_netlist(
         )
 
     comp_map = {c.refdes: c for c in components}
-    raw_nets: list[dict[str, Any]] = []
+    eff_parts_lib = parts_lib or PART_LIBRARY
+
+    _DIODE_ANODE_TOKENS = {"A", "ANODE", "+", "POS", "POSITIVE", "P"}
+    _DIODE_CATHODE_TOKENS = {"K", "C", "CATHODE", "-", "NEG", "NEGATIVE", "N"}
+    _CAP_POS_TOKENS = {"+", "POS", "POSITIVE", "P", "A", "ANODE"}
+    _CAP_NEG_TOKENS = {"-", "NEG", "NEGATIVE", "N", "K", "CATHODE"}
+
+    def _resolve_polarized_pin_from_func(part_def: PartDefinition, pin_func: str) -> str | None:
+        tok = pin_func.strip().upper()
+        if not tok:
+            return None
+        pin_by_name = {p.pin_name.upper(): p.logical_pin for p in part_def.pins}
+        if part_def.part_family in ("diode", "led"):
+            if tok in _DIODE_ANODE_TOKENS:
+                return pin_by_name.get("A", "1")
+            if tok in _DIODE_CATHODE_TOKENS:
+                return pin_by_name.get("K", "2")
+        elif part_def.part_family == "capacitor" and part_def.is_polarized:
+            if tok in _CAP_POS_TOKENS:
+                return pin_by_name.get("POS", "1")
+            if tok in _CAP_NEG_TOKENS:
+                return pin_by_name.get("NEG", "2")
+        return None
+
+    # Pass 1: collect raw KiCad nodes including optional (pinfunction ...) metadata
+    raw_nets_with_fn: list[dict[str, Any]] = []
+    kicad_pin_funcs: dict[str, dict[str, str | None]] = {}
     for net_node in _find_children(nets_node, "net"):
         name_n = _find_child(net_node, "name")
         code_n = _find_child(net_node, "code")
         net_name = str(name_n[1]) if name_n and len(name_n) > 1 else f"NET_{code_n[1] if code_n else '0'}"
         if net_name.startswith("/"):
             net_name = net_name[1:] or "ROOT"
-        nodes = []
+        nodes_fn: list[tuple[str, str, str | None]] = []
         for n in _find_children(net_node, "node"):
             r_n = _find_child(n, "ref")
             p_n = _find_child(n, "pin")
+            pf_n = _find_child(n, "pinfunction")
             if r_n and p_n and len(r_n) > 1 and len(p_n) > 1:
-                nodes.append({"refdes": str(r_n[1]), "logical_pin": str(p_n[1])})
-        raw_nets.append({"net_id": net_name, "name": net_name, "nodes": nodes})
+                ref_s = str(r_n[1])
+                pin_s = str(p_n[1])
+                pfunc_s = str(pf_n[1]).strip() if pf_n and len(pf_n) > 1 else None
+                nodes_fn.append((ref_s, pin_s, pfunc_s))
+                kicad_pin_funcs.setdefault(ref_s, {})[pin_s] = pfunc_s
+        raw_nets_with_fn.append({"net_id": net_name, "name": net_name, "nodes_fn": nodes_fn})
+
+    # Pass 2: resolve 2-pin polarized component polarity from KiCad (pinfunction ...)
+    # Standard KiCad Device:D / Device:LED use Pin 1=K, Pin 2=A whereas PerfPilot uses Pin 1=A, Pin 2=K.
+    kicad_pin_remap: dict[tuple[str, str], str] = {}
+    for comp in components:
+        part_def = eff_parts_lib.get(comp.part_def_id)
+        if part_def is None or not part_def.is_polarized or len(part_def.pins) != 2:
+            continue
+        if part_def.part_family not in ("diode", "led", "capacitor"):
+            continue
+        seen_raw = kicad_pin_funcs.get(comp.refdes, {})
+        if not seen_raw:
+            continue
+
+        proposed: dict[str, str] = {}
+        missing_or_unknown: list[str] = []
+        for raw_pin, pfunc in seen_raw.items():
+            if not pfunc:
+                missing_or_unknown.append(raw_pin)
+                continue
+            mapped = _resolve_polarized_pin_from_func(part_def, pfunc)
+            if mapped is None:
+                missing_or_unknown.append(f"{raw_pin}({pfunc})")
+            else:
+                proposed[raw_pin] = mapped
+
+        if len(proposed) == len(seen_raw) and len(set(proposed.values())) == len(proposed):
+            for raw_pin, mapped_pin in proposed.items():
+                kicad_pin_remap[(comp.refdes, raw_pin)] = mapped_pin
+                if mapped_pin != raw_pin:
+                    pfunc_val = seen_raw[raw_pin] or ""
+                    comp.pin_aliases[mapped_pin] = f"kicad_pin_{raw_pin}({pfunc_val})"
+            if any(m != r for r, m in proposed.items()):
+                mapping_desc = ", ".join(
+                    f"KiCad pin {r}({seen_raw[r]})->{m}" for r, m in sorted(proposed.items())
+                )
+                warnings.append(
+                    f"Remapped polarized component {comp.refdes} ({comp.part_def_id}) using KiCad pinfunction: {mapping_desc}"
+                )
+        else:
+            if part_def.part_family in ("diode", "led") or (proposed and len(set(proposed.values())) < len(proposed)):
+                pol_msg = (
+                    f"Polarized component {comp.refdes} ({comp.part_def_id}) in KiCad .net has missing or ambiguous "
+                    f"pinfunction ({', '.join(missing_or_unknown) or seen_raw}); note KiCad Device:D/LED defaults to "
+                    "Pin 1=K, Pin 2=A whereas PerfPilot uses Pin 1=A, Pin 2=K — verify anode/cathode mapping"
+                )
+                uncertains.append(
+                    UncertainItem(
+                        item_id=f"unc_polarity_pinout_{comp.refdes}",
+                        target_ref=comp.refdes,
+                        message=pol_msg,
+                        resolved=False,
+                    )
+                )
+                warnings.append(pol_msg)
+
+    raw_nets: list[dict[str, Any]] = []
+    for entry in raw_nets_with_fn:
+        nodes = [
+            {
+                "refdes": ref_s,
+                "logical_pin": kicad_pin_remap.get((ref_s, pin_s), pin_s),
+            }
+            for ref_s, pin_s, _ in entry["nodes_fn"]
+        ]
+        raw_nets.append({"net_id": entry["net_id"], "name": entry["name"], "nodes": nodes})
 
     nets = _finalize_nets_and_nc(raw_nets, comp_map, warnings)
     netlist = CanonicalNetlist(
@@ -558,7 +984,14 @@ def import_kicad_netlist(
         parts_lib or PART_LIBRARY,
         footprints_lib or FOOTPRINT_LIBRARY,
     )
-    return IngestionResult(netlist=netlist, parts=parts, footprints=fps, warnings=warnings)
+    res = IngestionResult(netlist=netlist, parts=parts, footprints=fps, warnings=warnings)
+    return _finalize_header_policy(
+        res,
+        split_bare_headers=split_bare_headers,
+        mated_plug_refdes=mated_plug_refdes,
+        parts_lib=parts_lib,
+        footprints_lib=footprints_lib,
+    )
 
 
 def check_verification_gate(

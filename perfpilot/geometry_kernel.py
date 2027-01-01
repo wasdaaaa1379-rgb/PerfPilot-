@@ -20,6 +20,52 @@ from perfpilot.models.parts import ApproachConeSide, MountingVariant
 _SIDE_CYCLE: tuple[LocalSide, ...] = ("north", "east", "south", "west")
 
 
+def _index_to_alpha(idx: int) -> str:
+    """Convert 0-based index to bijective spreadsheet-style uppercase letters (0->A, 25->Z, 26->AA)."""
+    if idx < 0:
+        return f"?{idx}"
+    chars: list[str] = []
+    n = idx
+    while True:
+        chars.append(chr(ord("A") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(chars))
+
+
+def format_col_label(col_idx: int, style: str = "1-N") -> str:
+    """Format a 0-based front column index according to BoardSpec.coordinate_labels.col_style."""
+    if style == "A-Z":
+        return _index_to_alpha(col_idx)
+    return str(col_idx + 1)
+
+
+def format_row_label(row_idx: int, style: str = "A-Z") -> str:
+    """Format a 0-based row index according to BoardSpec.coordinate_labels.row_style."""
+    if style == "A-Z":
+        return _index_to_alpha(row_idx)
+    return str(row_idx + 1)
+
+
+def format_grid_label(coord: GridPoint, board: BoardSpec) -> str:
+    """Return the unified printed board hole label shared by front SVG, mirrored back SVG, and guides.
+
+    Because the back-mirror SVG mirrors column positions while keeping each physical hole's printed
+    row/column header unchanged, the same physical hole reads identically on both front and back views
+    (e.g., row G + col 2 -> ``G2``).
+    """
+    col_style = board.coordinate_labels.col_style
+    row_style = board.coordinate_labels.row_style
+    col_lbl = format_col_label(coord.x, col_style)
+    row_lbl = format_row_label(coord.y, row_style)
+    if row_style == "A-Z" and col_style == "1-N":
+        return f"{row_lbl}{col_lbl}"
+    if col_style == "A-Z" and row_style == "1-N":
+        return f"{col_lbl}{row_lbl}"
+    return f"R{row_lbl}-C{col_lbl}"
+
+
 def is_in_bounds(coord: GridPoint, board: BoardSpec) -> bool:
     """Return True if coord is inside [0, cols) x [0, rows)."""
     return 0 <= coord.x < board.cols and 0 <= coord.y < board.rows

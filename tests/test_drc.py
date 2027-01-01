@@ -1853,3 +1853,457 @@ def test_unsoldered_pass_through_safe_while_soldered_bridge_and_long_parallel_fl
         v.code == "routing_solder_bridge_risk" and v.action_level == "confirm_required"
         for v in rep_par3.violations
     )
+
+
+def test_drc_blocks_routing_endpoint_mismatch_bent_lead_diagonal_and_fake_length() -> None:
+    """Defense-in-depth DRC blocks in-memory tampered endpoints, diagonal bent leads, fake length, and wrong source pin."""
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    r3_pin2 = pls[3].pin_grid_map["2"]  # (6, 8) LED_A
+    d1_pin1 = pls[4].pin_grid_map["1"]  # (8, 8) LED_A
+
+    # 1. In-memory mutated BottomBareTrace start_pad mismatch
+    bad_bare = routing.bottom_bare_traces[0].model_copy()
+    bad_bare.start_pad = GridPoint(x=0, y=0)
+    rep_bare = evaluate_candidate(
+        proj, pls, routing.model_copy(update={"bottom_bare_traces": [bad_bare, *routing.bottom_bare_traces[1:]]})
+    )
+    assert rep_bare.software_solderable is False
+    assert any(v.code == "routing_endpoint_mismatch" and v.severity == "error" for v in rep_bare.violations)
+
+    # 2. In-memory mutated TopInsulatedJumper waypoints mismatch
+    bad_jp = TopInsulatedJumper.model_construct(
+        jumper_id="jp_tamper",
+        net_id="VCC_5V",
+        start_hole=GridPoint(x=12, y=2),
+        end_hole=GridPoint(x=14, y=2),
+        waypoints=[GridPoint(x=0, y=0), GridPoint(x=1, y=0)],
+        is_insulated=True,
+        wire_spec="insulated_solid_24awg",
+        wire_outer_diameter_mm=1.0,
+        height_mm=1.0,
+        length_mm=5.08,
+    )
+    rep_jp = evaluate_candidate(proj, pls, routing.model_copy(update={"top_insulated_jumpers": [bad_jp]}))
+    assert rep_jp.software_solderable is False
+    assert any(v.code == "routing_endpoint_mismatch" and v.severity == "error" for v in rep_jp.violations)
+
+    # 3. In-memory mutated BottomInsulatedWire waypoints mismatch
+    bad_ok = BottomInsulatedWire.model_construct(
+        wire_id="ok_tamper",
+        net_id="VCC_5V",
+        start_pad=GridPoint(x=12, y=4),
+        end_pad=GridPoint(x=14, y=4),
+        waypoints=[GridPoint(x=0, y=0), GridPoint(x=1, y=0)],
+        is_insulated=True,
+        wire_spec="ok_wire_30awg",
+        wire_outer_diameter_mm=0.55,
+        height_mm=0.55,
+        crossed_trace_ids=[],
+        length_mm=5.08,
+    )
+    rep_ok = evaluate_candidate(proj, pls, routing.model_copy(update={"bottom_insulated_wires": [bad_ok]}))
+    assert rep_ok.software_solderable is False
+    assert any(v.code == "routing_endpoint_mismatch" and v.severity == "error" for v in rep_ok.violations)
+
+    # 4. Diagonal BentLeadBridge -> bare_non_orthogonal
+    diag_br = BentLeadBridge(
+        bridge_id="br_diag",
+        net_id="LED_A",
+        source_refdes="R3",
+        source_physical_pin="2",
+        target_pad=d1_pin1,
+        path_points=[r3_pin2, GridPoint(x=r3_pin2.x + 1, y=r3_pin2.y + 1), d1_pin1],
+        lead_diameter_mm=0.6,
+        bend_length_grids=2,
+    )
+    rep_diag = evaluate_candidate(
+        proj,
+        pls,
+        routing.model_copy(
+            update={
+                "bottom_bare_traces": [t for t in routing.bottom_bare_traces if t.trace_id != "tr_led"],
+                "bent_lead_bridges": [diag_br],
+            }
+        ),
+    )
+    assert rep_diag.software_solderable is False
+    assert any(v.code == "bare_non_orthogonal" and v.severity == "error" for v in rep_diag.violations)
+
+    # 5. Fake bend_length_grids=1 on an actual 8-grid path (> axial max_bent_lead_grids=6) -> mismatch + too_long
+    fake_len_br = BentLeadBridge.model_construct(
+        bridge_id="br_fake_len",
+        net_id="LED_A",
+        source_refdes="R3",
+        source_physical_pin="2",
+        target_pad=d1_pin1,
+        target_refdes_pin="D1.1",
+        path_points=[r3_pin2, GridPoint(x=6, y=11), GridPoint(x=8, y=11), d1_pin1],  # actual length 3+2+3=8 > 6
+        lead_diameter_mm=0.6,
+        min_bend_radius_mm=1.0,
+        bend_length_grids=1,
+    )
+    rep_len = evaluate_candidate(
+        proj,
+        pls,
+        routing.model_copy(
+            update={
+                "bottom_bare_traces": [t for t in routing.bottom_bare_traces if t.trace_id != "tr_led"],
+                "bent_lead_bridges": [fake_len_br],
+            }
+        ),
+    )
+    assert rep_len.software_solderable is False
+    codes_len = {v.code for v in rep_len.violations if v.severity == "error"}
+    assert "bent_lead_length_mismatch" in codes_len
+    assert "bent_lead_too_long" in codes_len
+
+    # 6. Wrong source_refdes/source_physical_pin -> bent_lead_source_mismatch
+    wrong_src_br = BentLeadBridge(
+        bridge_id="br_wrong_src",
+        net_id="LED_A",
+        source_refdes="R1",
+        source_physical_pin="1",
+        target_pad=d1_pin1,
+        path_points=[r3_pin2, d1_pin1],
+        lead_diameter_mm=0.6,
+        bend_length_grids=2,
+    )
+    rep_src = evaluate_candidate(
+        proj,
+        pls,
+        routing.model_copy(
+            update={
+                "bottom_bare_traces": [t for t in routing.bottom_bare_traces if t.trace_id != "tr_led"],
+                "bent_lead_bridges": [wrong_src_br],
+            }
+        ),
+    )
+    assert rep_src.software_solderable is False
+    assert any(v.code == "bent_lead_source_mismatch" and v.severity == "error" for v in rep_src.violations)
+
+
+def test_intermediate_solder_attachments_count_pins_junctions_and_exclude_insulated_crossovers() -> None:
+    """Shared projection counts passing-trace pin/T-junction/jumper/OK endpoints, ignores empty & mid-span insulated crossings."""
+    from perfpilot.drc.grid_state import project_board_state
+
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # In _clean_t1_placements_and_routing:
+    # - tr_vcc passes through R1.1 at (3,2) (pin), and empty holes (0,1), (0,0), (3,0), (4,2)...
+    # - tr_gnd passes through D1.2 at (9,8) (pin)
+    state_base = project_board_state(proj.board, proj.netlist, proj.parts, proj.footprints, pls, routing)
+    assert GridPoint(x=3, y=2) in state_base.intermediate_solder_pads_by_route.get("tr_vcc", [])
+    assert GridPoint(x=9, y=8) in state_base.intermediate_solder_pads_by_route.get("tr_gnd", [])
+    # Pure empty pass-through hole (0,0) is NOT an intermediate solder node
+    assert GridPoint(x=0, y=0) not in state_base.intermediate_solder_pads_by_route.get("tr_vcc", [])
+    assert len(state_base.solder_attachments[GridPoint(x=3, y=2)]) == 2  # Lead(R1.1) + Wire(tr_vcc)
+    assert len(state_base.solder_attachments[GridPoint(x=9, y=8)]) == 2  # Lead(D1.2) + Wire(tr_gnd)
+
+    # Add:
+    # - T-junction bare trace terminating at (4,4) on tr_vcc
+    # - Top jumper endpoint at (4,5) on tr_vcc
+    # - Bottom OK wire endpoint at (4,3) on tr_vcc, crossing empty hole (1,0) mid-span on tr_vcc
+    rt_mid = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *routing.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="tr_vcc_branch",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=4, y=4),
+                    end_pad=GridPoint(x=5, y=4),
+                    path_points=[GridPoint(x=4, y=4), GridPoint(x=5, y=4)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+            ],
+            "top_insulated_jumpers": [
+                TopInsulatedJumper(
+                    jumper_id="jp_vcc_tap",
+                    net_id="VCC_5V",
+                    start_hole=GridPoint(x=4, y=5),
+                    end_hole=GridPoint(x=12, y=5),
+                    waypoints=[GridPoint(x=4, y=5), GridPoint(x=12, y=5)],
+                    length_mm=20.32,
+                )
+            ],
+            "bottom_insulated_wires": [
+                BottomInsulatedWire(
+                    wire_id="ok_vcc_tap",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=4, y=3),
+                    end_pad=GridPoint(x=12, y=3),
+                    waypoints=[GridPoint(x=4, y=3), GridPoint(x=12, y=3)],
+                    length_mm=20.32,
+                ),
+                BottomInsulatedWire(
+                    wire_id="ok_cross_only",
+                    net_id="GND",
+                    start_pad=GridPoint(x=1, y=1),
+                    end_pad=GridPoint(x=1, y=10),
+                    waypoints=[GridPoint(x=1, y=1), GridPoint(x=1, y=10)],
+                    length_mm=22.86,
+                ),
+            ],
+        }
+    )
+    st_mid = project_board_state(proj.board, proj.netlist, proj.parts, proj.footprints, pls, rt_mid)
+    vcc_mids = set(st_mid.intermediate_solder_pads_by_route.get("tr_vcc", []))
+    assert GridPoint(x=4, y=4) in vcc_mids  # T-junction bare trace
+    assert GridPoint(x=4, y=5) in vcc_mids  # Top jumper endpoint
+    assert GridPoint(x=4, y=3) in vcc_mids  # Bottom OK wire endpoint
+    # Mid-span crossover of ok_cross_only at (1, 5) on tr_gnd must NOT create a solder junction
+    assert GridPoint(x=1, y=5) not in set(st_mid.intermediate_solder_pads_by_route.get("tr_gnd", []))
+    assert len(st_mid.solder_attachments[GridPoint(x=4, y=4)]) == 2
+    assert len(st_mid.solder_attachments[GridPoint(x=4, y=5)]) == 2
+    assert len(st_mid.solder_attachments[GridPoint(x=4, y=3)]) == 2
+
+    # Real 4-conductor overload at R1.1 (3,2): Lead(R1.1) + passing tr_vcc + branch tr_extra + ok_extra -> 4 > 3!
+    rt_overload = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *routing.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="tr_vcc_tap_r1",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=3, y=2),
+                    end_pad=GridPoint(x=2, y=2),
+                    path_points=[GridPoint(x=3, y=2), GridPoint(x=2, y=2)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+            ],
+            "bottom_insulated_wires": [
+                BottomInsulatedWire(
+                    wire_id="ok_vcc_tap_r1",
+                    net_id="VCC_5V",
+                    start_pad=GridPoint(x=3, y=2),
+                    end_pad=GridPoint(x=12, y=2),
+                    waypoints=[GridPoint(x=3, y=2), GridPoint(x=12, y=2)],
+                    length_mm=22.86,
+                )
+            ],
+        }
+    )
+    rep_ov = evaluate_candidate(proj, pls, rt_overload)
+    assert rep_ov.software_solderable is False
+    assert any(
+        v.code == "solder_joint_overload" and GridPoint(x=3, y=2) in v.coords
+        for v in rep_ov.violations
+    )
+
+
+def test_bare_header_alligator_clip_single_net_and_2_empty_hole_clearance() -> None:
+    """Bare pin headers enforce single-net strips and Chebyshev >= 3 (>= 2 empty holes / 7.62mm) across different nets."""
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_5x7cm")
+
+    def _make_pl(ref: str, fp_id: str, ox: int, oy: int, fps_map: dict) -> PlacementItem:
+        fp = fps_map[fp_id]
+        var = fp.mounting_variants[0]
+        orig = GridPoint(x=ox, y=oy)
+        pmap = {p.physical_pin: gk.place_local_pin_to_grid(orig, p.dx, p.dy, 0) for p in var.pins}
+        return PlacementItem(
+            refdes=ref,
+            variant_id=var.variant_id,
+            origin=orig,
+            rotation=0,
+            pin_grid_map=pmap,
+            occupied_body_rects_mm=[gk.transform_local_rect_to_board_mm(r, orig, 0, board) for r in var.body_rects_mm],
+            occupied_courtyard_mm=gk.transform_local_rect_to_board_mm(var.courtyard_mm, orig, 0, board),
+            board_access_edge=gk.rotate_side(fp.access_keepout_side, 0),
+        )
+
+    # 1. Mixed-net bare_clip header_1x2 (default mode) is hard-blocked by bare_header_mixed_nets
+    nl_mixed = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(refdes="J1", part_def_id="conn_header_2p", footprint_id="header_1x2", value="PWR"),
+            ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
+        ],
+        nets=[
+            NetDef(net_id="VCC", name="VCC", net_class="power", nodes=[NetNode(refdes="J1", logical_pin="1"), NetNode(refdes="R1", logical_pin="1")], verified_by_user=True),
+            NetDef(net_id="GND", name="GND", net_class="ground", nodes=[NetNode(refdes="J1", logical_pin="2"), NetNode(refdes="R1", logical_pin="2")], verified_by_user=True),
+        ],
+    )
+    parts_m, fps_m = resolve_libraries_for_netlist(nl_mixed)
+    proj_mixed = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="drc-bare-mixed",
+        name="DRC Bare Mixed",
+        created_at="2026-12-29T00:00:00+08:00",
+        updated_at="2026-12-29T00:00:00+08:00",
+        board=board,
+        netlist=nl_mixed,
+        parts=parts_m,
+        footprints=fps_m,
+        constraints=DesignConstraints(),
+    )
+    pls_m = [_make_pl("J1", "header_1x2", 2, 2, fps_m), _make_pl("R1", "axial_0.25w", 2, 6, fps_m)]
+    rt_m = RoutingSolution(
+        bottom_bare_traces=[
+            BottomBareTrace(trace_id="t1", net_id="VCC", start_pad=GridPoint(x=2, y=2), end_pad=GridPoint(x=2, y=6), path_points=[GridPoint(x=2, y=2), GridPoint(x=2, y=6)], routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6),
+            BottomBareTrace(trace_id="t2", net_id="GND", start_pad=GridPoint(x=3, y=2), end_pad=GridPoint(x=5, y=6), path_points=[GridPoint(x=3, y=2), GridPoint(x=5, y=2), GridPoint(x=5, y=6)], routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6),
+        ]
+    )
+    rep_mixed = evaluate_candidate(proj_mixed, pls_m, rt_m)
+    assert rep_mixed.software_solderable is False
+    assert any(v.code == "bare_header_mixed_nets" and v.action_level == "blocking_error" for v in rep_mixed.violations)
+
+    # Same header explicitly declared as mated_plug passes bare-header DRC
+    nl_mated = nl_mixed.model_copy(deep=True)
+    nl_mated.components[0].header_interface_mode = "mated_plug"
+    proj_mated = proj_mixed.model_copy(update={"netlist": nl_mated})
+    rep_mated = evaluate_candidate(proj_mated, pls_m, rt_m)
+    assert not any(v.code.startswith("bare_header_") for v in rep_mated.violations)
+
+    # 2. Same-net contiguous bare_clip header_1x2 (both pins GND) is ALLOWED
+    nl_same_strip = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(refdes="J_GND", part_def_id="conn_header_2p", footprint_id="header_1x2", value="GND_2P"),
+            ComponentInstance(refdes="J_VCC", part_def_id="conn_header_1p", footprint_id="header_1x1", value="VCC_1P"),
+            ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", preferred_variant_id="axial_flat_3", value="1k"),
+        ],
+        nets=[
+            NetDef(net_id="VCC", name="VCC", net_class="power", nodes=[NetNode(refdes="J_VCC", logical_pin="1"), NetNode(refdes="R1", logical_pin="1")], verified_by_user=True),
+            NetDef(net_id="GND", name="GND", net_class="ground", nodes=[NetNode(refdes="J_GND", logical_pin="1"), NetNode(refdes="J_GND", logical_pin="2"), NetNode(refdes="R1", logical_pin="2")], verified_by_user=True),
+        ],
+    )
+    parts_s, fps_s = resolve_libraries_for_netlist(nl_same_strip)
+    proj_same = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="drc-bare-same-strip",
+        name="DRC Bare Same Strip",
+        created_at="2026-12-29T00:00:00+08:00",
+        updated_at="2026-12-29T00:00:00+08:00",
+        board=board,
+        netlist=nl_same_strip,
+        parts=parts_s,
+        footprints=fps_s,
+        constraints=DesignConstraints(),
+    )
+    pls_s_ok = [
+        _make_pl("J_GND", "header_1x2", 2, 2, fps_s),   # (2,2), (3,2)
+        _make_pl("J_VCC", "header_1x1", 2, 5, fps_s),   # Chebyshev = 3 (2 empty holes, 7.62mm)
+        _make_pl("R1", "axial_0.25w", 6, 5, fps_s),     # (6,5) and (9,5)
+    ]
+    rt_s_ok = RoutingSolution(
+        bottom_bare_traces=[
+            BottomBareTrace(trace_id="t_v", net_id="VCC", start_pad=GridPoint(x=2, y=5), end_pad=GridPoint(x=6, y=5), path_points=[GridPoint(x=2, y=5), GridPoint(x=6, y=5)], routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6),
+            BottomBareTrace(trace_id="t_g", net_id="GND", start_pad=GridPoint(x=2, y=2), end_pad=GridPoint(x=9, y=5), path_points=[GridPoint(x=2, y=2), GridPoint(x=9, y=2), GridPoint(x=9, y=5)], routing_method="tinned_copper_wire", trace_width_mm=0.6, wire_diameter_mm=0.6),
+        ]
+    )
+    rep_s_ok = evaluate_candidate(proj_same, pls_s_ok, rt_s_ok)
+    assert not any(v.code.startswith("bare_header_") for v in rep_s_ok.violations), rep_s_ok.violations
+
+    # 3. Different-net bare_clip headers spaced by 0 empty holes (1 grid), 1 empty hole (2 grids), or diagonal (2,2) are ALL blocked
+    for bad_x, bad_y in ((2, 3), (2, 4), (5, 4)):  # cheb=1, cheb=2, cheb=2 from (3,2)
+        pls_bad = [
+            _make_pl("J_GND", "header_1x2", 2, 2, fps_s),
+            _make_pl("J_VCC", "header_1x1", bad_x, bad_y, fps_s),
+            _make_pl("R1", "axial_0.25w", 8, 8, fps_s),
+        ]
+        rep_bad = evaluate_candidate(proj_same, pls_bad, RoutingSolution())
+        assert rep_bad.software_solderable is False
+        assert any(
+            v.code == "bare_header_insufficient_clearance" and v.action_level == "blocking_error"
+            for v in rep_bad.violations
+        ), f"Expected clearance block for J_VCC at ({bad_x},{bad_y})"
+
+
+def test_test_point_pad_occupied_hole_and_body_conflict_and_router_allocation() -> None:
+    """Dedicated TestPointPad blocks occupied/body/wrong-net holes; clean empty trace hole and probe_existing_pad pass."""
+    from perfpilot.benchmarks import build_t1_divider_led
+    from perfpilot.drc.grid_state import project_board_state
+    from perfpilot.models.layout import TestPointPad
+    from perfpilot.solver import solve_project
+
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # On clean T1: R1.2 is at (5,5) on V_DIV (occupied by R1 lead); trace tr_vcc passes empty hole (5,2) on VCC_5V.
+    r1_pl = next(p for p in pls if p.refdes == "R1")
+    r1_p2 = r1_pl.pin_grid_map["2"]
+
+    # 1. Dedicated test pin on R1.2's already-occupied hole must be blocked by test_point_hole_conflict + hole_overload
+    rt_occ = routing.model_copy(
+        update={
+            "test_point_pads": [
+                TestPointPad(net_id="V_DIV", label="TP_OCC", pad=r1_p2, realization_mode="dedicated_pin")
+            ]
+        }
+    )
+    rep_occ = evaluate_candidate(proj, pls, rt_occ)
+    assert rep_occ.software_solderable is False
+    occ_codes = {v.code for v in rep_occ.violations if v.severity == "error"}
+    assert "test_point_hole_conflict" in occ_codes
+    assert "hole_overload" in occ_codes
+
+    # 2. Same hole explicitly marked as probe_existing_pad (surface probe on existing pad, no new pin) passes cleanly
+    rt_probe = routing.model_copy(
+        update={
+            "test_point_pads": [
+                TestPointPad(net_id="V_DIV", label="TP_PROBE", pad=r1_p2, realization_mode="probe_existing_pad")
+            ]
+        }
+    )
+    rep_probe = evaluate_candidate(proj, pls, rt_probe)
+    assert not any(v.code.startswith("test_point_") or v.code == "hole_overload" for v in rep_probe.violations)
+
+    # 3. Dedicated test pin on an unoccupied pass-through trace hole passes and is tracked in hole_occupants & mid-solder
+    tr_vcc = next(tr for tr in routing.bottom_bare_traces if tr.net_id == "VCC_5V")
+    exp_vcc = gk.expand_ortho_grid_path(tr_vcc.path_points)
+    base_state = project_board_state(proj.board, proj.netlist, proj.parts, proj.footprints, pls, routing)
+    free_vcc_pt = next(
+        pt
+        for pt in exp_vcc[1:-1]
+        if pt not in base_state.hole_occupants
+        and not any(
+            gk.rects_overlap(
+                RectMM(
+                    x_min=gk.grid_to_mm(pt, proj.board).x_mm - 0.65,
+                    y_min=gk.grid_to_mm(pt, proj.board).y_mm - 0.65,
+                    x_max=gk.grid_to_mm(pt, proj.board).x_mm + 0.65,
+                    y_max=gk.grid_to_mm(pt, proj.board).y_mm + 0.65,
+                ),
+                body_r,
+            )
+            for pl in pls
+            for body_r in pl.occupied_body_rects_mm
+        )
+    )
+    rt_free = routing.model_copy(
+        update={
+            "test_point_pads": [
+                TestPointPad(net_id="VCC_5V", label="TP_VCC", pad=free_vcc_pt, realization_mode="dedicated_pin")
+            ]
+        }
+    )
+    rep_free = evaluate_candidate(proj, pls, rt_free)
+    assert not any(v.code.startswith("test_point_") or v.code == "hole_overload" for v in rep_free.violations)
+    st_free = project_board_state(proj.board, proj.netlist, proj.parts, proj.footprints, pls, rt_free)
+    assert len(st_free.hole_occupants.get(free_vcc_pt, [])) == 1
+    assert free_vcc_pt in st_free.intermediate_solder_pads_by_route.get(tr_vcc.trace_id, [])
+
+    # 4. Wrong-net TestPointPad is blocked by test_point_net_mismatch
+    rt_wrong = routing.model_copy(
+        update={
+            "test_point_pads": [
+                TestPointPad(net_id="GND", label="TP_BAD", pad=free_vcc_pt, realization_mode="dedicated_pin")
+            ]
+        }
+    )
+    rep_wrong = evaluate_candidate(proj, pls, rt_wrong)
+    assert any(v.code == "test_point_net_mismatch" for v in rep_wrong.violations)
+
+    # 5. End-to-end T1 solve realizes TP_DIV cleanly without occupied-hole conflict
+    t1_solved = solve_project(build_t1_divider_led())
+    assert t1_solved.evaluation.software_solderable is True
+    assert len(t1_solved.routing.test_point_pads) == 1
+    assert not any(v.code.startswith("test_point_") or v.code == "hole_overload" for v in t1_solved.evaluation.violations)
+
+

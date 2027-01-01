@@ -95,6 +95,15 @@ class BottomBareTrace(PerfModel):
     min_clearance_mm: float = Field(default=0.3, ge=0)
     crossing_risk: float = Field(default=0.0, ge=0)
 
+    @model_validator(mode="after")
+    def _validate_endpoints(self) -> BottomBareTrace:
+        if self.path_points[0] != self.start_pad or self.path_points[-1] != self.end_pad:
+            raise ValueError(
+                f"BottomBareTrace {self.trace_id!r} endpoints ({self.start_pad} -> {self.end_pad}) "
+                f"do not match path_points ({self.path_points[0]} -> {self.path_points[-1]})"
+            )
+        return self
+
 
 class BentLeadBridge(PerfModel):
     """Component lead bent on the bottom side to bridge directly to a target pad."""
@@ -110,6 +119,31 @@ class BentLeadBridge(PerfModel):
     min_bend_radius_mm: float = Field(default=1.0, gt=0)
     bend_length_grids: int = Field(ge=1, le=8)
 
+    @model_validator(mode="after")
+    def _validate_endpoints(self) -> BentLeadBridge:
+        if self.path_points[-1] != self.target_pad:
+            raise ValueError(
+                f"BentLeadBridge {self.bridge_id!r} target_pad ({self.target_pad}) "
+                f"does not match path_points[-1] ({self.path_points[-1]})"
+            )
+        is_ortho = all(
+            self.path_points[i].x == self.path_points[i + 1].x
+            or self.path_points[i].y == self.path_points[i + 1].y
+            for i in range(len(self.path_points) - 1)
+        )
+        if is_ortho:
+            actual_len = sum(
+                abs(self.path_points[i + 1].x - self.path_points[i].x)
+                + abs(self.path_points[i + 1].y - self.path_points[i].y)
+                for i in range(len(self.path_points) - 1)
+            )
+            if actual_len != self.bend_length_grids:
+                raise ValueError(
+                    f"BentLeadBridge {self.bridge_id!r} bend_length_grids ({self.bend_length_grids}) "
+                    f"does not match actual orthogonal path length ({actual_len})"
+                )
+        return self
+
 
 class TopInsulatedJumper(PerfModel):
     """Top-side insulated jumper inserted into empty through-holes at both ends."""
@@ -124,6 +158,15 @@ class TopInsulatedJumper(PerfModel):
     wire_outer_diameter_mm: float = Field(default=1.0, gt=0)
     height_mm: float = Field(default=1.0, gt=0)
     length_mm: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _validate_endpoints(self) -> TopInsulatedJumper:
+        if self.waypoints[0] != self.start_hole or self.waypoints[-1] != self.end_hole:
+            raise ValueError(
+                f"TopInsulatedJumper {self.jumper_id!r} endpoints ({self.start_hole} -> {self.end_hole}) "
+                f"do not match waypoints ({self.waypoints[0]} -> {self.waypoints[-1]})"
+            )
+        return self
 
 
 class BottomInsulatedWire(PerfModel):
@@ -141,6 +184,15 @@ class BottomInsulatedWire(PerfModel):
     crossed_trace_ids: list[str] = Field(default_factory=list)
     length_mm: float = Field(gt=0)
 
+    @model_validator(mode="after")
+    def _validate_endpoints(self) -> BottomInsulatedWire:
+        if self.waypoints[0] != self.start_pad or self.waypoints[-1] != self.end_pad:
+            raise ValueError(
+                f"BottomInsulatedWire {self.wire_id!r} endpoints ({self.start_pad} -> {self.end_pad}) "
+                f"do not match waypoints ({self.waypoints[0]} -> {self.waypoints[-1]})"
+            )
+        return self
+
 
 class NetTieRealization(PerfModel):
     """Realized physical NetTie location or bound 0-ohm resistor."""
@@ -151,6 +203,9 @@ class NetTieRealization(PerfModel):
     bound_resistor_refdes: str | None = None
 
 
+TestPointMode = Literal["dedicated_pin", "probe_existing_pad"]
+
+
 class TestPointPad(PerfModel):
     """Realized test point pad and optional adjacent GND pad."""
 
@@ -158,6 +213,8 @@ class TestPointPad(PerfModel):
     label: str = Field(min_length=1)
     pad: GridPoint
     paired_gnd_pad: GridPoint | None = None
+    realization_mode: TestPointMode = "dedicated_pin"
+    paired_gnd_mode: TestPointMode = "probe_existing_pad"
 
 
 class UnroutedNet(PerfModel):
@@ -202,6 +259,10 @@ class PrototypeVerification(PerfModel):
     continuity_passed: bool | None = None
     power_on_passed: bool | None = None
     bench_notes: str = ""
+    candidate_content_hash: str | None = Field(default=None, min_length=64, max_length=64)
+    drc_status_at_verification: SolderabilityStatus | None = None
+    drc_score_at_verification: float | None = Field(default=None, ge=0.0, le=100.0)
+    drc_software_solderable_at_verification: bool | None = None
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> PrototypeVerification:
@@ -209,6 +270,8 @@ class PrototypeVerification(PerfModel):
             raise ValueError(
                 "prototype_verified=True requires both continuity_passed=True and power_on_passed=True"
             )
+        if self.prototype_verified and (not self.verified_by or not self.verified_by.strip()):
+            raise ValueError("prototype_verified=True requires non-empty verified_by")
         return self
 
 
@@ -351,6 +414,7 @@ class LayoutCandidate(PerfModel):
     routing: RoutingSolution
     evaluation: DrcAndScoreReport
     prototype_verification: PrototypeVerification | None = None
+    prototype_verification_history: list[PrototypeVerification] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_candidate_consistency(self) -> LayoutCandidate:

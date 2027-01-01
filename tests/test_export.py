@@ -1178,3 +1178,502 @@ def test_3d_viewer_dupont_schematic_note_and_script_syntax(tmp_path: Path) -> No
             check=False,
         )
         assert proc.returncode == 0, f"Inline script #{idx} failed node --check: {proc.stderr}"
+
+
+def test_guide_unified_labels_full_route_details_intermediate_nodes_and_svg_materials(
+    tmp_path: Path,
+) -> None:
+    """Guide & SVG share unified printed labels, full per-net spanning checks, route materials, and intermediate solder nodes."""
+    from perfpilot.drc.grid_state import project_board_state
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.layout import (
+        BottomBareTrace,
+        LayoutCandidate,
+        PlacementItem,
+        RoutingSolution,
+        TopInsulatedJumper,
+    )
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.models.project import ProjectDocument, compute_candidate_content_hash
+
+    board = get_board_preset("perf_5x7cm")
+    netlist = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="J1",
+                    part_def_id="conn_header_2p",
+                    footprint_id="header_1x2",
+                    value="PWR",
+                    header_interface_mode="mated_plug",
+                ),
+                ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="1k", preferred_variant_id="axial_flat_3"),
+                ComponentInstance(refdes="R2", part_def_id="res_generic", footprint_id="axial_0.25w", value="2k", preferred_variant_id="axial_flat_3"),
+                ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="RED"),
+            ],
+            nets=[
+                NetDef(
+                    net_id="VCC_5V",
+                    name="VCC_5V",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="1"),
+                        NetNode(refdes="R1", logical_pin="1"),
+                        NetNode(refdes="R2", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="MID",
+                    name="MID",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="R1", logical_pin="2"),
+                        NetNode(refdes="R2", logical_pin="2"),
+                        NetNode(refdes="D1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="2"),
+                        NetNode(refdes="D1", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    base_proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-unified-guide",
+        name="Unified Guide Verification",
+        created_at="2026-12-29T00:00:00+08:00",
+        updated_at="2026-12-29T00:00:00+08:00",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+    )
+
+    def _pl(ref: str, ox: int, oy: int, rot: int, vid: str) -> PlacementItem:
+        comp = next(c for c in netlist.components if c.refdes == ref)
+        fp = fps[comp.footprint_id]
+        part = parts[comp.part_def_id]
+        var = next(v for v in fp.mounting_variants if v.variant_id == vid)
+        pmap, body, court = gk.compute_placement_geometry(
+            var, GridPoint(x=ox, y=oy), rot, board, logical_pins=[p.logical_pin for p in part.pins]
+        )
+        return PlacementItem(
+            refdes=ref,
+            variant_id=vid,
+            origin=GridPoint(x=ox, y=oy),
+            rotation=rot,  # type: ignore[arg-type]
+            pin_grid_map=pmap,
+            occupied_body_rects_mm=body,
+            occupied_courtyard_mm=court,
+        )
+
+    pls = [
+        _pl("J1", 1, 2, 90, "standard"),
+        _pl("R1", 4, 2, 0, "axial_flat_3"),
+        _pl("R2", 4, 9, 0, "axial_flat_3"),
+        _pl("D1", 8, 9, 0, "standard"),
+    ]
+    routing = RoutingSolution(
+        bottom_bare_traces=[
+            BottomBareTrace(
+                trace_id="tr_vcc",
+                net_id="VCC_5V",
+                start_pad=GridPoint(x=1, y=2),
+                end_pad=GridPoint(x=4, y=9),
+                path_points=[GridPoint(x=1, y=2), GridPoint(x=4, y=2), GridPoint(x=4, y=9)],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.8,
+                wire_diameter_mm=0.6,
+                is_power_trunk=True,
+            ),
+            BottomBareTrace(
+                trace_id="tr_mid_sb",
+                net_id="MID",
+                start_pad=GridPoint(x=7, y=9),
+                end_pad=GridPoint(x=8, y=9),
+                path_points=[GridPoint(x=7, y=9), GridPoint(x=8, y=9)],
+                routing_method="solder_bridge",
+                trace_width_mm=0.8,
+                wire_diameter_mm=0.8,
+            ),
+            BottomBareTrace(
+                trace_id="tr_mid_cu",
+                net_id="MID",
+                start_pad=GridPoint(x=7, y=2),
+                end_pad=GridPoint(x=7, y=9),
+                path_points=[
+                    GridPoint(x=7, y=2),
+                    GridPoint(x=10, y=2),
+                    GridPoint(x=10, y=6),
+                    GridPoint(x=7, y=6),
+                    GridPoint(x=7, y=9),
+                ],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.6,
+                wire_diameter_mm=0.5,
+            ),
+            BottomBareTrace(
+                trace_id="tr_gnd",
+                net_id="GND",
+                start_pad=GridPoint(x=1, y=3),
+                end_pad=GridPoint(x=9, y=12),
+                path_points=[GridPoint(x=1, y=3), GridPoint(x=1, y=12), GridPoint(x=9, y=12)],
+                routing_method="tinned_copper_wire",
+                trace_width_mm=0.8,
+                wire_diameter_mm=0.6,
+                is_power_trunk=True,
+            ),
+        ],
+        bent_lead_bridges=[
+            BentLeadBridge(
+                bridge_id="bl_gnd",
+                net_id="GND",
+                source_refdes="D1",
+                source_physical_pin="2",
+                target_pad=GridPoint(x=9, y=12),
+                path_points=[GridPoint(x=9, y=9), GridPoint(x=9, y=12)],
+                lead_diameter_mm=0.55,
+                bend_length_grids=3,
+            )
+        ],
+        top_insulated_jumpers=[
+            TopInsulatedJumper(
+                jumper_id="jp_vcc_tap",
+                net_id="VCC_5V",
+                start_hole=GridPoint(x=4, y=4),
+                end_hole=GridPoint(x=12, y=4),
+                waypoints=[GridPoint(x=4, y=4), GridPoint(x=12, y=4)],
+                length_mm=20.32,
+            )
+        ],
+    )
+    ev = evaluate_candidate(base_proj, pls, routing)
+    assert ev.software_solderable is True, ev.violations
+
+    cand = LayoutCandidate(
+        candidate_id="cand_unified",
+        candidate_content_hash="0" * 64,
+        solve_status="success",
+        placements=pls,
+        routing=routing,
+        evaluation=ev,
+    )
+    cand = cand.model_copy(
+        update={
+            "candidate_content_hash": compute_candidate_content_hash(
+                board, netlist, parts, fps, cand, base_proj.constraints
+            )
+        }
+    )
+    proj = base_proj.model_copy(update={"candidates": [cand], "active_candidate_id": cand.candidate_id})
+    bundle = export_manufacturing_package(proj, workspace_root=tmp_path, include_3d_viewer=False)
+    guide = bundle.guide
+    md_text = bundle.guide_md_path.read_text(encoding="utf-8")
+    back_svg = bundle.back_mirror_svg_path.read_text(encoding="utf-8")
+
+    # 1. Per-net spanning connectivity graph covers EVERY physical terminal (and catches any dropped branch)
+    pl_by_ref = {p.refdes: p for p in pls}
+    pos_checks = [c for c in guide.multimeter_checks if c.check_type == "must_be_connected"]
+    expected_min_pairs = sum(len(n.nodes) - 1 for n in netlist.nets)
+    assert len(pos_checks) == expected_min_pairs  # 2 + 2 + 1 = 5
+    for net in netlist.nets:
+        net_pads = {pl_by_ref[nd.refdes].pin_grid_map[nd.logical_pin] for nd in net.nodes}
+        g_net = nx.Graph()
+        g_net.add_nodes_from(net_pads)
+        for chk in pos_checks:
+            if chk.pad_a in net_pads and chk.pad_b in net_pads:
+                g_net.add_edge(chk.pad_a, chk.pad_b)
+        assert nx.is_connected(g_net), f"Multimeter checks do not span all endpoints of net {net.net_id}"
+
+    assert any(c.check_type == "must_not_short" for c in guide.multimeter_checks)
+
+    # 2. Markdown uses unified printed grid labels (no 0-based 背面(x,y) false-match coordinates)
+    assert "纸模统一坐标" in md_text
+    assert "纸模孔位 A / B" in md_text
+    assert "背面(" not in md_text
+    assert "暂留长度" in md_text
+    assert "成形参考长度" in md_text
+    assert "背面1格拖锡" in md_text
+    assert "背面镀锡铜线" in md_text
+    assert "24AWG正面绝缘跨线" in md_text
+    c5_lbl = gk.format_grid_label(GridPoint(x=4, y=2), board)  # C5
+    e5_lbl = gk.format_grid_label(GridPoint(x=4, y=4), board)  # E5
+    assert "沿途必焊" in md_text
+    assert c5_lbl in md_text and "R1 物理 1 脚" in md_text
+    assert e5_lbl in md_text and "jp_vcc_tap" in md_text
+
+    # 3. Back SVG distinguishes solder_bridge vs tinned_copper_wire and renders shared intermediate solder nodes
+    root = ET.fromstring(back_svg)
+    assert root.find(f".//{SVG_NS}g[@data-legend='back-routing-materials']") is not None
+    sb_lines = root.findall(f".//{SVG_NS}polyline[@data-method='solder_bridge']")
+    cu_lines = root.findall(f".//{SVG_NS}polyline[@data-method='tinned_copper_wire']")
+    assert len(sb_lines) == 1
+    assert len(cu_lines) == 3
+    assert sb_lines[0].attrib["stroke"] != cu_lines[0].attrib["stroke"]
+    assert float(sb_lines[0].attrib["stroke-width"]) > float(cu_lines[0].attrib["stroke-width"])
+
+    state = project_board_state(board, netlist, parts, fps, pls, routing)
+    expected_mid_labels = {
+        gk.format_grid_label(pt, board)
+        for pts in state.intermediate_solder_pads_by_route.values()
+        for pt in pts
+    }
+    svg_mid_labels = {
+        el.attrib["data-grid-label"]
+        for el in root.findall(f".//{SVG_NS}circle[@data-role='intermediate-solder-node']")
+    }
+    assert svg_mid_labels == expected_mid_labels
+    assert {c5_lbl, e5_lbl}.issubset(svg_mid_labels)
+
+
+def test_export_blocks_in_memory_mismatched_route_endpoints_and_bent_lead_source(
+    tmp_path: Path,
+) -> None:
+    """In-memory route endpoint or bent-lead source tampering is hard-blocked at export with 0 files written."""
+    from perfpilot.models.layout import TopInsulatedJumper
+
+    proj, cand = _solve_and_attach(build_t1_divider_led())
+    bad_jp = TopInsulatedJumper.model_construct(
+        jumper_id="jp_inmem_bad",
+        net_id="VCC_5V",
+        start_hole=GridPoint(x=12, y=2),
+        end_hole=GridPoint(x=14, y=2),
+        waypoints=[GridPoint(x=0, y=0), GridPoint(x=1, y=0)],
+        is_insulated=True,
+        wire_spec="insulated_solid_24awg",
+        wire_outer_diameter_mm=1.0,
+        height_mm=1.0,
+        length_mm=5.08,
+    )
+    mut_cand = cand.model_copy(
+        update={"routing": cand.routing.model_copy(update={"top_insulated_jumpers": [bad_jp]})}
+    )
+    mut_proj = proj.model_copy(update={"candidates": [mut_cand], "active_candidate_id": mut_cand.candidate_id})
+    with pytest.raises(ExportBlockedError, match="routing_endpoint_mismatch"):
+        export_manufacturing_package(mut_proj, workspace_root=tmp_path / "bad_ep", include_3d_viewer=False)
+    out_dir = tmp_path / "bad_ep" / "exports" / mut_proj.project_id
+    assert not out_dir.exists() or not list(out_dir.iterdir())
+
+
+def test_export_mated_plug_safety_warning_and_bare_header_1x1_bundle(tmp_path: Path) -> None:
+    """mated_plug multi-net headers emit no-alligator-clip warnings; bare_clip header_1x1 exports cleanly with 3D."""
+    import re
+    import subprocess
+    import tempfile
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, EdgePreference
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.models.project import ProjectDocument
+
+    # 1. T1 uses mated_plug J1 -> exported guide must warn against bare alligator clips
+    t1_proj, _ = _solve_and_attach(build_t1_divider_led())
+    t1_bundle = export_manufacturing_package(t1_proj, workspace_root=tmp_path / "t1_plug", include_3d_viewer=False)
+    t1_md = t1_bundle.guide_md_path.read_text(encoding="utf-8")
+    assert "固定插头排针防短路提示" in t1_md
+    assert "严禁直接用裸金属鳄鱼夹夹持相邻针脚" in t1_md
+    hdr_steps = [s for s in t1_bundle.guide.steps if s.phase == "ic_socket_header"]
+    assert hdr_steps and "严禁裸鳄鱼夹直接夹持" in hdr_steps[0].instruction
+
+    # 2. bare_clip header_1x1 circuit exports cleanly to SVG + MD/JSON + offline 3D HTML
+    board = get_board_preset("perf_5x7cm")
+    nl = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(refdes="J_VCC", part_def_id="conn_header_1p", footprint_id="header_1x1", value="5V", role_hint="connector"),
+                ComponentInstance(refdes="J_GND", part_def_id="conn_header_1p", footprint_id="header_1x1", value="GND", role_hint="connector"),
+                ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="1k"),
+                ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="RED"),
+            ],
+            nets=[
+                NetDef(net_id="VCC", name="VCC", net_class="power", nodes=[NetNode(refdes="J_VCC", logical_pin="1"), NetNode(refdes="R1", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="LED_A", name="LED_A", net_class="signal", nodes=[NetNode(refdes="R1", logical_pin="2"), NetNode(refdes="D1", logical_pin="1")], verified_by_user=True),
+                NetDef(net_id="GND", name="GND", net_class="ground", nodes=[NetNode(refdes="J_GND", logical_pin="1"), NetNode(refdes="D1", logical_pin="2")], verified_by_user=True),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(nl)
+    bare_proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="bare-hdr-1x1-export",
+        name="Bare Header 1x1 Export",
+        created_at="2026-12-29T00:00:00+08:00",
+        updated_at="2026-12-29T00:00:00+08:00",
+        board=board,
+        netlist=nl,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            edge_preferences=[
+                EdgePreference(refdes="J_VCC", preferred_edge="left", face_outward=True),
+                EdgePreference(refdes="J_GND", preferred_edge="left", face_outward=True),
+            ]
+        ),
+    )
+    bare_proj, bare_cand = _solve_and_attach(bare_proj)
+    assert bare_cand.evaluation.software_solderable is True
+    pl_vcc = next(p for p in bare_cand.placements if p.refdes == "J_VCC").pin_grid_map["1"]
+    pl_gnd = next(p for p in bare_cand.placements if p.refdes == "J_GND").pin_grid_map["1"]
+    assert max(abs(pl_vcc.x - pl_gnd.x), abs(pl_vcc.y - pl_gnd.y)) >= 3
+
+    bundle = export_manufacturing_package(bare_proj, workspace_root=tmp_path / "bare_exp", include_3d_viewer=True)
+    md = bundle.guide_md_path.read_text(encoding="utf-8")
+    assert "裸排针隔孔防短路规范" in md
+    assert "7.62mm" in md
+    assert bundle.viewer_3d_html_path is not None
+    html = bundle.viewer_3d_html_path.read_text(encoding="utf-8")
+    assert "http://" not in html and "https://" not in html
+    for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html, flags=re.S | re.I):
+        if "application/json" in attrs.lower():
+            continue
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+            tf.write(body)
+            tf_path = tf.name
+        proc = subprocess.run(["node", "--check", tf_path], capture_output=True, text=True)
+        Path(tf_path).unlink(missing_ok=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_guide_test_point_mixed_and_probe_modes() -> None:
+    """Phase 10 test_point step separates dedicated front pins from back-side probe pads across all modes."""
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.drc import evaluate_candidate
+    from perfpilot.drc.grid_state import project_board_state
+    from perfpilot.export.guide_builder import build_soldering_guide
+    from perfpilot.models.common import GridPoint
+    from perfpilot.models.layout import BottomBareTrace, TestPointPad
+
+    # 1. Mixed mode A on real T1: main pad probe_existing_pad + paired GND dedicated_pin
+    t1_proj, t1_cand = _solve_and_attach(build_t1_divider_led())
+    assert len(t1_cand.routing.test_point_pads) == 1
+    tp_a = t1_cand.routing.test_point_pads[0]
+    assert tp_a.realization_mode == "probe_existing_pad"
+    assert tp_a.paired_gnd_pad is not None
+    assert tp_a.paired_gnd_mode == "dedicated_pin"
+
+    guide_a = build_soldering_guide(t1_proj)
+    tp_steps_a = [s for s in guide_a.steps if s.phase == "test_point"]
+    assert len(tp_steps_a) == 1
+    step_a = tp_steps_a[0]
+    assert step_a.title == "安装与核对测试点"
+    assert step_a.view_side == "top"
+    assert "正面空孔插装并焊接独立测试针" in step_a.instruction
+    assert "背面已有焊盘直接搭表笔测量" in step_a.instruction
+    front_a, back_a = step_a.instruction.split("背面已有焊盘直接搭表笔测量", 1)
+    pad_a_lbl = gk.format_grid_label(tp_a.pad, t1_proj.board)
+    gnd_a_lbl = gk.format_grid_label(tp_a.paired_gnd_pad, t1_proj.board)
+    assert f"{tp_a.label} 配对独立地针(GND @ {gnd_a_lbl})" in front_a
+    assert f"{tp_a.label}({tp_a.net_id} @ {pad_a_lbl})" in back_a
+    assert "独立地测试针" not in back_a
+    assert "配对独立地针" not in back_a
+
+    # 2. Mixed mode B: main pad dedicated_pin + paired GND probe_existing_pad
+    state = project_board_state(
+        t1_proj.board,
+        t1_proj.netlist,
+        t1_proj.parts,
+        t1_proj.footprints,
+        t1_cand.placements,
+        t1_cand.routing,
+    )
+    occupied_or_net = set(state.hole_occupants.keys()) | set(state.pad_nets.keys())
+    gnd_net_pads = [pt for pt, nets in state.pad_nets.items() if "GND" in nets and pt in state.hole_occupants]
+    assert gnd_net_pads
+    probe_gnd_pad = gnd_net_pads[0]
+
+    ded_pad: GridPoint | None = None
+    tp_b: TestPointPad | None = None
+    routing_b = None
+    eval_b = None
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        cand_pt = GridPoint(x=tp_a.pad.x + dx, y=tp_a.pad.y + dy)
+        if not gk.is_in_bounds(cand_pt, t1_proj.board) or cand_pt in occupied_or_net:
+            continue
+        cand_tp = TestPointPad(
+            net_id=tp_a.net_id,
+            label=tp_a.label,
+            pad=cand_pt,
+            paired_gnd_pad=probe_gnd_pad,
+            realization_mode="dedicated_pin",
+            paired_gnd_mode="probe_existing_pad",
+        )
+        cand_routing = t1_cand.routing.model_copy(
+            update={
+                "bottom_bare_traces": [
+                    *t1_cand.routing.bottom_bare_traces,
+                    BottomBareTrace(
+                        trace_id="TR_TP_DED_TEST",
+                        net_id=tp_a.net_id,
+                        start_pad=tp_a.pad,
+                        end_pad=cand_pt,
+                        path_points=[tp_a.pad, cand_pt],
+                        routing_method="tinned_copper_wire",
+                        trace_width_mm=0.8,
+                        wire_diameter_mm=0.5,
+                    ),
+                ],
+                "test_point_pads": [cand_tp],
+            }
+        )
+        cand_eval = evaluate_candidate(t1_proj, t1_cand.placements, cand_routing, strategy_profile=t1_cand.strategy_profile)
+        if cand_eval.software_solderable:
+            ded_pad = cand_pt
+            tp_b = cand_tp
+            routing_b = cand_routing
+            eval_b = cand_eval
+            break
+    assert ded_pad is not None and tp_b is not None and routing_b is not None and eval_b is not None, (
+        "Expected an adjacent free hole for dedicated_pin test point on T1"
+    )
+
+    cand_b = t1_cand.model_copy(update={"routing": routing_b, "evaluation": eval_b})
+    proj_b = t1_proj.model_copy(update={"candidates": [cand_b], "active_candidate_id": cand_b.candidate_id})
+    guide_b = build_soldering_guide(proj_b)
+    step_b = next(s for s in guide_b.steps if s.phase == "test_point")
+    assert step_b.title == "安装与核对测试点"
+    assert step_b.view_side == "top"
+    front_b, back_b = step_b.instruction.split("背面已有焊盘直接搭表笔测量", 1)
+    ded_pad_lbl = gk.format_grid_label(ded_pad, proj_b.board)
+    probe_gnd_lbl = gk.format_grid_label(probe_gnd_pad, proj_b.board)
+    assert f"{tp_b.label}({tp_b.net_id} @ {ded_pad_lbl})" in front_b
+    assert f"{tp_b.label} 参考地焊盘(GND @ {probe_gnd_lbl})" in back_b
+    assert "独立地测试针" not in back_b and "配对独立地针" not in back_b
+
+    # 3. Pure back probe mode: both main pad and paired GND are probe_existing_pad
+    tp_c = tp_a.model_copy(
+        update={
+            "realization_mode": "probe_existing_pad",
+            "paired_gnd_pad": probe_gnd_pad,
+            "paired_gnd_mode": "probe_existing_pad",
+        }
+    )
+    routing_c = t1_cand.routing.model_copy(update={"test_point_pads": [tp_c]})
+    eval_c = evaluate_candidate(t1_proj, t1_cand.placements, routing_c, strategy_profile=t1_cand.strategy_profile)
+    cand_c = t1_cand.model_copy(update={"routing": routing_c, "evaluation": eval_c})
+    proj_c = t1_proj.model_copy(update={"candidates": [cand_c], "active_candidate_id": cand_c.candidate_id})
+    guide_c = build_soldering_guide(proj_c)
+    step_c = next(s for s in guide_c.steps if s.phase == "test_point")
+    assert step_c.title == "核对背面直测测试点"
+    assert step_c.view_side == "bottom_mirror"
+    assert "正面空孔插装" not in step_c.instruction
+    assert "背面已有焊盘直接搭表笔测量" in step_c.instruction
+    assert f"{tp_c.label}({tp_c.net_id} @ {pad_a_lbl})" in step_c.instruction
+    assert f"{tp_c.label} 参考地焊盘(GND @ {probe_gnd_lbl})" in step_c.instruction
+
+

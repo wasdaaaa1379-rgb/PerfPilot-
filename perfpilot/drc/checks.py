@@ -32,6 +32,9 @@ from perfpilot.models.parts import (
 )
 
 
+BARE_HEADER_MIN_CHEBYSHEV_GRIDS = 3  # >= 2 empty holes (7.62mm center-to-center on 2.54mm pitch)
+
+
 class _ViolationFactory:
     def __init__(self) -> None:
         self._seq = 0
@@ -209,7 +212,81 @@ def run_geometry_drc(
                 )
                 break
 
-    # 2. Routing bounds & keepout zones
+    # 2. Routing bounds, endpoint consistency & keepout zones
+    for tr in routing.bottom_bare_traces:
+        if tr.start_pad != tr.path_points[0] or tr.end_pad != tr.path_points[-1]:
+            violations.append(
+                vf.make(
+                    code="routing_endpoint_mismatch",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="routing_integrity",
+                    message=(
+                        f"BottomBareTrace {tr.trace_id} endpoints ({tr.start_pad}->{tr.end_pad}) "
+                        f"contradict path_points ({tr.path_points[0]}->{tr.path_points[-1]})"
+                    ),
+                    coords=[tr.start_pad, tr.end_pad, tr.path_points[0], tr.path_points[-1]],
+                    involved_nets=[tr.net_id],
+                )
+            )
+    for br in routing.bent_lead_bridges:
+        if br.target_pad != br.path_points[-1]:
+            violations.append(
+                vf.make(
+                    code="routing_endpoint_mismatch",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="routing_integrity",
+                    message=(
+                        f"BentLeadBridge {br.bridge_id} target_pad ({br.target_pad}) "
+                        f"contradicts path_points[-1] ({br.path_points[-1]})"
+                    ),
+                    coords=[br.target_pad, br.path_points[-1]],
+                    involved_refdes=[br.source_refdes],
+                    involved_nets=[br.net_id],
+                )
+            )
+    for jp in routing.top_insulated_jumpers:
+        if jp.start_hole != jp.waypoints[0] or jp.end_hole != jp.waypoints[-1]:
+            violations.append(
+                vf.make(
+                    code="routing_endpoint_mismatch",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="routing_integrity",
+                    message=(
+                        f"TopInsulatedJumper {jp.jumper_id} endpoints ({jp.start_hole}->{jp.end_hole}) "
+                        f"contradict waypoints ({jp.waypoints[0]}->{jp.waypoints[-1]})"
+                    ),
+                    coords=[jp.start_hole, jp.end_hole, jp.waypoints[0], jp.waypoints[-1]],
+                    involved_nets=[jp.net_id],
+                )
+            )
+    for wire in routing.bottom_insulated_wires:
+        if wire.start_pad != wire.waypoints[0] or wire.end_pad != wire.waypoints[-1]:
+            violations.append(
+                vf.make(
+                    code="routing_endpoint_mismatch",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="routing_integrity",
+                    message=(
+                        f"BottomInsulatedWire {wire.wire_id} endpoints ({wire.start_pad}->{wire.end_pad}) "
+                        f"contradict waypoints ({wire.waypoints[0]}->{wire.waypoints[-1]})"
+                    ),
+                    coords=[wire.start_pad, wire.end_pad, wire.waypoints[0], wire.waypoints[-1]],
+                    involved_nets=[wire.net_id],
+                )
+            )
+
     for seg in state.segments:
         for wp in seg.waypoints:
             if not gk.is_in_bounds(wp, board):
@@ -308,6 +385,103 @@ def run_geometry_drc(
                     )
                 )
 
+    # 3b. Bare pin-header alligator-clip safety rules:
+    #   (1) A contiguous bare_clip header strip may carry at most 1 connected net.
+    #   (2) Different-net pins involving any bare_clip header must have Chebyshev distance >= 3
+    #       (at least 2 empty perfboard holes, >= 7.62mm center-to-center).
+    pin_net_by_ref_lp: dict[tuple[str, str], str] = {}
+    for net in netlist.nets:
+        for node in net.nodes:
+            pin_net_by_ref_lp[(node.refdes, node.logical_pin)] = net.net_id
+
+    header_pin_entries: list[tuple[PlacementItem, ComponentInstance, list[tuple[str, GridPoint, str]]]] = []
+    for pl in placements:
+        comp = comp_by_refdes.get(pl.refdes)
+        if comp is None or comp.footprint_id not in footprints:
+            continue
+        fp = footprints[comp.footprint_id]
+        if fp.category != "header":
+            continue
+        nc_set = set(comp.nc_pins)
+        connected_pins: list[tuple[str, GridPoint, str]] = []
+        distinct_nets: list[str] = []
+        for lpin, pt in pl.pin_grid_map.items():
+            if lpin in nc_set:
+                continue
+            nid = pin_net_by_ref_lp.get((pl.refdes, lpin))
+            if nid is None:
+                continue
+            connected_pins.append((lpin, pt, nid))
+            if nid not in distinct_nets:
+                distinct_nets.append(nid)
+        header_pin_entries.append((pl, comp, connected_pins))
+
+        if comp.header_interface_mode == "bare_clip" and len(distinct_nets) > 1:
+            violations.append(
+                vf.make(
+                    code="bare_header_mixed_nets",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="geometry",
+                    risk_origin="actual_contact",
+                    category="header_clearance",
+                    message=(
+                        f"Bare pin header {pl.refdes} ({comp.footprint_id}) carries multiple nets "
+                        f"({', '.join(distinct_nets)}) on contiguous 2.54mm pins; alligator clips can short adjacent pins"
+                    ),
+                    coords=[pt for _, pt, _ in connected_pins],
+                    involved_refdes=[pl.refdes],
+                    involved_nets=distinct_nets,
+                    fix_hint=(
+                        "Split into single-net headers (e.g. header_1x1) spaced >= 2 empty holes (7.62mm) apart, "
+                        "or set header_interface_mode='mated_plug' if using an insulated housing plug"
+                    ),
+                )
+            )
+
+    for i in range(len(header_pin_entries)):
+        pl_a, comp_a, pins_a = header_pin_entries[i]
+        for j in range(i + 1, len(header_pin_entries)):
+            pl_b, comp_b, pins_b = header_pin_entries[j]
+            if comp_a.header_interface_mode != "bare_clip" and comp_b.header_interface_mode != "bare_clip":
+                continue
+            closest: tuple[int, GridPoint, GridPoint, str, str] | None = None
+            for _, pta, na in pins_a:
+                for _, ptb, nb in pins_b:
+                    if na == nb:
+                        continue
+                    cheb = max(abs(pta.x - ptb.x), abs(pta.y - ptb.y))
+                    if cheb < BARE_HEADER_MIN_CHEBYSHEV_GRIDS:
+                        if closest is None or cheb < closest[0]:
+                            closest = (cheb, pta, ptb, na, nb)
+            if closest is not None:
+                cheb, pta, ptb, na, nb = closest
+                empty_holes = max(0, cheb - 1)
+                req_empty = BARE_HEADER_MIN_CHEBYSHEV_GRIDS - 1
+                req_mm = BARE_HEADER_MIN_CHEBYSHEV_GRIDS * board.pitch_mm
+                violations.append(
+                    vf.make(
+                        code="bare_header_insufficient_clearance",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="header_clearance",
+                        message=(
+                            f"Bare pin headers {pl_a.refdes} ({na}) and {pl_b.refdes} ({nb}) have only "
+                            f"{empty_holes} empty hole(s) separation (Chebyshev={cheb} grids); "
+                            f"must leave >= {req_empty} empty holes (>={req_mm:.2f}mm) for alligator-clip safety"
+                        ),
+                        coords=[pta, ptb],
+                        involved_refdes=[pl_a.refdes, pl_b.refdes],
+                        involved_nets=[na, nb],
+                        fix_hint=(
+                            f"Move {pl_a.refdes} or {pl_b.refdes} so different-net bare header pins have "
+                            f"Chebyshev distance >= {BARE_HEADER_MIN_CHEBYSHEV_GRIDS} grids (>= {req_empty} empty holes)"
+                        ),
+                    )
+                )
+
     # 4. Locked placement compliance
     for lp in constraints.locked_placements:
         pl = state.placement_by_refdes.get(lp.refdes)
@@ -341,6 +515,138 @@ def run_geometry_drc(
                     coords=[pt],
                 )
             )
+
+    # 5b. TestPointPad physical occupancy, body clearance, and net membership checks
+    if routing.test_point_pads:
+        mounting_set = set(board.mounting_holes)
+
+        def _is_forbidden_tp_hole(pt: GridPoint) -> bool:
+            return pt in mounting_set or any(
+                kz.x_min <= pt.x <= kz.x_max and kz.y_min <= pt.y <= kz.y_max
+                for kz in board.keepout_zones
+            )
+
+        gnd_net_ids = {n.net_id for n in netlist.nets if n.net_class == "ground"}
+        all_comp_bodies = [(pl.refdes, rect) for pl in placements for rect in pl.occupied_body_rects_mm]
+        for tp in routing.test_point_pads:
+            if not gk.is_in_bounds(tp.pad, board) or tp.net_id not in state.pad_nets.get(tp.pad, set()):
+                violations.append(
+                    vf.make(
+                        code="test_point_net_mismatch",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="geometry",
+                        risk_origin="actual_contact",
+                        category="test_point",
+                        message=f"TestPointPad {tp.label!r} at {tp.pad} is out of bounds or not electrically connected to net {tp.net_id!r}",
+                        coords=[tp.pad],
+                        involved_nets=[tp.net_id],
+                    )
+                )
+            if tp.realization_mode == "dedicated_pin":
+                if _is_forbidden_tp_hole(tp.pad) or len(state.hole_occupants.get(tp.pad, [])) > board.hole_capacity_default:
+                    violations.append(
+                        vf.make(
+                            code="test_point_hole_conflict",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="geometry",
+                            risk_origin="actual_contact",
+                            category="hole_capacity",
+                            message=(
+                                f"Dedicated TestPointPad {tp.label!r} at {tp.pad} conflicts with a forbidden or "
+                                f"already-occupied through-hole ({len(state.hole_occupants.get(tp.pad, []))} occupants)"
+                            ),
+                            coords=[tp.pad],
+                            involved_nets=[tp.net_id],
+                            fix_hint="Relocate dedicated test pin to an unoccupied hole on the net or use probe_existing_pad mode",
+                        )
+                    )
+                if gk.is_in_bounds(tp.pad, board):
+                    tp_mm = gk.grid_to_mm(tp.pad, board)
+                    tp_box = RectMM(
+                        x_min=tp_mm.x_mm - 0.65,
+                        y_min=tp_mm.y_mm - 0.65,
+                        x_max=tp_mm.x_mm + 0.65,
+                        y_max=tp_mm.y_mm + 0.65,
+                    )
+                    for ref_b, body_r in all_comp_bodies:
+                        if gk.rects_overlap(tp_box, body_r):
+                            violations.append(
+                                vf.make(
+                                    code="test_point_body_conflict",
+                                    severity="error",
+                                    action_level="blocking_error",
+                                    drc_layer="geometry",
+                                    risk_origin="actual_contact",
+                                    category="collision",
+                                    message=f"Dedicated TestPointPad {tp.label!r} at {tp.pad} collides with component body {ref_b}",
+                                    coords=[tp.pad],
+                                    involved_refdes=[ref_b],
+                                    involved_nets=[tp.net_id],
+                                )
+                            )
+                            break
+
+            if tp.paired_gnd_pad is not None:
+                if not gk.is_in_bounds(tp.paired_gnd_pad, board) or not (
+                    state.pad_nets.get(tp.paired_gnd_pad, set()) & gnd_net_ids
+                ):
+                    violations.append(
+                        vf.make(
+                            code="test_point_gnd_mismatch",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="geometry",
+                            risk_origin="actual_contact",
+                            category="test_point",
+                            message=f"TestPointPad {tp.label!r} paired_gnd_pad {tp.paired_gnd_pad} is not on a ground net",
+                            coords=[tp.paired_gnd_pad],
+                        )
+                    )
+                elif tp.paired_gnd_mode == "dedicated_pin":
+                    if (
+                        _is_forbidden_tp_hole(tp.paired_gnd_pad)
+                        or len(state.hole_occupants.get(tp.paired_gnd_pad, [])) > board.hole_capacity_default
+                    ):
+                        violations.append(
+                            vf.make(
+                                code="test_point_hole_conflict",
+                                severity="error",
+                                action_level="blocking_error",
+                                drc_layer="geometry",
+                                risk_origin="actual_contact",
+                                category="hole_capacity",
+                                message=(
+                                    f"Dedicated GND test pin for {tp.label!r} at {tp.paired_gnd_pad} conflicts with a "
+                                    f"forbidden or already-occupied through-hole"
+                                ),
+                                coords=[tp.paired_gnd_pad],
+                            )
+                        )
+                    gp_mm = gk.grid_to_mm(tp.paired_gnd_pad, board)
+                    gp_box = RectMM(
+                        x_min=gp_mm.x_mm - 0.65,
+                        y_min=gp_mm.y_mm - 0.65,
+                        x_max=gp_mm.x_mm + 0.65,
+                        y_max=gp_mm.y_mm + 0.65,
+                    )
+                    for ref_b, body_r in all_comp_bodies:
+                        if gk.rects_overlap(gp_box, body_r):
+                            violations.append(
+                                vf.make(
+                                    code="test_point_body_conflict",
+                                    severity="error",
+                                    action_level="blocking_error",
+                                    drc_layer="geometry",
+                                    risk_origin="actual_contact",
+                                    category="collision",
+                                    message=f"Dedicated GND test pin for {tp.label!r} at {tp.paired_gnd_pad} collides with component body {ref_b}",
+                                    coords=[tp.paired_gnd_pad],
+                                    involved_refdes=[ref_b],
+                                )
+                            )
+                            break
 
     # 6. Bare conductor crossing & capsule clearance
     bare_segs = [s for s in state.segments if s.layer in ("bottom_bare", "bottom_bent_lead")]
@@ -1032,6 +1338,9 @@ def run_soldering_drc(
     for pt, cnt in bare_touch_count.items():
         if cnt >= 2:
             soldered_cells.add(pt)
+    for pt, atts in state.solder_attachments.items():
+        if len(atts) >= 2:
+            soldered_cells.add(pt)
 
     pad_to_exposed_nets: dict[GridPoint, set[str]] = {}
     for nid, pts in bare_routed_by_net.items():
@@ -1375,6 +1684,135 @@ def run_craft_sequence_drc(
             )
         seen_bent_sources.add(key)
 
+        # Verify bent-lead source_refdes & source_physical_pin actually match path_points[0] and net_id
+        src_pl = state.placement_by_refdes.get(br.source_refdes)
+        if src_pl is None:
+            violations.append(
+                vf.make(
+                    code="bent_lead_source_mismatch",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="craft_sequence",
+                    risk_origin="actual_contact",
+                    category="bent_lead",
+                    message=f"BentLeadBridge {br.bridge_id} source_refdes {br.source_refdes} is not placed",
+                    coords=[br.path_points[0]],
+                    involved_refdes=[br.source_refdes],
+                    involved_nets=[br.net_id],
+                )
+            )
+        else:
+            matched_lpins = [
+                lpin
+                for lpin in src_pl.pin_grid_map
+                if src_pl.pin_swap_map.get(lpin, lpin) == br.source_physical_pin
+            ]
+            if not matched_lpins:
+                violations.append(
+                    vf.make(
+                        code="bent_lead_source_mismatch",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="actual_contact",
+                        category="bent_lead",
+                        message=(
+                            f"BentLeadBridge {br.bridge_id} source {br.source_refdes} physical pin "
+                            f"{br.source_physical_pin} not found in placement"
+                        ),
+                        coords=[br.path_points[0]],
+                        involved_refdes=[br.source_refdes],
+                        involved_nets=[br.net_id],
+                    )
+                )
+            else:
+                src_coord = src_pl.pin_grid_map[matched_lpins[0]]
+                src_nets = {
+                    state.pin_net_by_refdes_pin[(br.source_refdes, lp)]
+                    for lp in matched_lpins
+                    if (br.source_refdes, lp) in state.pin_net_by_refdes_pin
+                }
+                if src_coord != br.path_points[0]:
+                    violations.append(
+                        vf.make(
+                            code="bent_lead_source_mismatch",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="craft_sequence",
+                            risk_origin="actual_contact",
+                            category="bent_lead",
+                            message=(
+                                f"BentLeadBridge {br.bridge_id} source {br.source_refdes} physical pin "
+                                f"{br.source_physical_pin} is at {src_coord}, not path_points[0] ({br.path_points[0]})"
+                            ),
+                            coords=[src_coord, br.path_points[0]],
+                            involved_refdes=[br.source_refdes],
+                            involved_nets=[br.net_id],
+                        )
+                    )
+                elif br.net_id not in src_nets:
+                    violations.append(
+                        vf.make(
+                            code="bent_lead_source_mismatch",
+                            severity="error",
+                            action_level="blocking_error",
+                            drc_layer="craft_sequence",
+                            risk_origin="actual_contact",
+                            category="bent_lead",
+                            message=(
+                                f"BentLeadBridge {br.bridge_id} source {br.source_refdes} physical pin "
+                                f"{br.source_physical_pin} belongs to {sorted(src_nets)}, not {br.net_id}"
+                            ),
+                            coords=[src_coord],
+                            involved_refdes=[br.source_refdes],
+                            involved_nets=[br.net_id],
+                        )
+                    )
+
+        # Verify bent-lead orthogonality and actual path length
+        br_is_ortho = True
+        for i in range(len(br.path_points) - 1):
+            p1, p2 = br.path_points[i], br.path_points[i + 1]
+            if p1.x != p2.x and p1.y != p2.y:
+                br_is_ortho = False
+                violations.append(
+                    vf.make(
+                        code="bare_non_orthogonal",
+                        severity="error",
+                        action_level="blocking_error",
+                        drc_layer="craft_sequence",
+                        risk_origin="routing_introduced",
+                        category="bend_geometry",
+                        message=f"BentLeadBridge {br.bridge_id} has diagonal segment {p1}->{p2}",
+                        coords=[p1, p2],
+                        involved_refdes=[br.source_refdes],
+                        involved_nets=[br.net_id],
+                    )
+                )
+
+        actual_len_grids = sum(
+            gk.manhattan_distance(br.path_points[i], br.path_points[i + 1])
+            for i in range(len(br.path_points) - 1)
+        )
+        if br_is_ortho and actual_len_grids != br.bend_length_grids:
+            violations.append(
+                vf.make(
+                    code="bent_lead_length_mismatch",
+                    severity="error",
+                    action_level="blocking_error",
+                    drc_layer="craft_sequence",
+                    risk_origin="actual_contact",
+                    category="bent_lead",
+                    message=(
+                        f"BentLeadBridge {br.bridge_id} declared bend_length_grids={br.bend_length_grids} "
+                        f"contradicts actual path length {actual_len_grids}"
+                    ),
+                    coords=[br.path_points[0], br.target_pad],
+                    involved_refdes=[br.source_refdes],
+                    involved_nets=[br.net_id],
+                )
+            )
+
         comp = comp_by_refdes.get(br.source_refdes)
         if comp and comp.footprint_id in footprints:
             fp = footprints[comp.footprint_id]
@@ -1394,7 +1832,8 @@ def run_craft_sequence_drc(
                     )
                 )
             max_b = fp.max_bent_lead_grids if fp.max_bent_lead_grids is not None else 2
-            if br.bend_length_grids > max_b:
+            eff_len = max(br.bend_length_grids, actual_len_grids)
+            if eff_len > max_b:
                 violations.append(
                     vf.make(
                         code="bent_lead_too_long",
@@ -1403,7 +1842,10 @@ def run_craft_sequence_drc(
                         drc_layer="craft_sequence",
                         risk_origin="actual_contact",
                         category="bent_lead",
-                        message=f"Bent lead {br.bridge_id} length {br.bend_length_grids} > max {max_b}",
+                        message=(
+                            f"Bent lead {br.bridge_id} length {eff_len} "
+                            f"(declared={br.bend_length_grids}, actual={actual_len_grids}) > max {max_b}"
+                        ),
                         coords=[br.target_pad],
                         involved_refdes=[br.source_refdes],
                         involved_nets=[br.net_id],

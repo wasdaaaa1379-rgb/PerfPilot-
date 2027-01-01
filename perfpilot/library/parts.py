@@ -381,6 +381,7 @@ def _build_part_library() -> dict[str, PartDefinition]:
             ],
             compatible_footprint_ids=["tact_switch_6x6"],
         ),
+        _make_header_part(1),
         _make_header_part(2),
         _make_header_part(3),
         _make_header_part(4),

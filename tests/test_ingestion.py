@@ -331,3 +331,106 @@ def test_kicad_smd_and_reused_ic_model_require_confirmation_and_rv_potentiometer
     assert rv1.source_footprint == "Potentiometer_THT:Potentiometer_Bourns_3296W_Vertical"
     assert res_rv.netlist.uncertain_items == []
     assert res_rv.warnings == []
+
+
+def test_split_mixed_bare_headers_and_unsplit_warning_and_mated_plug() -> None:
+    """Mixed bare headers warn/block when unsplit, auto-split into single-net headers, and honor mated_plug."""
+    payload = {
+        "components": [
+            {"refdes": "J_PWR", "part_def_id": "conn_header_2p", "footprint_id": "header_1x2", "value": "5V_PWR", "role_hint": "connector"},
+            {"refdes": "J_GND2", "part_def_id": "conn_header_2p", "footprint_id": "header_1x2", "value": "GND_BUS", "role_hint": "connector"},
+            {"refdes": "J_BUS", "part_def_id": "conn_header_2p", "footprint_id": "header_1x2", "value": "I2C", "role_hint": "connector"},
+            {"refdes": "R1", "part_def_id": "res_generic", "footprint_id": "axial_0.25w", "value": "1k"},
+        ],
+        "nets": [
+            {"net_id": "VCC", "name": "VCC", "nodes": [{"refdes": "J_PWR", "logical_pin": "1"}, {"refdes": "J_BUS", "logical_pin": "1"}, {"refdes": "R1", "logical_pin": "1"}]},
+            {"net_id": "GND", "name": "GND", "nodes": [{"refdes": "J_PWR", "logical_pin": "2"}, {"refdes": "J_GND2", "logical_pin": "1"}, {"refdes": "J_GND2", "logical_pin": "2"}, {"refdes": "J_BUS", "logical_pin": "2"}, {"refdes": "R1", "logical_pin": "2"}]},
+        ],
+        "constraints": {
+            "edge_preferences": [{"refdes": "J_PWR", "preferred_edge": "left", "face_outward": True}]
+        },
+    }
+
+    # 1. Default Python API (split_bare_headers=False) flags mixed bare headers as warnings + unresolved uncertains
+    res_unsplit = import_json_netlist(payload, mated_plug_refdes={"J_BUS"})
+    j_bus = next(c for c in res_unsplit.netlist.components if c.refdes == "J_BUS")
+    assert j_bus.header_interface_mode == "mated_plug"
+    assert any(u.target_ref == "J_PWR" and "bare_header_mixed" in u.item_id for u in res_unsplit.netlist.uncertain_items)
+    assert not any(u.target_ref == "J_GND2" for u in res_unsplit.netlist.uncertain_items)
+    assert not any(u.target_ref == "J_BUS" for u in res_unsplit.netlist.uncertain_items)
+
+    # 2. split_bare_headers=True splits J_PWR into two header_1x1 pins, preserves same-net J_GND2 and mated_plug J_BUS
+    res_split = import_json_netlist(payload, split_bare_headers=True, mated_plug_refdes={"J_BUS"})
+    refs = {c.refdes: c for c in res_split.netlist.components}
+    assert "J_PWR" not in refs
+    assert "J_PWR_P1" in refs and refs["J_PWR_P1"].footprint_id == "header_1x1"
+    assert "J_PWR_P2" in refs and refs["J_PWR_P2"].footprint_id == "header_1x1"
+    assert "J_GND2" in refs and refs["J_GND2"].footprint_id == "header_1x2"
+    assert "J_BUS" in refs and refs["J_BUS"].header_interface_mode == "mated_plug"
+    assert "conn_header_1p" in res_split.parts and "header_1x1" in res_split.footprints
+    assert res_split.constraints is not None
+    assert {ep.refdes for ep in res_split.constraints.edge_preferences} == {"J_PWR_P1", "J_PWR_P2"}
+
+    # 3. KiCad 1X01 footprint maps to conn_header_1p / header_1x1
+    assert _infer_part_and_footprint("J1", "TP1", "Connector_PinHeader_2.54mm:PinHeader_1x01_P2.54mm_Vertical") == (
+        "conn_header_1p",
+        "header_1x1",
+        None,
+    )
+
+
+def test_kicad_diode_led_and_electrolytic_polarity_pinfunction_mapping() -> None:
+    """KiCad standard Device:D (1=K, 2=A), LED, and electrolytic cap pinfunctions map to PerfPilot polarity accurately."""
+    # 1. KiCad standard diode: Pin 1=K on SIG, Pin 2=A on GND -> must map SIG to logical pin 2 (K), GND to 1 (A)
+    kicad_diode = """(export (version "E")
+      (components
+        (comp (ref D1) (value 1N4148) (footprint Diode_THT:D_DO-35_SOD27_P10.16mm_Horizontal))
+        (comp (ref D2) (value LED) (footprint LED_THT:LED_D5.0mm))
+        (comp (ref C1) (value 10uF) (footprint Capacitor_THT:CP_Radial_D5.0mm_P2.50mm))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name SIG)
+          (node (ref D1) (pin 1) (pinfunction "K"))
+          (node (ref D2) (pin 1) (pinfunction "K"))
+          (node (ref C1) (pin 1) (pinfunction "-"))
+          (node (ref R1) (pin 1)))
+        (net (code 2) (name GND)
+          (node (ref D1) (pin 2) (pinfunction "A"))
+          (node (ref D2) (pin 2) (pinfunction "A"))
+          (node (ref C1) (pin 2) (pinfunction "+"))
+          (node (ref R1) (pin 2)))))"""
+    res = import_kicad_netlist(kicad_diode)
+    assert res.netlist.uncertain_items == []
+
+    def _pin_name_by_net(ref: str) -> dict[str, str]:
+        comp = next(c for c in res.netlist.components if c.refdes == ref)
+        pin_names = {p.logical_pin: p.pin_name for p in res.parts[comp.part_def_id].pins}
+        return {
+            net.net_id: pin_names[n.logical_pin]
+            for net in res.netlist.nets
+            for n in net.nodes
+            if n.refdes == ref
+        }
+
+    assert _pin_name_by_net("D1") == {"SIG": "K", "GND": "A"}
+    assert _pin_name_by_net("D2") == {"SIG": "K", "GND": "A"}
+    assert _pin_name_by_net("C1") == {"SIG": "NEG", "GND": "POS"}
+    d1 = next(c for c in res.netlist.components if c.refdes == "D1")
+    assert d1.pin_aliases.get("2") == "kicad_pin_1(K)"
+    assert d1.pin_aliases.get("1") == "kicad_pin_2(A)"
+    assert any("Remapped polarized component D1" in w for w in res.warnings)
+
+    # 2. KiCad diode omitting pinfunction emits unresolved polarity confirmation item blocking gate
+    kicad_no_pf = """(export (version "D")
+      (components
+        (comp (ref D1) (value 1N4148) (footprint Diode_THT:D_DO-35_SOD27_P10.16mm_Horizontal))
+        (comp (ref R1) (value 1k) (footprint Resistor_THT:R_Axial_DIN0207)))
+      (nets
+        (net (code 1) (name SIG) (node (ref D1) (pin 1)) (node (ref R1) (pin 1)))
+        (net (code 2) (name GND) (node (ref D1) (pin 2)) (node (ref R1) (pin 2)))))"""
+    res_no_pf = import_kicad_netlist(kicad_no_pf)
+    assert any(u.item_id == "unc_polarity_pinout_D1" and not u.resolved for u in res_no_pf.netlist.uncertain_items)
+    gate = check_verification_gate(res_no_pf.netlist, res_no_pf.parts)
+    assert gate.passed is False
+
+

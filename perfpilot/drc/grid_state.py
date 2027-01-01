@@ -16,6 +16,7 @@ from perfpilot.models.board import (
     MountingHoleOccupant,
     Pad,
     SolderJoint,
+    TestPinOccupant,
     WireTerminal,
 )
 from perfpilot.models.common import GridPoint
@@ -273,6 +274,7 @@ class ProjectedBoardState:
     pin_pad_nets: dict[GridPoint, set[str]] = field(default_factory=dict)
     pad_nets: dict[GridPoint, set[str]] = field(default_factory=dict)
     solder_attachments: dict[GridPoint, list[AttachedTerminal]] = field(default_factory=dict)
+    intermediate_solder_pads_by_route: dict[str, list[GridPoint]] = field(default_factory=dict)
     segments: list[PhysicalSegment] = field(default_factory=list)
     placement_by_refdes: dict[str, PlacementItem] = field(default_factory=dict)
     pin_net_by_refdes_pin: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -296,6 +298,20 @@ def project_board_state(
     pin_pad_nets: dict[GridPoint, set[str]] = {}
     pad_nets: dict[GridPoint, set[str]] = {}
     solder_attachments: dict[GridPoint, list[AttachedTerminal]] = {}
+
+    solder_attachment_keys: dict[GridPoint, set[tuple[str, str, str]]] = {}
+
+    def _add_solder_attachment(coord: GridPoint, term: AttachedTerminal) -> bool:
+        if isinstance(term, LeadTerminal):
+            key = ("lead", term.refdes, term.physical_pin)
+        else:
+            key = ("wire", term.routing_id, "")
+        seen = solder_attachment_keys.setdefault(coord, set())
+        if key in seen:
+            return False
+        seen.add(key)
+        solder_attachments.setdefault(coord, []).append(term)
+        return True
 
     for mh in board.mounting_holes:
         hole_occupants.setdefault(mh, []).append(MountingHoleOccupant(note="board_mounting_hole"))
@@ -346,7 +362,7 @@ def project_board_state(
             ]
             if not existing_leads:
                 hole_occupants.setdefault(coord, []).append(lead)
-                solder_attachments.setdefault(coord, []).append(lead)
+                _add_solder_attachment(coord, lead)
 
             eff_nets = internal_nets_by_lpin.get(lpin, set())
             for net_id in eff_nets:
@@ -355,31 +371,44 @@ def project_board_state(
                 if (pl.refdes, lpin) not in pin_net_map:
                     pin_net_map[(pl.refdes, lpin)] = net_id
 
+    bare_expanded_by_id: list[tuple[str, str, float, list[GridPoint], bool]] = []
+    bare_cover_ids: dict[GridPoint, set[str]] = {}
+
     for tr in routing.bottom_bare_traces:
-        for pt in gk.expand_ortho_grid_path(tr.path_points):
+        exp = gk.expand_ortho_grid_path(tr.path_points)
+        bare_expanded_by_id.append((tr.trace_id, tr.net_id, tr.wire_diameter_mm, exp, False))
+        for pt in exp:
             pad_nets.setdefault(pt, set()).add(tr.net_id)
+            bare_cover_ids.setdefault(pt, set()).add(tr.trace_id)
         for end_pt in (tr.start_pad, tr.end_pad):
-            solder_attachments.setdefault(end_pt, []).append(
+            _add_solder_attachment(
+                end_pt,
                 WireTerminal(
                     routing_id=tr.trace_id,
                     net_id=tr.net_id,
                     termination_mode="bottom_pad_surface",
                     coord=end_pt,
                     wire_diameter_mm=tr.wire_diameter_mm,
-                )
+                ),
             )
 
     for br in routing.bent_lead_bridges:
-        for pt in gk.expand_ortho_grid_path(br.path_points):
+        exp = gk.expand_ortho_grid_path(br.path_points)
+        bare_expanded_by_id.append((br.bridge_id, br.net_id, br.lead_diameter_mm, exp, True))
+        for pt in exp:
             pad_nets.setdefault(pt, set()).add(br.net_id)
-        solder_attachments.setdefault(br.target_pad, []).append(
+            # Exclude source pin cell from extra wire coverage (source is the component's own LeadTerminal)
+            if not exp or pt != exp[0]:
+                bare_cover_ids.setdefault(pt, set()).add(br.bridge_id)
+        _add_solder_attachment(
+            br.target_pad,
             WireTerminal(
                 routing_id=br.bridge_id,
                 net_id=br.net_id,
                 termination_mode="bottom_pad_surface",
                 coord=br.target_pad,
                 wire_diameter_mm=br.lead_diameter_mm,
-            )
+            ),
         )
 
     for jp in routing.top_insulated_jumpers:
@@ -393,7 +422,7 @@ def project_board_state(
             )
             hole_occupants.setdefault(end_pt, []).append(wt)
             pad_nets.setdefault(end_pt, set()).add(jp.net_id)
-            solder_attachments.setdefault(end_pt, []).append(wt)
+            _add_solder_attachment(end_pt, wt)
 
     for wire in routing.bottom_insulated_wires:
         for end_pt in (wire.start_pad, wire.end_pad):
@@ -405,7 +434,83 @@ def project_board_state(
                 wire_diameter_mm=wire.wire_outer_diameter_mm,
             )
             pad_nets.setdefault(end_pt, set()).add(wire.net_id)
-            solder_attachments.setdefault(end_pt, []).append(wt)
+            _add_solder_attachment(end_pt, wt)
+
+    gnd_net_ids = {n.net_id for n in netlist.nets if n.net_class == "ground"}
+    for tp in routing.test_point_pads:
+        if tp.realization_mode == "dedicated_pin":
+            hole_occupants.setdefault(tp.pad, []).append(
+                TestPinOccupant(label=tp.label, net_id=tp.net_id)
+            )
+            _add_solder_attachment(
+                tp.pad,
+                WireTerminal(
+                    routing_id=f"tp_{tp.label}",
+                    net_id=tp.net_id,
+                    termination_mode="through_hole",
+                    coord=tp.pad,
+                    wire_diameter_mm=0.65,
+                ),
+            )
+        if tp.paired_gnd_pad is not None and tp.paired_gnd_mode == "dedicated_pin":
+            matched_gnd = next((nid for nid in pad_nets.get(tp.paired_gnd_pad, set()) if nid in gnd_net_ids), "GND")
+            hole_occupants.setdefault(tp.paired_gnd_pad, []).append(
+                TestPinOccupant(label=f"{tp.label}_GND", net_id=matched_gnd)
+            )
+            _add_solder_attachment(
+                tp.paired_gnd_pad,
+                WireTerminal(
+                    routing_id=f"tp_{tp.label}_gnd",
+                    net_id=matched_gnd,
+                    termination_mode="through_hole",
+                    coord=tp.paired_gnd_pad,
+                    wire_diameter_mm=0.65,
+                ),
+            )
+
+    # Single-source intermediate solder-joint derivation for passing bare traces & bent leads:
+    # An interior pad of a bare/bent conductor is a real soldered junction iff at least one OTHER
+    # physical conductor contacts that pad (component lead, other bare/bent conductor, top jumper
+    # through-hole endpoint, bottom OK wire endpoint, or confirmed single_pad_bridge NetTie anchor).
+    # Mid-span crossovers of insulated wires and pass-through empty holes are strictly excluded.
+    real_by_tie = {r.tie_id: r for r in routing.net_tie_realizations}
+    single_pad_anchors: set[GridPoint] = set()
+    for tie in netlist.net_ties:
+        if tie.confirmed_by_user and tie.implementation == "single_pad_bridge":
+            real = real_by_tie.get(tie.tie_id)
+            anchor = (real.pad if real is not None and real.pad is not None else None) or tie.anchor_pad
+            if anchor is not None:
+                single_pad_anchors.add(anchor)
+
+    intermediate_solder_pads_by_route: dict[str, list[GridPoint]] = {}
+    for route_id, net_id, diam_mm, exp_pts, _is_bent in bare_expanded_by_id:
+        if len(exp_pts) < 3:
+            continue
+        end_set = {exp_pts[0], exp_pts[-1]}
+        seen_interior: set[GridPoint] = set()
+        mid_nodes: list[GridPoint] = []
+        for pt in exp_pts[1:-1]:
+            if pt in end_set or pt in seen_interior:
+                continue
+            seen_interior.add(pt)
+            other_terminal_keys = {
+                k for k in solder_attachment_keys.get(pt, set()) if k != ("wire", route_id, "")
+            }
+            other_bare_ids = {rid for rid in bare_cover_ids.get(pt, set()) if rid != route_id}
+            if other_terminal_keys or other_bare_ids or pt in single_pad_anchors:
+                _add_solder_attachment(
+                    pt,
+                    WireTerminal(
+                        routing_id=route_id,
+                        net_id=net_id,
+                        termination_mode="bottom_pad_surface",
+                        coord=pt,
+                        wire_diameter_mm=diam_mm,
+                    ),
+                )
+                mid_nodes.append(pt)
+        if mid_nodes:
+            intermediate_solder_pads_by_route[route_id] = mid_nodes
 
     # Merge only non-authoritative explicit terminals from routing.solder_joints
     # (ignores stale cached entries for moved/re-routed wires or placed pins,
@@ -415,6 +520,8 @@ def project_board_state(
         | {br.bridge_id for br in routing.bent_lead_bridges}
         | {jp.jumper_id for jp in routing.top_insulated_jumpers}
         | {w.wire_id for w in routing.bottom_insulated_wires}
+        | {f"tp_{tp.label}" for tp in routing.test_point_pads}
+        | {f"tp_{tp.label}_gnd" for tp in routing.test_point_pads}
     )
     placed_leads: set[tuple[str, str]] = {
         (occ.refdes, occ.physical_pin)
@@ -469,6 +576,7 @@ def project_board_state(
         pin_pad_nets=pin_pad_nets,
         pad_nets=pad_nets,
         solder_attachments=solder_attachments,
+        intermediate_solder_pads_by_route=intermediate_solder_pads_by_route,
         segments=segments,
         placement_by_refdes=placement_by_refdes,
         pin_net_by_refdes_pin=pin_net_map,

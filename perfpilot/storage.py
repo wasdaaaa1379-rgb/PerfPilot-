@@ -14,9 +14,10 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from perfpilot.drc import evaluate_candidate
 from perfpilot.models.common import SCHEMA_VERSION
 from perfpilot.models.layout import PrototypeVerification
-from perfpilot.models.project import AuditLogEntry, ProjectDocument
+from perfpilot.models.project import AuditLogEntry, ProjectDocument, compute_candidate_content_hash
 
 
 class RevisionConflictError(RuntimeError):
@@ -420,15 +421,66 @@ def record_prototype_verification(
     candidate_id: str,
     verification: PrototypeVerification,
     expected_project_revision: int | None = None,
+    *,
+    allow_blocked_drc: bool = False,
 ) -> ProjectDocument:
-    """Attach a real-world PrototypeVerification record to a candidate and persist."""
+    """Attach a real-world PrototypeVerification record bound to live candidate hash & DRC snapshot."""
     project = load_project(project_path)
     updated_cands = []
     found = False
     for cand in project.candidates:
         if cand.candidate_id == candidate_id:
             found = True
-            updated_cands.append(cand.model_copy(update={"prototype_verification": verification}))
+            current_hash = compute_candidate_content_hash(
+                project.board,
+                project.netlist,
+                project.parts,
+                project.footprints,
+                cand,
+                project.constraints,
+            )
+            live_eval = evaluate_candidate(
+                project,
+                cand.placements,
+                cand.routing,
+                strategy_profile=cand.strategy_profile,
+                acknowledged_warning_ids=cand.evaluation.acknowledged_warning_ids,
+            )
+            if verification.prototype_verified and not live_eval.software_solderable and not allow_blocked_drc:
+                raise ValueError(
+                    f"Candidate {candidate_id!r} failed live DRC "
+                    f"(status={live_eval.solderability_status}); cannot record prototype_verified=True"
+                )
+            bound_ver = verification.model_copy(
+                update={
+                    "candidate_content_hash": verification.candidate_content_hash or current_hash,
+                    "drc_status_at_verification": (
+                        verification.drc_status_at_verification or live_eval.solderability_status
+                    ),
+                    "drc_score_at_verification": (
+                        verification.drc_score_at_verification
+                        if verification.drc_score_at_verification is not None
+                        else live_eval.overall_score
+                    ),
+                    "drc_software_solderable_at_verification": (
+                        verification.drc_software_solderable_at_verification
+                        if verification.drc_software_solderable_at_verification is not None
+                        else live_eval.software_solderable
+                    ),
+                }
+            )
+            history = list(cand.prototype_verification_history)
+            if cand.prototype_verification is not None and cand.prototype_verification not in history:
+                history.append(cand.prototype_verification)
+            history.append(bound_ver)
+            updated_cands.append(
+                cand.model_copy(
+                    update={
+                        "prototype_verification": bound_ver,
+                        "prototype_verification_history": history,
+                    }
+                )
+            )
         else:
             updated_cands.append(cand)
     if not found:

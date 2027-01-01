@@ -233,9 +233,24 @@ class ProjectDocument(PerfModel):
                 f"active_candidate_id {self.active_candidate_id!r} not found in candidates"
             )
 
-        # 4.11 #5.1-#5.6: Validate every LayoutCandidate's placements against geometry_kernel
+        # 4.11 #5.1-#5.6: Validate every LayoutCandidate's placements & routing bindings against geometry_kernel
+        pin_nets_by_ref_lpin: dict[tuple[str, str], set[str]] = {}
+        for net in self.netlist.nets:
+            for node in net.nodes:
+                pin_nets_by_ref_lpin.setdefault((node.refdes, node.logical_pin), set()).add(net.net_id)
+        for comp in self.netlist.components:
+            pdef = self.parts[comp.part_def_id]
+            for grp in pdef.internal_shorted_pin_groups:
+                grp_nets: set[str] = set()
+                for gp in grp:
+                    grp_nets.update(pin_nets_by_ref_lpin.get((comp.refdes, gp), set()))
+                if grp_nets:
+                    for gp in grp:
+                        pin_nets_by_ref_lpin.setdefault((comp.refdes, gp), set()).update(grp_nets)
+
         for candidate in self.candidates:
             occupied_holes: dict[GridPoint, tuple[str, str]] = {}
+            pl_by_refdes = {pl.refdes: pl for pl in candidate.placements}
             for pl in candidate.placements:
                 comp = comp_by_refdes.get(pl.refdes)
                 if comp is None:
@@ -286,6 +301,38 @@ class ProjectDocument(PerfModel):
                             )
                     else:
                         occupied_holes[coord] = (pl.refdes, ppin)
+
+            # Validate BentLeadBridge source_refdes / source_physical_pin binding to path_points[0] and net_id
+            for br in candidate.routing.bent_lead_bridges:
+                src_pl = pl_by_refdes.get(br.source_refdes)
+                if src_pl is None:
+                    raise ValueError(
+                        f"BentLeadBridge {br.bridge_id!r} references unplaced source_refdes {br.source_refdes!r}"
+                    )
+                matched_lpins = [
+                    lpin
+                    for lpin, pt in src_pl.pin_grid_map.items()
+                    if src_pl.pin_swap_map.get(lpin, lpin) == br.source_physical_pin
+                ]
+                if not matched_lpins:
+                    raise ValueError(
+                        f"BentLeadBridge {br.bridge_id!r} source {br.source_refdes}.{br.source_physical_pin} "
+                        "not found in placement pin_grid_map"
+                    )
+                src_coord = src_pl.pin_grid_map[matched_lpins[0]]
+                if src_coord != br.path_points[0]:
+                    raise ValueError(
+                        f"BentLeadBridge {br.bridge_id!r} source {br.source_refdes} physical pin "
+                        f"{br.source_physical_pin} is at {src_coord}, not path_points[0] ({br.path_points[0]})"
+                    )
+                src_nets: set[str] = set()
+                for lp in matched_lpins:
+                    src_nets.update(pin_nets_by_ref_lpin.get((br.source_refdes, lp), set()))
+                if br.net_id not in src_nets:
+                    raise ValueError(
+                        f"BentLeadBridge {br.bridge_id!r} source {br.source_refdes} physical pin "
+                        f"{br.source_physical_pin} belongs to nets {sorted(src_nets)}, not {br.net_id!r}"
+                    )
 
         return self
 

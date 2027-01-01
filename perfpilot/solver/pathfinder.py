@@ -1063,26 +1063,39 @@ def run_pathfinder_routing(
         return res
 
     def _plan_bare_soldered_cells(plan: _NetRoutePlan) -> tuple[int, ...]:
-        """Return cells on `plan`'s Layer 0 bare traces that are soldered (pins, endpoints, T/cross junctions)."""
+        """Return cells on `plan`'s Layer 0 bare traces that are soldered (pins, endpoints, T/cross & via/OK junctions)."""
         cached = plan._soldered_cache
         if cached is not None:
             return cached
         merged = _merge_bare_segments(plan)
+        bare_cells: set[int] = set()
         touch_cnt: dict[int, int] = {}
         soldered: set[int] = set()
+        other_endpoints: set[int] = set()
         for s in merged:
-            if s.layer != 0 or not s.cells:
+            if not s.cells:
+                continue
+            if s.layer != 0:
+                other_endpoints.add(s.cells[0])
+                other_endpoints.add(s.cells[-1])
                 continue
             soldered.add(s.cells[0])
             soldered.add(s.cells[-1])
             seen_s = set(s.cells)
+            bare_cells.update(seen_s)
             for c in seen_s:
                 touch_cnt[c] = touch_cnt.get(c, 0) + 1
                 if c in pin_holes:
                     soldered.add(c)
+        for ok_path in plan.ok_wires:
+            if ok_path:
+                other_endpoints.add(ok_path[0])
+                other_endpoints.add(ok_path[-1])
         for c, cnt in touch_cnt.items():
             if cnt >= 2:
                 soldered.add(c)
+        if bare_cells and other_endpoints:
+            soldered.update(bare_cells & other_endpoints)
         res = tuple(soldered)
         plan._soldered_cache = res
         return res
@@ -1284,8 +1297,13 @@ def run_pathfinder_routing(
         bare_cells: set[int] = set()
         touch_cnt: dict[int, int] = {}
         my_soldered: set[int] = set()
+        other_endpoints: set[int] = set()
         for s in merged:
-            if s.layer != 0 or not s.cells:
+            if not s.cells:
+                continue
+            if s.layer != 0:
+                other_endpoints.add(s.cells[0])
+                other_endpoints.add(s.cells[-1])
                 continue
             my_soldered.add(s.cells[0])
             my_soldered.add(s.cells[-1])
@@ -1297,9 +1315,15 @@ def run_pathfinder_routing(
                     my_soldered.add(c)
         if not bare_cells:
             return 0, set()
+        for ok_path in plan.ok_wires:
+            if ok_path:
+                other_endpoints.add(ok_path[0])
+                other_endpoints.add(ok_path[-1])
         for c, cnt in touch_cnt.items():
             if cnt >= 2:
                 my_soldered.add(c)
+        if other_endpoints:
+            my_soldered.update(bare_cells & other_endpoints)
 
         cand_by_other: dict[str, set[tuple[int, int]]] = {}
         for c in bare_cells:
@@ -2346,6 +2370,7 @@ def run_pathfinder_routing(
         local_ok_cells: Mapping[int, int] | None = None,
         exclude_nid_from_stacks: str | None = None,
         extra_ok_for_stacks: Sequence[tuple[list[int], str]] = (),
+        avoid_new_bridge_risk: bool = False,
     ) -> list[int] | None:
         def _cur_att(cell: int) -> int:
             return base_pin_att[cell] + extra_att_count[cell] + (local_att_map.get(cell, 0) if local_att_map else 0)
@@ -2353,8 +2378,21 @@ def run_pathfinder_routing(
         def _cur_ok_occ(cell: int) -> int:
             return ok_cell_users[cell] + (local_ok_cells.get(cell, 0) if local_ok_cells else 0)
 
-        srcs = [c for c in comp_a if _cur_att(c) < max_att]
-        tgts = {c for c in comp_b if _cur_att(c) < max_att}
+        def _new_solder_risk(cell: int) -> int:
+            if cell in pin_holes:
+                return 0
+            return _cell_soldered_bridge_risk(cell, nid)
+
+        srcs = [
+            c
+            for c in comp_a
+            if _cur_att(c) < max_att and (not avoid_new_bridge_risk or _new_solder_risk(c) == 0)
+        ]
+        tgts = {
+            c
+            for c in comp_b
+            if _cur_att(c) < max_att and (not avoid_new_bridge_risk or _new_solder_risk(c) == 0)
+        }
         if not srcs or not tgts:
             return None
         srcs.sort()
@@ -2373,8 +2411,9 @@ def run_pathfinder_routing(
         ok_crit_pen = crit_att_penalty * 1.8
         for sc in srcs:
             att_pen = ok_crit_pen if (_cur_att(sc) + 1 >= crit_att) else 0.0
-            g_ok[sc] = att_pen
-            heapq.heappush(pq_ok, (att_pen + _h_ok(sc), sc))
+            risk_pen = adj_risk_weight * _new_solder_risk(sc)
+            g_ok[sc] = att_pen + risk_pen
+            heapq.heappush(pq_ok, (att_pen + risk_pen + _h_ok(sc), sc))
 
         goal_c: int | None = None
         while pq_ok:
@@ -2399,7 +2438,8 @@ def run_pathfinder_routing(
                             if bp not in src_set and bp not in tgts:
                                 access_pen += 15.0
                 tgt_att_pen = ok_crit_pen if (nc in tgts and _cur_att(nc) + 1 >= crit_att) else 0.0
-                ng = cg + 1.0 + bend + pin_pen + access_pen + tgt_att_pen
+                tgt_risk_pen = adj_risk_weight * _new_solder_risk(nc) if nc in tgts else 0.0
+                ng = cg + 1.0 + bend + pin_pen + access_pen + tgt_att_pen + tgt_risk_pen
                 if ng + 1e-9 < g_ok.get(nc, INF):
                     g_ok[nc] = ng
                     par_ok[nc] = cur
@@ -2606,6 +2646,7 @@ def run_pathfinder_routing(
                         local_ok_cells=local_ok_cells,
                         exclude_nid_from_stacks=nid,
                         extra_ok_for_stacks=extra_ok_tuples,
+                        avoid_new_bridge_risk=True,
                     )
                     if ok_path is not None:
                         chosen_ok_wires.append(ok_path)
@@ -2674,11 +2715,10 @@ def run_pathfinder_routing(
                 for gi in range(1, len(groups)):
                     ok_path = _route_bottom_ok_between(nid, g0, sorted(groups[gi]), rem_budget)
                     if ok_path is not None:
+                        _apply_plan(pl, -1)
                         pl.ok_wires.append(ok_path)
-                        for c in ok_path:
-                            ok_cell_users[c] += 1
-                        extra_att_count[ok_path[0]] += 1
-                        extra_att_count[ok_path[-1]] += 1
+                        pl._soldered_cache = None
+                        _apply_plan(pl, +1)
                         if rem_budget is not None:
                             rem_budget -= len(ok_path) - 1
                         groups[0] |= groups.pop(gi)

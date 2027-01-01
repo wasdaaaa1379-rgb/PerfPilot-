@@ -631,3 +631,113 @@ def test_content_hash_sensitivity_and_invariance() -> None:
     )
     assert h_craft != base_hash
     assert proj_craft.is_soldering_guide_outdated() is True
+
+
+def test_routing_endpoint_and_bent_lead_source_model_invariants() -> None:
+    """All 4 routing types reject mismatched endpoints; BentLeadBridge binds source pin & net; verify requires actor."""
+    from perfpilot.models import BentLeadBridge, BottomInsulatedWire, TopInsulatedJumper
+
+    # 1. BottomBareTrace start/end mismatch
+    with pytest.raises(ValidationError, match="BottomBareTrace"):
+        BottomBareTrace(
+            trace_id="tr_bad",
+            net_id="N1",
+            start_pad=GridPoint(x=0, y=0),
+            end_pad=GridPoint(x=3, y=0),
+            path_points=[GridPoint(x=1, y=0), GridPoint(x=3, y=0)],
+            routing_method="tinned_copper_wire",
+            trace_width_mm=0.6,
+            wire_diameter_mm=0.6,
+        )
+
+    # 2. TopInsulatedJumper endpoint mismatch
+    with pytest.raises(ValidationError, match="TopInsulatedJumper"):
+        TopInsulatedJumper(
+            jumper_id="jp_bad",
+            net_id="N1",
+            start_hole=GridPoint(x=5, y=5),
+            end_hole=GridPoint(x=8, y=5),
+            waypoints=[GridPoint(x=0, y=0), GridPoint(x=1, y=0)],
+            length_mm=7.62,
+        )
+
+    # 3. BottomInsulatedWire endpoint mismatch
+    with pytest.raises(ValidationError, match="BottomInsulatedWire"):
+        BottomInsulatedWire(
+            wire_id="ok_bad",
+            net_id="N1",
+            start_pad=GridPoint(x=5, y=5),
+            end_pad=GridPoint(x=8, y=5),
+            waypoints=[GridPoint(x=0, y=0), GridPoint(x=1, y=0)],
+            length_mm=7.62,
+        )
+
+    # 4. BentLeadBridge target_pad & bend_length_grids mismatch
+    with pytest.raises(ValidationError, match="target_pad"):
+        BentLeadBridge(
+            bridge_id="bl_bad_tgt",
+            net_id="N1",
+            source_refdes="R1",
+            source_physical_pin="1",
+            target_pad=GridPoint(x=4, y=1),
+            path_points=[GridPoint(x=1, y=1), GridPoint(x=3, y=1)],
+            lead_diameter_mm=0.6,
+            bend_length_grids=2,
+        )
+    with pytest.raises(ValidationError, match="bend_length_grids"):
+        BentLeadBridge(
+            bridge_id="bl_bad_len",
+            net_id="N1",
+            source_refdes="R1",
+            source_physical_pin="1",
+            target_pad=GridPoint(x=4, y=1),
+            path_points=[GridPoint(x=1, y=1), GridPoint(x=4, y=1)],
+            lead_diameter_mm=0.6,
+            bend_length_grids=1,
+        )
+
+    # 5. ProjectDocument rejects BentLeadBridge whose source_refdes/pin contradicts path_points[0] or net_id
+    proj = _build_valid_project()
+    r1_pl = next(p for p in proj.candidates[0].placements if p.refdes == "R1")
+    u1_pl = next(p for p in proj.candidates[0].placements if p.refdes == "U1")
+    # R1 has pin_swap_map={"1": "2", "2": "1"}; logical pin "2" (NET_SIG) sits at physical pin "1" (1,1).
+    # Pointing source_physical_pin to "2" (at (4,1), not (1,1)) must fail ProjectDocument validation.
+    bad_br_coord = BentLeadBridge(
+        bridge_id="bl_wrong_coord",
+        net_id="NET_SIG",
+        source_refdes="R1",
+        source_physical_pin="2",
+        target_pad=GridPoint(x=2, y=1),
+        path_points=[r1_pl.pin_grid_map["2"], GridPoint(x=2, y=1)],
+        lead_diameter_mm=0.6,
+        bend_length_grids=1,
+    )
+    bad_dict = proj.model_dump()
+    bad_dict["candidates"][0]["routing"]["bent_lead_bridges"] = [bad_br_coord.model_dump()]
+    with pytest.raises(ValidationError, match="not path_points\\[0\\]"):
+        ProjectDocument.model_validate(bad_dict)
+
+    # Wrong net_id on valid physical pin coordinate must also fail ProjectDocument validation
+    bad_br_net = BentLeadBridge(
+        bridge_id="bl_wrong_net",
+        net_id="NET_TEST",
+        source_refdes="R1",
+        source_physical_pin="1",
+        target_pad=GridPoint(x=2, y=1),
+        path_points=[r1_pl.pin_grid_map["2"], GridPoint(x=2, y=1)],
+        lead_diameter_mm=0.6,
+        bend_length_grids=1,
+    )
+    bad_dict_net = proj.model_dump()
+    bad_dict_net["candidates"][0]["routing"]["bent_lead_bridges"] = [bad_br_net.model_dump()]
+    with pytest.raises(ValidationError, match="belongs to nets"):
+        ProjectDocument.model_validate(bad_dict_net)
+
+    # 6. PrototypeVerification with prototype_verified=True requires non-empty verified_by
+    with pytest.raises(ValidationError, match="verified_by"):
+        PrototypeVerification(
+            prototype_verified=True,
+            verified_by="   ",
+            continuity_passed=True,
+            power_on_passed=True,
+        )

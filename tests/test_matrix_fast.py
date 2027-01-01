@@ -61,7 +61,13 @@ def test_cat1_boundary_2x8cm_edge_and_overhang() -> None:
     nl = CanonicalNetlist(
         source_type="manual",
         components=[
-            ComponentInstance(refdes="J1", part_def_id="conn_header_3p", footprint_id="header_1x3", value="HDR3"),
+            ComponentInstance(
+                refdes="J1",
+                part_def_id="conn_header_3p",
+                footprint_id="header_1x3",
+                value="HDR3",
+                header_interface_mode="mated_plug",
+            ),
             ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="1k"),
             ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="RED"),
         ],

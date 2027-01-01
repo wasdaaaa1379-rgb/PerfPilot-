@@ -63,6 +63,7 @@ def build_t1_divider_led() -> ProjectDocument:
                     footprint_id="header_1x3",
                     value="PWR_TP",
                     role_hint="connector",
+                    header_interface_mode="mated_plug",
                 ),
                 ComponentInstance(
                     refdes="R1",
@@ -138,6 +139,7 @@ def build_t2_ne5532_filter() -> ProjectDocument:
             footprint_id="header_1x3",
             value="PWR_±5V",
             role_hint="connector",
+            header_interface_mode="mated_plug",
         ),
         ComponentInstance(
             refdes="J2",
@@ -145,6 +147,7 @@ def build_t2_ne5532_filter() -> ProjectDocument:
             footprint_id="header_1x3",
             value="SIG_IN",
             role_hint="connector",
+            header_interface_mode="mated_plug",
         ),
         ComponentInstance(
             refdes="J3",
@@ -152,6 +155,7 @@ def build_t2_ne5532_filter() -> ProjectDocument:
             footprint_id="header_1x3",
             value="SIG_OUT",
             role_hint="connector",
+            header_interface_mode="mated_plug",
         ),
         *[
             ComponentInstance(
@@ -305,8 +309,8 @@ def build_t3_stm32_oled_system() -> ProjectDocument:
             role_hint="power_reg",
         ),
         ComponentInstance(refdes="J1", part_def_id="conn_terminal_2p", footprint_id="terminal_2p_5mm", value="DC_5V", role_hint="connector"),
-        ComponentInstance(refdes="J2", part_def_id="conn_header_4p", footprint_id="header_1x4", value="SWD", role_hint="connector"),
-        ComponentInstance(refdes="J3", part_def_id="conn_header_4p", footprint_id="header_1x4", value="UART1", role_hint="connector"),
+        ComponentInstance(refdes="J2", part_def_id="conn_header_4p", footprint_id="header_1x4", value="SWD", role_hint="connector", header_interface_mode="mated_plug"),
+        ComponentInstance(refdes="J3", part_def_id="conn_header_4p", footprint_id="header_1x4", value="UART1", role_hint="connector", header_interface_mode="mated_plug"),
         ComponentInstance(refdes="SW1", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY1", nc_pins=["2", "3"]),
         ComponentInstance(refdes="SW2", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY2", nc_pins=["2", "3"]),
         ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="PWR_LED"),
@@ -367,8 +371,8 @@ def build_t4_mixed_signal_board(
         ComponentInstance(refdes="U2", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="NE5532", role_hint="opamp"),
         ComponentInstance(refdes="MOD1", part_def_id="mod_ads1115", footprint_id="mod_adc_ads1115", value="ADS1115", role_hint="module"),
         ComponentInstance(refdes="J_SMA", part_def_id="conn_sma", footprint_id="sma_edge_th", value="SMA_IN", role_hint="connector"),
-        ComponentInstance(refdes="J_PWR", part_def_id="conn_header_4p", footprint_id="header_1x4", value="PWR_ANA_DIG", role_hint="connector"),
-        ComponentInstance(refdes="J_I2C", part_def_id="conn_header_6p", footprint_id="header_1x6", value="I2C_HOST", role_hint="connector", nc_pins=["6"]),
+        ComponentInstance(refdes="J_PWR", part_def_id="conn_header_4p", footprint_id="header_1x4", value="PWR_ANA_DIG", role_hint="connector", header_interface_mode="mated_plug"),
+        ComponentInstance(refdes="J_I2C", part_def_id="conn_header_6p", footprint_id="header_1x6", value="I2C_HOST", role_hint="connector", nc_pins=["6"], header_interface_mode="mated_plug"),
         ComponentInstance(refdes="RV1", part_def_id="trimmer_pot", footprint_id="trimmer_3296", value="10k_TRIM"),
         ComponentInstance(refdes="D1", part_def_id="diode_1n4148", footprint_id="axial_diode_do35", value="1N4148"),
         ComponentInstance(
@@ -386,6 +390,7 @@ def build_t4_mixed_signal_board(
                 footprint_id="header_1x2",
                 value=f"TP_HDR_{i}",
                 role_hint="connector",
+                header_interface_mode="mated_plug",
             )
             for i in range(1, 5)
         ],
@@ -551,7 +556,7 @@ def build_t6_socketed_underpack_board() -> ProjectDocument:
             preferred_variant_id="socketed",
             role_hint="module",
         ),
-        ComponentInstance(refdes="J1", part_def_id="conn_header_3p", footprint_id="header_1x3", value="PWR_UART", role_hint="connector"),
+        ComponentInstance(refdes="J1", part_def_id="conn_header_3p", footprint_id="header_1x3", value="PWR_UART", role_hint="connector", header_interface_mode="mated_plug"),
         ComponentInstance(refdes="SW1", part_def_id="switch_tact", footprint_id="tact_switch_6x6", value="KEY_START", nc_pins=["2", "3"]),
         ComponentInstance(refdes="D1", part_def_id="led_generic", footprint_id="led_5mm", value="STATUS_LED"),
         ComponentInstance(refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="4.7kΩ"),

@@ -84,7 +84,7 @@ def _build_30x40_high_density_project() -> ProjectDocument:
         comps.append(ComponentInstance(refdes=f"VR{i}", part_def_id="reg_7805", footprint_id="to220_vertical", value="7805"))
     # 10x 6-pin headers (J1..J10)
     for i in range(1, 11):
-        comps.append(ComponentInstance(refdes=f"J{i}", part_def_id="conn_header_6p", footprint_id="header_1x6", value="HDR6"))
+        comps.append(ComponentInstance(refdes=f"J{i}", part_def_id="conn_header_6p", footprint_id="header_1x6", value="HDR6", header_interface_mode="mated_plug"))
     # 12x resistors (R1..R12)
     for i in range(1, 13):
         comps.append(ComponentInstance(refdes=f"R{i}", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k"))
@@ -203,7 +203,7 @@ def _generate_random_project(seed: int) -> ProjectDocument:
     board = get_board_preset("perf_7x9cm" if n_comps <= 20 else "perf_9x15cm")
 
     comps: list[ComponentInstance] = [
-        ComponentInstance(refdes="J1", part_def_id="conn_header_4p", footprint_id="header_1x4", value="PWR_IO"),
+        ComponentInstance(refdes="J1", part_def_id="conn_header_4p", footprint_id="header_1x4", value="PWR_IO", header_interface_mode="mated_plug"),
         ComponentInstance(refdes="U1", part_def_id="ic_ne5532", footprint_id="dip_8_socket", value="NE5532"),
     ]
     if n_comps >= 18:

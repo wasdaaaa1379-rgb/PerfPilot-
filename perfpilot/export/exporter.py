@@ -135,6 +135,25 @@ def render_soldering_guide_markdown(
         lines.append("")
 
     cal = guide.print_calibration
+    pin_net_lookup: dict[tuple[str, str], str] = {}
+    for net in project.netlist.nets:
+        for node in net.nodes:
+            pin_net_lookup[(node.refdes, node.logical_pin)] = net.net_id
+    mated_plug_multi: list[str] = []
+    bare_clip_hdrs: list[str] = []
+    for comp in project.netlist.components:
+        fp = project.footprints.get(comp.footprint_id)
+        if fp is None or fp.category != "header":
+            continue
+        nc_s = set(comp.nc_pins)
+        part = project.parts.get(comp.part_def_id)
+        lpins = [p.logical_pin for p in part.pins] if part else []
+        c_nets = sorted({pin_net_lookup[(comp.refdes, lp)] for lp in lpins if lp not in nc_s and (comp.refdes, lp) in pin_net_lookup})
+        if comp.header_interface_mode == "mated_plug" and len(c_nets) >= 2:
+            mated_plug_multi.append(f"{comp.refdes}({comp.value})")
+        elif comp.header_interface_mode == "bare_clip":
+            bare_clip_hdrs.append(f"{comp.refdes}({comp.value})")
+
     lines.extend(
         [
             "## 1. 1:1 打印校准与翻书镜像规范",
@@ -143,6 +162,23 @@ def render_soldering_guide_markdown(
             f"- **标准标尺**: X/Y 双向 `{cal.ruler_x_mm:.0f}mm × {cal.ruler_y_mm:.0f}mm`；"
             f"孔距校验 `{cal.pitch_check_interval_count}` 孔间隔（`{cal.pitch_check_hole_count}` 孔中心首末距 = `{cal.pitch_check_mm:.2f}mm`）",
             f"- **翻面公式**: `{guide.mirror_spec.formula}`（以 `TOP-L` 角标对齐）",
+            "- **纸模统一坐标**: 正面与镜像背面纸模边缘印刷的行列号（如 `G2`）代表同一物理孔，翻面查图无需换算；内部 0 起始数字坐标保留于 JSON。",
+        ]
+    )
+    if mated_plug_multi:
+        lines.append(
+            "- **固定插头排针防短路提示**: "
+            + "、".join(mated_plug_multi)
+            + " 为相邻 2.54mm 多信号排针（`mated_plug`），严禁直接用裸金属鳄鱼夹夹持相邻针脚，须使用带绝缘胶壳的杜邦线或整体插头连接。"
+        )
+    if bare_clip_hdrs:
+        lines.append(
+            "- **裸排针隔孔防短路规范**: "
+            + "、".join(bare_clip_hdrs)
+            + " 均按单排同网配置，不同网络排针中心距 >= 7.62mm（至少间隔 2 个空孔），可直接夹持鳄鱼夹或示波器探头。"
+        )
+    lines.extend(
+        [
             "",
             "## 2. BOM 备料汇总",
             "",
@@ -169,10 +205,11 @@ def render_soldering_guide_markdown(
             lines.append("- **留脚/弯脚明细**:")
             for kp in step.keep_lead_pins:
                 lbl = format_pin_label(kp.refdes, kp.physical_pin, kp.logical_pin)
-                back_pt = gk.front_to_back_grid(kp.target_pad, project.board.cols)
+                target_lbl = gk.format_grid_label(kp.target_pad, project.board)
+                len_tag = "暂留长度" if kp.action == "keep_untrimmed_defer_fold" else "成形参考长度"
                 lines.append(
-                    f"  - `{lbl}` | `{kp.action}` | 留脚 `{kp.keep_length_mm}mm` | "
-                    f"目标孔 正面`({kp.target_pad.x},{kp.target_pad.y})` / 背面`({back_pt.x},{back_pt.y})` | {kp.note}"
+                    f"  - `{lbl}` | `{kp.action}` | {len_tag} `{kp.keep_length_mm}mm` | "
+                    f"目标孔 `{target_lbl}` | {kp.note}"
                 )
         lines.append("")
 
@@ -180,17 +217,16 @@ def render_soldering_guide_markdown(
         [
             "## 4. 万用表蜂鸣档检查表（上电前必测）",
             "",
-            "| 检查类型 | 风险来源 | 检查项 | 正面孔位 A / B | 镜像背面孔位 A / B | 原因 |",
-            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+            "| 检查类型 | 风险来源 | 检查项 | 纸模孔位 A / B | 原因 |",
+            "| :--- | :--- | :--- | :--- | :--- |",
         ]
     )
     for chk in guide.multimeter_checks:
-        ba = gk.front_to_back_grid(chk.pad_a, project.board.cols)
-        bb = gk.front_to_back_grid(chk.pad_b, project.board.cols)
+        ga = gk.format_grid_label(chk.pad_a, project.board)
+        gb = gk.format_grid_label(chk.pad_b, project.board)
         lines.append(
             f"| `{chk.check_type}` | `{chk.risk_origin}` | {chk.label} | "
-            f"`({chk.pad_a.x},{chk.pad_a.y})` / `({chk.pad_b.x},{chk.pad_b.y})` | "
-            f"`({ba.x},{ba.y})` / `({bb.x},{bb.y})` | {chk.reason} |"
+            f"`{ga}` / `{gb}` | {chk.reason} |"
         )
     lines.append("")
     return "\n".join(lines)
