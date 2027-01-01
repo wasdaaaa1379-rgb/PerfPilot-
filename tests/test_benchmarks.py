@@ -6,6 +6,7 @@ import pytest
 
 from perfpilot.benchmarks import (
     BENCHMARK_BUILDERS,
+    BENCHMARK_ROLES,
     build_t4_mixed_signal_board,
     get_benchmark_project,
 )
@@ -68,3 +69,21 @@ def test_t5_adversarial_conflict_fixture() -> None:
     assert t5.board.preset_id == "perf_2x8cm"
     assert len(t5.constraints.locked_placements) == 2
     assert set(BENCHMARK_BUILDERS) == {"T1", "T2", "T2_NE555", "T3", "T4", "T5", "T6"}
+
+
+def test_t6_adversarial_board_overflow_fixture() -> None:
+    t6 = get_benchmark_project("T6")
+    assert t6.board.preset_id == "perf_5x7cm"
+    assert t6.constraints.craft_preferences.allow_low_components_under_socketed_modules is True
+    assert set(BENCHMARK_ROLES) == set(BENCHMARK_BUILDERS)
+    assert {k for k, v in BENCHMARK_ROLES.items() if v == "solvable"} == {
+        "T1",
+        "T2",
+        "T2_NE555",
+        "T3",
+        "T4",
+    }
+    assert {k for k, v in BENCHMARK_ROLES.items() if v == "adversarial_negative"} == {
+        "T5",
+        "T6",
+    }

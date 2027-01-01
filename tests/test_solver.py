@@ -109,6 +109,31 @@ def test_solve_t5_adversarial_locked_conflict_never_passes() -> None:
     assert any(r.code == "locked_conflict" for r in cand.failure_reasons)
 
 
+def test_solve_t6_adversarial_board_overflow_never_packs_under_socket(tmp_path) -> None:
+    from perfpilot.export import ExportBlockedError, export_manufacturing_package
+
+    t6 = get_benchmark_project("T6")
+    cand = solve_project(t6, timeout_sec=12.0)
+    assert cand.solve_status == "failed"
+    assert cand.evaluation.software_solderable is False
+    assert cand.evaluation.solderability_status == "blocked_invalid"
+    assert cand.evaluation.overall_score is None
+    assert any(r.code == "board_overflow" for r in cand.failure_reasons)
+    assert any(
+        v.code == "open_circuit" and v.severity == "error"
+        for v in cand.evaluation.violations
+    )
+
+    t6_with_cand = t6.model_copy(
+        update={"candidates": [cand], "active_candidate_id": cand.candidate_id}
+    )
+    out_dir = tmp_path / "t6_out"
+    with pytest.raises(ExportBlockedError):
+        export_manufacturing_package(t6_with_cand, workspace_root=out_dir)
+    written_files = [p for p in out_dir.rglob("*") if p.is_file()] if out_dir.exists() else []
+    assert len(written_files) == 0
+
+
 def test_verification_gate_and_multi_strategy() -> None:
     t1 = get_benchmark_project("T1")
     unverified_nl = t1.netlist.model_copy(deep=True)
@@ -1833,6 +1858,443 @@ def test_split_bare_header_siblings_stay_paired_within_soft_band_and_safe_cleara
         assert max_edge <= 5, f"Sibling header group {gid} MST max edge {max_edge} > 5: {mst_edges}"
 
     _attach_and_validate(proj, cand)
+
+
+def _build_manual_placement_item(
+    proj: ProjectDocument,
+    refdes: str,
+    ox: int,
+    oy: int,
+    rotation: int = 0,
+    is_locked: bool = False,
+):
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.models.common import GridPoint
+    from perfpilot.models.layout import PlacementItem
+
+    comp = next(c for c in proj.netlist.components if c.refdes == refdes)
+    part = proj.parts[comp.part_def_id]
+    fp = proj.footprints[comp.footprint_id]
+    var = fp.mounting_variants[0]
+    orig = GridPoint(x=ox, y=oy)
+    phys_pts = {
+        p.physical_pin: gk.place_local_pin_to_grid(orig, p.dx, p.dy, rotation)
+        for p in var.pins
+    }
+    p_map = {p.logical_pin: phys_pts[p.logical_pin] for p in part.pins}
+    body_rects = [
+        gk.transform_local_rect_to_board_mm(r, orig, rotation, proj.board)
+        for r in var.body_rects_mm
+    ]
+    court = gk.transform_local_rect_to_board_mm(var.courtyard_mm, orig, rotation, proj.board)
+    return PlacementItem(
+        refdes=refdes,
+        variant_id=var.variant_id,
+        origin=orig,
+        rotation=rotation,
+        pin_swap_map={},
+        pin_grid_map=p_map,
+        occupied_body_rects_mm=body_rects,
+        occupied_courtyard_mm=court,
+        board_access_edge=gk.rotate_side(fp.access_keepout_side, rotation),
+        is_locked=is_locked,
+    )
+
+
+def _make_polish_split_header_project(project_id: str) -> ProjectDocument:
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, EdgePreference, LockedPlacement
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+
+    board = get_board_preset("perf_5x7cm")
+    nl = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="J_BUS_1",
+                    part_def_id="conn_header_1p",
+                    footprint_id="header_1x1",
+                    value="SIG_A",
+                    role_hint="connector",
+                    header_interface_mode="bare_clip",
+                    header_group_id="J_BUS",
+                ),
+                ComponentInstance(
+                    refdes="J_BUS_2",
+                    part_def_id="conn_header_1p",
+                    footprint_id="header_1x1",
+                    value="GND",
+                    role_hint="connector",
+                    header_interface_mode="bare_clip",
+                    header_group_id="J_BUS",
+                ),
+                ComponentInstance(
+                    refdes="R1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                ),
+                ComponentInstance(
+                    refdes="R2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="1k",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="SIG_A",
+                    name="SIG_A",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="J_BUS_1", logical_pin="1"),
+                        NetNode(refdes="R1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="MID",
+                    name="MID",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="R1", logical_pin="2"),
+                        NetNode(refdes="R2", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J_BUS_2", logical_pin="1"),
+                        NetNode(refdes="R2", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(nl)
+    res_var_id = fps["axial_0.25w"].mounting_variants[0].variant_id
+    return ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id=project_id,
+        name=project_id,
+        created_at="2027-01-01T00:00:00+08:00",
+        updated_at="2027-01-01T00:00:00+08:00",
+        board=board,
+        netlist=nl,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            edge_preferences=[
+                EdgePreference(refdes="J_BUS_1", preferred_edge="left", face_outward=True),
+                EdgePreference(refdes="J_BUS_2", preferred_edge="left", face_outward=True),
+            ],
+            locked_placements=[
+                LockedPlacement(refdes="R1", variant_id=res_var_id, origin={"x": 5, "y": 4}, rotation=0),
+                LockedPlacement(refdes="R2", variant_id=res_var_id, origin={"x": 5, "y": 15}, rotation=0),
+            ],
+        ),
+    )
+
+
+def test_polish_preserves_split_bare_header_sibling_soft_band() -> None:
+    """_polish_placement_by_routing must not pull paired split bare_clip headers beyond 5 grids."""
+    import time
+
+    from perfpilot.solver.engine import (
+        _bare_header_sibling_groups,
+        _group_mst_stats,
+        _make_candidate,
+        _polish_placement_by_routing,
+    )
+    from perfpilot.solver.router import route_board
+
+    proj = _make_polish_split_header_project("test-polish-keep-bare-hdr-band")
+    # Initial siblings at (1, 4) and (1, 8): MST edge = 4 <= 5, while R2 at y=15 pulls J_BUS_2 downward.
+    base_pls = [
+        _build_manual_placement_item(proj, "J_BUS_1", 1, 4),
+        _build_manual_placement_item(proj, "J_BUS_2", 1, 8),
+        _build_manual_placement_item(proj, "R1", 5, 4, is_locked=True),
+        _build_manual_placement_item(proj, "R2", 5, 15, is_locked=True),
+    ]
+    base_rt = route_board(proj, base_pls, strategy_profile="easy_solder", seed=42, max_rr_rounds=3)
+    assert not base_rt.unrouted_nets
+    base_cand = _make_candidate(
+        project=proj,
+        candidate_id="cand_base",
+        strategy_profile="easy_solder",
+        solve_status="success",
+        placements=base_pls,
+        routing=base_rt,
+        failure_reasons=[],
+    )
+    assert base_cand.evaluation.software_solderable is True
+
+    polished = _polish_placement_by_routing(
+        project=proj,
+        base_cand=base_cand,
+        strategy_profile="easy_solder",
+        seed=42,
+        hard_deadline=time.monotonic() + 8.0,
+    )
+    final_cand = polished if polished is not None else base_cand
+    assert final_cand.evaluation.software_solderable is True
+    assert not any(v.code.startswith("bare_header_") for v in final_cand.evaluation.violations)
+
+    pl_by_ref = {p.refdes: p for p in final_cand.placements}
+    edge_pref_map = {ep.refdes: ep for ep in proj.constraints.edge_preferences}
+    groups = _bare_header_sibling_groups(proj)
+    assert groups == {"J_BUS": ["J_BUS_1", "J_BUS_2"]}
+    max_edge, ex5, _, _, _ = _group_mst_stats(groups["J_BUS"], pl_by_ref, edge_pref_map)
+    assert max_edge <= 5, f"Polish pulled split bare headers apart: max_edge={max_edge}"
+    assert ex5 == 0
+
+    p1 = pl_by_ref["J_BUS_1"].pin_grid_map["1"]
+    p2 = pl_by_ref["J_BUS_2"].pin_grid_map["1"]
+    cheb = max(abs(p1.x - p2.x), abs(p1.y - p2.y))
+    assert cheb >= 3, f"Different-net bare headers Chebyshev={cheb} < 3"
+
+
+def test_polish_pulls_back_stretched_split_bare_header_siblings() -> None:
+    """_polish_placement_by_routing actively pulls stretched (>= 8 grids) split bare_clip headers back into <= 5 grids."""
+    import time
+
+    from perfpilot.solver.engine import (
+        _bare_header_sibling_groups,
+        _group_mst_stats,
+        _make_candidate,
+        _polish_placement_by_routing,
+    )
+    from perfpilot.solver.router import route_board
+
+    proj = _make_polish_split_header_project("test-polish-pullback-bare-hdr")
+    # Initial siblings stretched along left edge: (1, 4) vs (1, 14) -> Manhattan = 10 >= 8.
+    base_pls = [
+        _build_manual_placement_item(proj, "J_BUS_1", 1, 4),
+        _build_manual_placement_item(proj, "J_BUS_2", 1, 14),
+        _build_manual_placement_item(proj, "R1", 5, 4, is_locked=True),
+        _build_manual_placement_item(proj, "R2", 5, 15, is_locked=True),
+    ]
+    base_rt = route_board(proj, base_pls, strategy_profile="easy_solder", seed=42, max_rr_rounds=3)
+    assert not base_rt.unrouted_nets
+    base_cand = _make_candidate(
+        project=proj,
+        candidate_id="cand_base",
+        strategy_profile="easy_solder",
+        solve_status="success",
+        placements=base_pls,
+        routing=base_rt,
+        failure_reasons=[],
+    )
+    assert base_cand.evaluation.software_solderable is True
+
+    edge_pref_map = {ep.refdes: ep for ep in proj.constraints.edge_preferences}
+    groups = _bare_header_sibling_groups(proj)
+    init_max_edge, init_ex5, _, _, _ = _group_mst_stats(
+        groups["J_BUS"], {p.refdes: p for p in base_cand.placements}, edge_pref_map
+    )
+    assert init_max_edge >= 8 and init_ex5 >= 3
+
+    polished = _polish_placement_by_routing(
+        project=proj,
+        base_cand=base_cand,
+        strategy_profile="easy_solder",
+        seed=42,
+        hard_deadline=time.monotonic() + 8.0,
+    )
+    assert polished is not None, "Expected polish to return an improved pulled-back candidate"
+    assert polished.evaluation.software_solderable is True
+    assert not any(v.code.startswith("bare_header_") for v in polished.evaluation.violations)
+
+    pl_by_ref = {p.refdes: p for p in polished.placements}
+    max_edge, ex5, _, _, _ = _group_mst_stats(groups["J_BUS"], pl_by_ref, edge_pref_map)
+    assert max_edge <= 5, f"Expected pulled-back MST max_edge <= 5, got {max_edge}"
+    assert ex5 == 0
+
+    p1 = pl_by_ref["J_BUS_1"].pin_grid_map["1"]
+    p2 = pl_by_ref["J_BUS_2"].pin_grid_map["1"]
+    cheb = max(abs(p1.x - p2.x), abs(p1.y - p2.y))
+    assert cheb >= 3, f"Different-net bare headers Chebyshev={cheb} < 3"
+
+
+def test_fast_metrics_and_estimate_match_drc_and_ignore_stale_physical_segments() -> None:
+    """Fast metrics and fast estimator match full DRC, obey ScoringConfig changes, and ignore stale physical_segments."""
+    from perfpilot.drc import (
+        compute_fast_metrics,
+        compute_sub_scores,
+        evaluate_candidate,
+    )
+    from perfpilot.models.board import WireTerminal
+    from perfpilot.models.common import GridPoint
+    from perfpilot.models.layout import (
+        BendInfo,
+        BottomInsulatedWire,
+        PhysicalSegment,
+        ScoringConfig,
+        StrategyWeights,
+    )
+    from perfpilot.solver.engine import _fast_estimate_routing_score
+
+    proj = get_benchmark_project("T2_NE555")
+    cand = solve_project(proj)
+    assert cand.solve_status == "success"
+    assert cand.evaluation.software_solderable is True
+    assert cand.evaluation.overall_score is not None
+
+    drc_rep = evaluate_candidate(proj, cand.placements, cand.routing, strategy_profile="easy_solder")
+    fast_m = compute_fast_metrics(
+        proj.board,
+        proj.netlist,
+        proj.constraints,
+        cand.placements,
+        cand.routing,
+        routing_bridge_risk_pairs=drc_rep.metrics.routing_solder_bridge_risk_pairs,
+        package_adjacent_high_risk_pairs=drc_rep.metrics.package_adjacent_high_risk_pairs,
+    )
+    assert fast_m == drc_rep.metrics
+
+    # All sub-scores > 0 -> fast estimator matches evaluate_candidate overall_score within <= 0.05 across all strategies
+    assert drc_rep.sub_scores.solderability > 0.0
+    assert drc_rep.sub_scores.signal_layout_score > 0.0
+    assert drc_rep.sub_scores.neatness > 0.0
+    assert drc_rep.sub_scores.compactness > 0.0
+    for prof in ("easy_solder", "signal_layout_first", "compact"):
+        rep_p = evaluate_candidate(proj, cand.placements, cand.routing, strategy_profile=prof)
+        assert rep_p.overall_score is not None
+        fast_p = _fast_estimate_routing_score(
+            proj,
+            cand.placements,
+            cand.routing,
+            strategy_profile=prof,
+            bridge_risk_pairs=rep_p.metrics.routing_solder_bridge_risk_pairs,
+        )
+        assert abs(fast_p - rep_p.overall_score) <= 0.05, (
+            f"Profile {prof}: fast={fast_p}, drc={rep_p.overall_score}"
+        )
+
+    # Stale physical_segments immunity: inject fake ultra-long multi-bend segment into routing.physical_segments
+    stale_seg = PhysicalSegment(
+        segment_id="seg_stale_poison",
+        source_routing_id="poison_999",
+        net_id=proj.netlist.nets[0].net_id,
+        layer="bottom_bare",
+        start_terminal=WireTerminal(
+            routing_id="poison_999",
+            net_id=proj.netlist.nets[0].net_id,
+            termination_mode="bottom_pad_surface",
+            coord=GridPoint(x=0, y=0),
+            wire_diameter_mm=0.6,
+        ),
+        end_terminal=WireTerminal(
+            routing_id="poison_999",
+            net_id=proj.netlist.nets[0].net_id,
+            termination_mode="bottom_pad_surface",
+            coord=GridPoint(x=15, y=15),
+            wire_diameter_mm=0.6,
+        ),
+        waypoints=[
+            GridPoint(x=0, y=0),
+            GridPoint(x=15, y=0),
+            GridPoint(x=15, y=5),
+            GridPoint(x=0, y=5),
+            GridPoint(x=0, y=10),
+            GridPoint(x=15, y=10),
+            GridPoint(x=15, y=15),
+        ],
+        width_or_diameter_mm=0.6,
+        height_mm=0.6,
+        is_insulated=False,
+        bend_info=BendInfo(bend_count=5),
+    )
+    poisoned_rt = cand.routing.model_copy(
+        update={"physical_segments": [*cand.routing.physical_segments, stale_seg]}
+    )
+    fast_m_poison = compute_fast_metrics(
+        proj.board,
+        proj.netlist,
+        proj.constraints,
+        cand.placements,
+        poisoned_rt,
+        routing_bridge_risk_pairs=drc_rep.metrics.routing_solder_bridge_risk_pairs,
+        package_adjacent_high_risk_pairs=drc_rep.metrics.package_adjacent_high_risk_pairs,
+    )
+    assert fast_m_poison == fast_m
+    fast_sc_clean = _fast_estimate_routing_score(proj, cand.placements, cand.routing, "easy_solder")
+    fast_sc_poison = _fast_estimate_routing_score(proj, cand.placements, poisoned_rt, "easy_solder")
+    assert fast_sc_poison == fast_sc_clean
+
+    # ScoringConfig linkage: changing critical_solder_attachments and strategy_weights moves DRC and fast score identically
+    alt_cfg = ScoringConfig(
+        critical_solder_attachments=1,
+        strategy_weights={
+            **proj.scoring_config.strategy_weights,
+            "easy_solder": StrategyWeights(
+                solderability=0.65,
+                signal_layout_score=0.15,
+                neatness=0.10,
+                compactness=0.10,
+            ),
+        },
+    )
+    proj_alt = proj.model_copy(update={"scoring_config": alt_cfg})
+    rep_alt = evaluate_candidate(proj_alt, cand.placements, cand.routing, strategy_profile="easy_solder")
+    assert rep_alt.overall_score is not None
+    fast_alt = _fast_estimate_routing_score(
+        proj_alt,
+        cand.placements,
+        cand.routing,
+        strategy_profile="easy_solder",
+        bridge_risk_pairs=rep_alt.metrics.routing_solder_bridge_risk_pairs,
+    )
+    delta_drc = rep_alt.overall_score - drc_rep.overall_score
+    delta_fast = fast_alt - fast_sc_clean
+    assert abs(delta_drc) > 0.1
+    assert (delta_drc > 0) == (delta_fast > 0)
+    assert abs(delta_drc - delta_fast) <= 0.05
+
+    # Unclamped monotonicity when solderability hits 0.0 floor
+    high_ok_wires = [
+        BottomInsulatedWire(
+            wire_id=f"ok_hi_{i}",
+            net_id=proj.netlist.nets[0].net_id,
+            start_pad=GridPoint(x=1, y=1),
+            end_pad=GridPoint(x=3, y=1),
+            waypoints=[GridPoint(x=1, y=1), GridPoint(x=3, y=1)],
+            length_mm=5.08,
+        )
+        for i in range(18)
+    ]
+    rt_floor = cand.routing.model_copy(update={"bottom_insulated_wires": high_ok_wires})
+    rt_floor_plus = cand.routing.model_copy(
+        update={
+            "bottom_insulated_wires": [
+                *high_ok_wires,
+                BottomInsulatedWire(
+                    wire_id="ok_hi_extra",
+                    net_id=proj.netlist.nets[0].net_id,
+                    start_pad=GridPoint(x=1, y=1),
+                    end_pad=GridPoint(x=3, y=1),
+                    waypoints=[GridPoint(x=1, y=1), GridPoint(x=3, y=1)],
+                    length_mm=5.08,
+                ),
+            ]
+        }
+    )
+    m_fl = compute_fast_metrics(proj.board, proj.netlist, proj.constraints, cand.placements, rt_floor, 6)
+    assert compute_sub_scores(m_fl, proj.scoring_config).solderability == 0.0
+    est_fl = _fast_estimate_routing_score(proj, cand.placements, rt_floor, "easy_solder", bridge_risk_pairs=6)
+    est_fl_ok = _fast_estimate_routing_score(proj, cand.placements, rt_floor_plus, "easy_solder", bridge_risk_pairs=6)
+    est_fl_br = _fast_estimate_routing_score(proj, cand.placements, rt_floor, "easy_solder", bridge_risk_pairs=7)
+    assert est_fl_ok < est_fl
+    assert est_fl_br < est_fl
+
+
 
 
 

@@ -309,6 +309,10 @@ class ScoreMetrics(PerfModel):
     board_area_utilization: float = Field(default=0.0, ge=0.0, le=1.0)
     active_connection_count: int = Field(default=1, ge=1)
     component_packing_efficiency: float = Field(default=0.5, ge=0.0, le=1.0)
+    multi_bend_top_jumper_count: int = Field(default=0, ge=0)
+    bare_trace_bend_count: int = Field(default=0, ge=0)
+    bare_trace_micro_bend_count: int = Field(default=0, ge=0)
+    placement_bbox_area_grids: int = Field(default=0, ge=0)
 
 
 class SubScores(PerfModel):

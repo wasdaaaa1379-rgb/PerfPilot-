@@ -1,4 +1,8 @@
-"""Section 6.1: Five core NUEDC benchmark circuits (T1 ~ T5) as ProjectDocument fixtures."""
+"""Section 6.1: NUEDC benchmark circuits as ProjectDocument fixtures.
+
+Solvable benchmarks: T1, T2, T2_NE555, T3, T4.
+Adversarial negative benchmarks: T5 (locked_conflict), T6 (board_overflow / no-2.5D under-socket guard).
+"""
 
 from __future__ import annotations
 
@@ -494,7 +498,7 @@ def build_t4_mixed_signal_board(
 
 
 def build_t5_conflict_adversarial() -> ProjectDocument:
-    """T5: Adversarial locked-conflict / board-overflow case on tiny 2x8cm board."""
+    """T5: Adversarial negative benchmark (locked_conflict) on tiny 2x8cm board."""
     board = get_board_preset("perf_2x8cm")
     netlist = apply_confirm_verified(
         CanonicalNetlist(
@@ -534,7 +538,11 @@ def build_t5_conflict_adversarial() -> ProjectDocument:
 
 
 def build_t6_socketed_underpack_board() -> ProjectDocument:
-    """T6: Compact 5x7cm STM32 socketed module + under-socket passives + 4-pin tact key + OLED."""
+    """T6: Adversarial negative benchmark (board_overflow / no-2.5D under-socket guard) on 5x7cm board.
+
+    Retains the legacy CraftPreferences(allow_low_components_under_socketed_modules=True) flag to verify
+    that the solver refuses illegal 2.5D under-socket packing and fails cleanly with board_overflow.
+    """
     board = get_board_preset("perf_5x7cm")
     used_stm32 = {"2", "10", "17", "18", "19", "20", "25", "26", "34", "35", "38", "39", "40"}
     nc_stm32 = [str(i) for i in range(1, 41) if str(i) not in used_stm32]
@@ -589,7 +597,7 @@ def build_t6_socketed_underpack_board() -> ProjectDocument:
     return ProjectDocument(
         schema_version=SCHEMA_VERSION,
         project_id="bench-t6",
-        name="T6 Compact Socketed STM32 + Under-Socket Passives",
+        name="T6 Adversarial Board Overflow (No-2.5D Under-Socket Guard)",
         created_at=_NOW,
         updated_at=_NOW,
         board=board,
@@ -608,6 +616,16 @@ BENCHMARK_BUILDERS = {
     "T4": build_t4_mixed_signal_board,
     "T5": build_t5_conflict_adversarial,
     "T6": build_t6_socketed_underpack_board,
+}
+
+BENCHMARK_ROLES: dict[str, Literal["solvable", "adversarial_negative"]] = {
+    "T1": "solvable",
+    "T2": "solvable",
+    "T2_NE555": "solvable",
+    "T3": "solvable",
+    "T4": "solvable",
+    "T5": "adversarial_negative",
+    "T6": "adversarial_negative",
 }
 
 

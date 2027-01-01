@@ -12,6 +12,7 @@ from perfpilot.drc.checks import (
 )
 from perfpilot.drc.grid_state import project_board_state
 from perfpilot.drc.scoring import (
+    compute_craft_tiebreak_score,
     compute_metrics,
     compute_overall_score,
     compute_sub_scores,
@@ -118,7 +119,7 @@ def evaluate_candidate(
         routing_bridge_risks,
         pkg_high_risks,
     )
-    sub_scores = compute_sub_scores(metrics)
+    sub_scores = compute_sub_scores(metrics, project.scoring_config)
     overall_score = (
         compute_overall_score(sub_scores, strategy_profile, project.scoring_config)
         if rank_tier == "valid"
@@ -142,10 +143,21 @@ def evaluate_candidate(
 
 def rank_candidates(candidates: Sequence[LayoutCandidate]) -> list[LayoutCandidate]:
     """Rank valid candidates strictly ahead of invalid ones, then by descending overall_score."""
-    return sorted(
-        candidates,
-        key=lambda c: (
-            0 if c.evaluation.rank_tier == "valid" else 1,
-            -(c.evaluation.overall_score if c.evaluation.overall_score is not None else -1.0),
-        ),
-    )
+
+    def _rank_key(c: LayoutCandidate) -> tuple[int, float, int, int, float]:
+        ev = c.evaluation
+        score = ev.overall_score if ev.overall_score is not None else -1.0
+        tiebreak = (
+            compute_craft_tiebreak_score(ev.metrics, score, small_board=False)
+            if ev.metrics is not None
+            else score
+        )
+        return (
+            0 if ev.rank_tier == "valid" else 1,
+            -score,
+            0 if ev.solderability_status == "pass_clean" else 1,
+            ev.metrics.routing_solder_bridge_risk_pairs if ev.metrics is not None else 999,
+            -tiebreak,
+        )
+
+    return sorted(candidates, key=_rank_key)

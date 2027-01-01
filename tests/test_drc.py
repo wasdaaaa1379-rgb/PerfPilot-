@@ -2307,3 +2307,230 @@ def test_test_point_pad_occupied_hole_and_body_conflict_and_router_allocation() 
     assert not any(v.code.startswith("test_point_") or v.code == "hole_overload" for v in t1_solved.evaluation.violations)
 
 
+def test_score_metrics_backward_compat_and_craft_metric_sensitivity() -> None:
+    """Legacy ScoreMetrics JSON without the 4 new fields loads with 0 defaults; craft metrics strictly affect overall_score."""
+    from perfpilot.drc import (
+        compute_bare_trace_bend_stats,
+        compute_craft_tiebreak_score,
+        compute_placement_bbox_grids,
+        count_multi_bend_top_jumpers,
+    )
+
+    legacy_dict = {
+        "top_jumper_count": 1,
+        "bottom_ok_wire_count": 0,
+        "total_wire_length_grids": 12.0,
+        "total_bends": 3,
+        "bent_lead_saved_count": 0,
+        "max_decoupling_dist_grids": 1.0,
+        "sensitive_net_length_grids": 0.0,
+        "edge_connector_ratio": 1.0,
+        "routing_solder_bridge_risk_pairs": 0,
+        "package_adjacent_high_risk_pairs": 0,
+        "max_solder_joint_attachments": 2,
+        "board_area_utilization": 0.25,
+        "active_connection_count": 5,
+        "component_packing_efficiency": 0.5,
+    }
+    loaded = ScoreMetrics.model_validate(legacy_dict)
+    assert loaded.multi_bend_top_jumper_count == 0
+    assert loaded.bare_trace_bend_count == 0
+    assert loaded.bare_trace_micro_bend_count == 0
+    assert loaded.placement_bbox_area_grids == 0
+    assert compute_craft_tiebreak_score(loaded, 88.5, small_board=False) == 88.5
+
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    bw, bh = compute_placement_bbox_grids(pls)
+    base_rep = evaluate_candidate(proj, pls, routing)
+    assert base_rep.software_solderable is True
+    assert base_rep.overall_score is not None
+    assert base_rep.metrics.placement_bbox_area_grids == bw * bh > 0
+    assert base_rep.metrics.multi_bend_top_jumper_count == 0
+
+    # 1. Adding a 1-grid stair micro-bend to a bottom bare trace strictly increases bare_trace_micro_bend_count and lowers overall_score
+    tr_gnd_straight = BottomBareTrace(
+        trace_id="tr_gnd",
+        net_id="GND",
+        start_pad=GridPoint(x=0, y=3),
+        end_pad=GridPoint(x=9, y=5),
+        path_points=[
+            GridPoint(x=0, y=3),
+            GridPoint(x=2, y=3),
+            GridPoint(x=2, y=5),
+            GridPoint(x=1, y=5),
+            GridPoint(x=1, y=12),
+            GridPoint(x=9, y=12),
+            GridPoint(x=9, y=8),
+            GridPoint(x=9, y=5),
+        ],
+        routing_method="tinned_copper_wire",
+        trace_width_mm=0.6,
+        wire_diameter_mm=0.6,
+    )
+    tr_gnd_micro = BottomBareTrace(
+        trace_id="tr_gnd",
+        net_id="GND",
+        start_pad=GridPoint(x=0, y=3),
+        end_pad=GridPoint(x=9, y=5),
+        path_points=[
+            GridPoint(x=0, y=3),
+            GridPoint(x=2, y=3),
+            GridPoint(x=2, y=5),
+            GridPoint(x=1, y=5),
+            GridPoint(x=1, y=11),
+            GridPoint(x=4, y=11),
+            GridPoint(x=4, y=12),
+            GridPoint(x=9, y=12),
+            GridPoint(x=9, y=8),
+            GridPoint(x=9, y=5),
+        ],
+        routing_method="tinned_copper_wire",
+        trace_width_mm=0.6,
+        wire_diameter_mm=0.6,
+    )
+    rt_straight = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                tr_gnd_straight if tr.trace_id == "tr_gnd" else tr
+                for tr in routing.bottom_bare_traces
+            ]
+        }
+    )
+    rt_micro = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                tr_gnd_micro if tr.trace_id == "tr_gnd" else tr
+                for tr in routing.bottom_bare_traces
+            ]
+        }
+    )
+    rep_straight = evaluate_candidate(proj, pls, rt_straight)
+    rep_micro = evaluate_candidate(proj, pls, rt_micro)
+    assert rep_straight.software_solderable is True and rep_micro.software_solderable is True
+    assert rep_straight.overall_score is not None and rep_micro.overall_score is not None
+    assert compute_bare_trace_bend_stats(rt_micro)[0] == rep_micro.metrics.bare_trace_micro_bend_count
+    assert rep_micro.metrics.bare_trace_micro_bend_count > rep_straight.metrics.bare_trace_micro_bend_count
+    assert rep_micro.overall_score < rep_straight.overall_score
+
+    # 2. Replacing a straight top jumper with a 2-bend top jumper strictly increases multi_bend_top_jumper_count and lowers overall_score
+    jp_straight = TopInsulatedJumper(
+        jumper_id="jp_gnd_test",
+        net_id="GND",
+        start_hole=GridPoint(x=2, y=10),
+        end_hole=GridPoint(x=7, y=10),
+        waypoints=[GridPoint(x=2, y=10), GridPoint(x=7, y=10)],
+        length_mm=5 * 2.54,
+    )
+    jp_multi = TopInsulatedJumper(
+        jumper_id="jp_gnd_test",
+        net_id="GND",
+        start_hole=GridPoint(x=2, y=10),
+        end_hole=GridPoint(x=7, y=10),
+        waypoints=[
+            GridPoint(x=2, y=10),
+            GridPoint(x=2, y=12),
+            GridPoint(x=7, y=12),
+            GridPoint(x=7, y=10),
+        ],
+        length_mm=9 * 2.54,
+    )
+    rt_jp_straight = routing.model_copy(update={"top_insulated_jumpers": [jp_straight]})
+    rt_jp_multi = routing.model_copy(update={"top_insulated_jumpers": [jp_multi]})
+    rep_jp_straight = evaluate_candidate(proj, pls, rt_jp_straight)
+    rep_jp_multi = evaluate_candidate(proj, pls, rt_jp_multi)
+    assert rep_jp_straight.software_solderable is True and rep_jp_multi.software_solderable is True
+    assert rep_jp_straight.overall_score is not None and rep_jp_multi.overall_score is not None
+    assert count_multi_bend_top_jumpers(rt_jp_straight) == 0
+    assert count_multi_bend_top_jumpers(rt_jp_multi) == 1
+    assert rep_jp_straight.metrics.multi_bend_top_jumper_count == 0
+    assert rep_jp_multi.metrics.multi_bend_top_jumper_count == 1
+    assert rep_jp_multi.overall_score < rep_jp_straight.overall_score
+
+
+def test_scoring_config_linkage_and_unclamped_monotonicity() -> None:
+    """ScoringConfig changes drive DRC sub-scores; unclamped overall score remains strictly monotonic below the 0-floor."""
+    from perfpilot.drc import (
+        compute_sub_scores,
+        compute_unclamped_overall_score,
+    )
+    from perfpilot.models.layout import ScoringConfig, StrategyWeights
+
+    # 1. High-risk candidate hitting solderability == 0.0 floor
+    cfg = ScoringConfig()
+    m_base = ScoreMetrics(
+        bottom_ok_wire_count=20,
+        top_jumper_count=10,
+        total_wire_length_grids=120.0,
+        total_bends=30,
+        routing_solder_bridge_risk_pairs=8,
+        max_solder_joint_attachments=4,
+        active_connection_count=20,
+    )
+    m_more_ok = m_base.model_copy(update={"bottom_ok_wire_count": 21})
+    m_more_br = m_base.model_copy(update={"routing_solder_bridge_risk_pairs": 9})
+
+    sub_base = compute_sub_scores(m_base, cfg)
+    sub_more_ok = compute_sub_scores(m_more_ok, cfg)
+    sub_more_br = compute_sub_scores(m_more_br, cfg)
+    assert sub_base.solderability == 0.0
+    assert sub_more_ok.solderability == 0.0
+    assert sub_more_br.solderability == 0.0
+
+    unclamped_base = compute_unclamped_overall_score(m_base, "easy_solder", cfg)
+    unclamped_more_ok = compute_unclamped_overall_score(m_more_ok, "easy_solder", cfg)
+    unclamped_more_br = compute_unclamped_overall_score(m_more_br, "easy_solder", cfg)
+    assert unclamped_more_ok < unclamped_base
+    assert unclamped_more_br < unclamped_base
+
+    # 2. Modifying critical_solder_attachments and strategy_weights changes evaluate_candidate and unclamped score identically
+    proj, pls, routing = _clean_t1_placements_and_routing()
+    # Add a valid GND bare trace sharing pad (9, 8) (D1.2 already has Lead + tr_gnd = 2 attachments -> 3 attachments total)
+    rt_3att = routing.model_copy(
+        update={
+            "bottom_bare_traces": [
+                *routing.bottom_bare_traces,
+                BottomBareTrace(
+                    trace_id="tr_gnd_branch",
+                    net_id="GND",
+                    start_pad=GridPoint(x=9, y=8),
+                    end_pad=GridPoint(x=11, y=8),
+                    path_points=[GridPoint(x=9, y=8), GridPoint(x=11, y=8)],
+                    routing_method="tinned_copper_wire",
+                    trace_width_mm=0.6,
+                    wire_diameter_mm=0.6,
+                ),
+            ]
+        }
+    )
+    rep_default = evaluate_candidate(proj, pls, rt_3att, strategy_profile="easy_solder")
+    assert rep_default.software_solderable is True
+    assert rep_default.metrics.max_solder_joint_attachments >= 3
+    assert rep_default.overall_score is not None
+
+    strict_cfg = ScoringConfig(
+        critical_solder_attachments=2,
+        strategy_weights={
+            **proj.scoring_config.strategy_weights,
+            "easy_solder": StrategyWeights(
+                solderability=0.70,
+                signal_layout_score=0.10,
+                neatness=0.10,
+                compactness=0.10,
+            ),
+        },
+    )
+    proj_strict = proj.model_copy(update={"scoring_config": strict_cfg})
+    rep_strict = evaluate_candidate(proj_strict, pls, rt_3att, strategy_profile="easy_solder")
+    assert rep_strict.software_solderable is True
+    assert rep_strict.overall_score is not None
+
+    unclamped_def = compute_unclamped_overall_score(rep_default.metrics, "easy_solder", proj.scoring_config)
+    unclamped_str = compute_unclamped_overall_score(rep_strict.metrics, "easy_solder", strict_cfg)
+    delta_drc = rep_strict.overall_score - rep_default.overall_score
+    delta_unclamped = unclamped_str - unclamped_def
+    assert delta_drc != 0.0
+    assert (delta_drc > 0) == (delta_unclamped > 0)
+    assert abs(delta_drc - delta_unclamped) <= 0.05
+
+
+

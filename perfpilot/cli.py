@@ -135,7 +135,10 @@ def import_netlist_cmd(
 
 @app.command("benchmark")
 def benchmark_cmd(
-    bench_name: str = typer.Argument(..., help="基准电路名称: T1|T2|T2_NE555|T3|T4|T5|T6"),
+    bench_name: str = typer.Argument(
+        ...,
+        help="基准电路名称: T1|T2|T2_NE555|T3|T4（可解基准）| T5（锁件冲突负例）| T6（超板/禁 2.5D 叠放负例）",
+    ),
     out: Path = typer.Option(..., "--out", "-o", help="输出 .perfproj.json 路径"),
     net_tie_mode: str = typer.Option(
         "single_pad_bridge",
@@ -143,7 +146,7 @@ def benchmark_cmd(
         help="T4 NetTie 模式: single_pad_bridge|zero_ohm_resistor",
     ),
 ) -> None:
-    """生成 T1~T6 电赛基准工程文件。"""
+    """生成电赛基准工程文件（T1~T4 可解基准；T5 锁件冲突负例；T6 超板/禁 2.5D 叠放负例）。"""
     key = bench_name.upper()
     if key == "T4":
         doc = build_t4_mixed_signal_board(net_tie_mode=net_tie_mode)  # type: ignore[arg-type]
