@@ -20,6 +20,7 @@
       <span id="badge-gate" class="badge badge-neutral">门禁状态: 未加载</span>
       <span id="badge-drc" class="badge badge-neutral">实时 DRC: 无方案</span>
       <span id="badge-proto" class="badge badge-neutral">样机实焊: 未验证 (false)</span>
+      <span id="badge-dirty" class="badge badge-warning hidden">存在未保存修改</span>
     </div>
     <div class="topbar-right">
       <button id="btn-quick-save" class="btn btn-secondary" type="button" disabled>保存工程</button>
@@ -375,11 +376,11 @@
         </div>
       </section>
 
-      <!-- 4. 2D SVG / 3D 预览与 DRC 风险定位 -->
+      <!-- 4. 2D SVG / 3D 预览与交互式编辑 -->
       <section id="tab-preview" class="tab-panel">
         <div class="panel-header">
-          <h1>4. 2D 纸模 SVG / 离线 3D 视图与 DRC 风险定位</h1>
-          <p class="panel-desc">支持正面 1:1 装配图、翻书镜像背面图与离线 Three.js 3D 预览；点击右侧任意 DRC 告警或位号可在 2D 纸模上高亮定位孔位。</p>
+          <h1>4. 2D 纸模 SVG / 交互编辑画布 / 离线 3D 视图与 DRC 风险定位</h1>
+          <p class="panel-desc">支持只读 1:1 正/背面查图、离线 Three.js 3D 预览，以及正面交互式拖拽、旋转、变体/换脚、锁定、实时飞线与局部重布；点击右侧任意 DRC 告警或器件可高亮定位孔位。</p>
         </div>
 
         <div id="preview-empty" class="empty-state">请先导入工程并求解（或打开含候选方案的工程）。</div>
@@ -401,11 +402,69 @@
               </div>
             </div>
 
+            <div class="edit-toolbar">
+              <div class="edit-toolbar-group">
+                <button id="btn-toggle-edit-mode" class="btn btn-small btn-secondary" type="button" aria-pressed="false">只读查图模式（点击开启编辑）</button>
+                <div class="segmented edit-tool-segmented" role="group" aria-label="交互编辑工具">
+                  <button id="btn-tool-component" class="seg-btn active" type="button" disabled>器件拖拽</button>
+                  <button id="btn-tool-delete-route" class="seg-btn" type="button" disabled>点选删线</button>
+                  <button id="btn-tool-draw-route" class="seg-btn" type="button" disabled>手工画线</button>
+                </div>
+                <label class="inline-check-toggle" title="在正面/背面 SVG 上显示未连通网络飞线">
+                  <input id="chk-show-ratsnest" type="checkbox" checked>
+                  <span>显示实时飞线</span>
+                </label>
+                <span id="ratsnest-count-badge" class="tag tag-ok">飞线: 0</span>
+              </div>
+              <div class="edit-toolbar-group">
+                <button id="btn-reroute-unrouted" class="btn btn-small btn-primary" type="button">局部重布未连通网</button>
+                <button id="btn-reroute-full-keep" class="btn btn-small btn-secondary" type="button">全板重布(保位)</button>
+                <button id="btn-edit-undo" class="btn btn-small btn-secondary" type="button" disabled title="快捷键 Ctrl+Z">撤销 (0)</button>
+                <button id="btn-edit-redo" class="btn btn-small btn-secondary" type="button" disabled title="快捷键 Ctrl+Y / Ctrl+Shift+Z">重做 (0)</button>
+                <button id="btn-restore-source-cand" class="btn btn-small btn-secondary" type="button" disabled>恢复原自动候选</button>
+              </div>
+            </div>
+
+            <div id="edit-mode-banner" class="edit-mode-banner hidden" role="status" aria-live="polite">
+              <div class="edit-mode-banner-main">
+                <span class="edit-mode-pill">编辑态</span>
+                <span id="edit-mode-banner-text">交互编辑画布（拖动预览，松手后由后端运行完整四层 DRC；严禁将编辑画布直接替代 1:1 正式打印，正式资料请通过导出门禁生成）</span>
+                <button id="btn-switch-front-from-back" class="btn btn-small btn-secondary hidden" type="button">一键切回正面视图</button>
+              </div>
+            </div>
+
             <div id="diagnostic-banner" class="alert-card alert-warning hidden"></div>
-            <div id="highlight-info-bar" class="highlight-bar hidden"></div>
 
             <div id="svg-viewport" class="svg-viewport">
               <div id="svg-canvas-holder" class="svg-canvas-holder"></div>
+            </div>
+
+            <div class="preview-canvas-status">
+              <div id="route-draw-controls" class="route-draw-controls hidden" role="region" aria-label="手工画线控制条">
+                <div class="route-draw-row">
+                  <label class="route-draw-field">
+                    <span>网络</span>
+                    <select id="sel-route-net"></select>
+                  </label>
+                  <label class="route-draw-field">
+                    <span>走线类型</span>
+                    <select id="sel-route-type">
+                      <option value="bottom_bare:tinned_copper_wire">背面裸线（镀锡铜丝）</option>
+                      <option value="bottom_bare:solder_bridge">背面 1 格拖锡桥</option>
+                      <option value="top_insulated">正面 24AWG 跳线</option>
+                      <option value="bottom_insulated">背面 30AWG OK 线</option>
+                    </select>
+                  </label>
+                  <div class="route-draw-actions">
+                    <button id="btn-route-commit" class="btn btn-small btn-primary" type="button" disabled>提交走线</button>
+                    <button id="btn-route-pop-point" class="btn btn-small btn-secondary" type="button" disabled>撤销拐点</button>
+                    <button id="btn-route-cancel" class="btn btn-small btn-secondary" type="button">取消画线</button>
+                  </div>
+                </div>
+                <div id="route-draw-points-summary" class="route-draw-summary">在画布上依次点击洞洞板孔位绘制走线（至少 2 个孔位）。</div>
+              </div>
+              <div id="edit-drag-feedback" class="edit-drag-feedback hidden" role="status" aria-live="polite"></div>
+              <div id="highlight-info-bar" class="highlight-bar hidden"></div>
             </div>
 
             <div id="viewer-3d-wrap" class="viewer-3d-wrap hidden">
@@ -415,6 +474,70 @@
           </div>
 
           <aside class="preview-side form-stack">
+            <div id="selected-component-inspector" class="card inspector-card">
+              <div class="card-title-row">
+                <h2>选中器件检查器</h2>
+                <span id="insp-lock-badge" class="tag hidden">未锁定</span>
+              </div>
+              <div id="inspector-empty" class="muted-box">在 2D 画布或下方「器件快速定位」中点击任意器件，即可查看位姿、连接网络并进行旋转、微调、变体/换脚与锁定操作。</div>
+              <div id="inspector-content" class="form-stack hidden">
+                <div class="inspector-meta-grid">
+                  <div class="inspector-meta-cell">
+                    <span class="inspector-label">位号 / 值</span>
+                    <strong id="insp-refdes">-</strong>
+                    <span id="insp-value" class="muted-text"></span>
+                  </div>
+                  <div class="inspector-meta-cell">
+                    <span class="inspector-label">坐标 / 纸模孔位</span>
+                    <span id="insp-origin" class="tag-mono">-</span>
+                  </div>
+                  <div class="inspector-meta-cell">
+                    <span class="inspector-label">当前旋转</span>
+                    <span id="insp-rotation" class="tag-mono">0°</span>
+                  </div>
+                </div>
+
+                <div class="inspector-section">
+                  <div class="inspector-label">连接网络</div>
+                  <div id="insp-nets" class="pin-chip-list"></div>
+                </div>
+
+                <div id="insp-locked-hint" class="alert-card alert-warning hidden">已锁定，请先解锁再编辑</div>
+
+                <div class="inspector-controls">
+                  <div class="inspector-control-row">
+                    <button id="btn-comp-rotate" class="btn btn-small btn-secondary" type="button" title="编辑态快捷键 R">顺时针旋转 90° (R)</button>
+                    <button id="btn-comp-toggle-lock" class="btn btn-small btn-secondary" type="button">锁定器件</button>
+                  </div>
+                  <div class="muted-text inspector-lock-note">锁定固定位置、旋转、变体与当前 pin_swap_map</div>
+
+                  <div class="inspector-nudge-wrap">
+                    <span class="inspector-label">1 格微调</span>
+                    <div class="nudge-pad">
+                      <button id="btn-comp-move-up" class="btn btn-small btn-secondary" type="button" title="上移 1 格 (y-1)">↑ 上</button>
+                      <div class="nudge-mid-row">
+                        <button id="btn-comp-move-left" class="btn btn-small btn-secondary" type="button" title="左移 1 格 (x-1)">← 左</button>
+                        <button id="btn-comp-move-right" class="btn btn-small btn-secondary" type="button" title="右移 1 格 (x+1)">右 →</button>
+                      </div>
+                      <button id="btn-comp-move-down" class="btn btn-small btn-secondary" type="button" title="下移 1 格 (y+1)">↓ 下</button>
+                    </div>
+                  </div>
+
+                  <label class="field">
+                    <span>安装变体 (MountingVariant)</span>
+                    <select id="sel-comp-variant"></select>
+                  </label>
+
+                  <label class="field">
+                    <span>合法换脚映射 (pin_swap_map)</span>
+                    <select id="sel-comp-pin-swap"></select>
+                  </label>
+                </div>
+
+                <div id="insp-drc-notes" class="inspector-drc-notes hidden"></div>
+              </div>
+            </div>
+
             <div class="card">
               <h2>实时 DRC 风险与定位</h2>
               <div id="drc-summary-strip" class="drc-summary-strip"></div>
@@ -487,6 +610,7 @@
     </main>
   </div>
 
+  <script src="/assets/editor.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

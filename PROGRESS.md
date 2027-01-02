@@ -1,13 +1,13 @@
 # PerfPilot 开发进度
 
-> 状态记录日期为 2027-01-02。本轮在阶段 9.1（`CMD-047` + `CMD-048`）之后，已完成**阶段 10A（`CMD-050` + `CMD-051`）：本地可视化 Web 工作台第一版**（入口 `uv run python -m perfpilot web`，零新增第三方依赖，后端仅用 Python 标准库 `ThreadingHTTPServer` 与现有 `perfpilot` 模块，前端零外链原生 HTML/CSS/JS，全量静动态资源 0 个 `http://`/`https://` 外链）。工作台覆盖 8 项主链路能力：网表导入（KiCad `.net` / JSON / 双 CSV，不自动确认）、`projects/` 工作区工程浏览/打开/原子保存、器件/脚序/极性/网络逐项人工核对与显式模型封装替换（严格复用现有检查逻辑，绝不提供一键批量确认，结构性硬错误不可跳过）、洞洞板预设与策略求解（固定 `confirm_verified=False`）、正面/镜像背面 1:1 SVG 预览与离线 3D 视图、实时 DRC 风险高亮定位（含阻断工程只读诊断 SVG 定位）及 BOM/5 份正式制造资料硬门禁导出；暂缓拖拽编辑、局部手工布线、交互式分步焊台与现有核心模块大规模重构。当前测试集共 154 项（新增 11 项 `tests/test_web_workbench.py` 端到端 HTTP 回归测试），本轮在最新代码上实跑 `node --check perfpilot/web/assets/app.js`、定向测试（18 项）与默认全量回归（`151 passed, 0 failed, 3 deselected`，`343.39s`）均以退出码 0 通过；因未改动求解器/DRC/模型，`-m generalization`（1 项）与 `-m slow`（2 项）沿用 `ed7f522`（`CMD-048`）同日实测通过记录未重跑。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
+> 状态记录日期为 2027-01-02。本轮在阶段 10A（`CMD-050` + `CMD-051`）之后，已完成**阶段 10B（`10B-1`~`10B-4`，`CMD-053`~`CMD-057`）：半自动交互式布局与布线工作台**（延续 `uv run python -m perfpilot web` 入口、零新增第三方依赖与全量静态资源 0 个 `http://`/`https://` 外链）。阶段 10B 在阶段 10A 基础上补齐 4 个子阶段能力：`10B-1` `LockedPlacement.pin_swap_map` 闭环、4 类走线失效与实时 Prim 飞线、Copy-on-Edit 单点器件编辑/锁定及内存双栈 Undo/Redo；`10B-2` 增量局部重布（`unrouted_only` / `affected_nets` / `full_keep_placements`）与双检 `edit_epoch` `409` 代际防覆盖；`10B-3` 零外链原生 2D SVG 画布交互（正面拖拽与轻量碰撞预检、旋转/微调/变体/换脚/锁定检查器、实时飞线叠层与键盘快捷键）；`10B-4` 手工 4 类走线微调（`/api/edit/route/add` 与 `/api/edit/route/delete`，支持点选删除裸线/弯脚桥/正面跳线/背面 OK 线及按孔位镜像吸附手工绘制裸线/1 格拖锡/正面跳线/背面 OK 线，实时触发 `bare_non_orthogonal`、`jumper_flush_conflict` 等四层 DRC 与 3D/导出 `422` 硬门禁）。当前测试集共 181 项（较阶段 10A 新增 27 项阶段 10B 测试），本轮在最新代码上实跑 `node --check`（`app.js`、`editor.js`）、定向测试（38 项，`56.75s`）与默认全量回归（`178 passed, 0 failed, 3 deselected`，`401.88s`）均以退出码 0 通过；因默认整板布局/布线搜索路径零改动，`-m generalization`（1 项）与 `-m slow`（2 项）沿用 `ed7f522`（`CMD-048`）同日实测通过记录未重跑。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
 
 ## 三维度状态总览（实现 / 软件验证 / 实物验证）
 
 | 维度 | 当前状态 | 证据与边界说明 |
 | --- | --- | --- |
-| **实现** | 本地 CLI 原型核心链路与**阶段 10A 本地可视化 Web 工作台第一版**（`uv run python -m perfpilot web`，零新增第三方依赖、零外链原生 HTML/CSS/JS）、首块实焊前可信度修复、全局裸排针防短路规则与同源软成对约束、通用 `solder_access_zones` 烙铁可达区本体遮挡感知、阶段 9/9.1 KiCad 复杂符号/多单元器件导入增强与结构性错误硬门禁、常用直插器件库扩充、`ic_74hc00` 门内+整门换脚组合、`T1..T4` 可解与 `T5/T6` 负面基准矩阵、15 块固定回归评测集及统一评分单一真相源已实现 | 覆盖 CLI 与本地 Web 工作台（`perfpilot/web/`：`WorkbenchService` + `ThreadingHTTPServer` + 零外链静态工作台，提供网表导入、工程打开/原子保存、逐项人工核对与显式器件替换、板型/策略求解、2D 正/背面 1:1 SVG 与离线 3D 预览、DRC 孔位高亮定位与 5 份正式资料硬门禁导出；不自动批量确认；暂缓拖拽编辑、局部手工布线、交互焊台与核心模块大规模重构）、网表导入与人工核对门禁（含 CLI `--nets-csv`、`--external-supply-net`、KiCad `(libsource ...)` 符号识别、类型/型号/封装独立解析与交叉校验、结构性硬错误全链路不可跳过、有源 IC 单脚悬空电源网显式外部供电确认、二端按键跨触点组映射、多单元 IC 合并与混合型号冲突拦截、2/3 脚极性器件 `(pinfunction ...)` 映射、BOM 原型号/替代模型/SMD 转接标注、混网裸排针按网自动拆分与 `--mated-plug` 豁免）、常用直插器件与封装库、SA 布局与 PathFinder 布线（含 `ic_74hc00` 64 组合换脚、异网裸排针 >= 7.62mm 隔孔、同源软成对与 `solder_access_zones` 本体遮挡感知）、四层 DRC 与统一评分体系、15 块电路固定回归评测集、离线 3D 视图 `board_3d.html` 及 MIT `LICENSE` |
-| **软件验证** | 全量默认回归（151 项）+ Web 工作台/CLI 定向测试（18 项）+ `app.js` 语法检查本轮均以退出码 0 通过；`-m generalization`（1 项）与 `-m slow`（2 项）沿用 `ed7f522`（`CMD-048`）同日实测通过记录 | 2027-01-02 阶段 10A（`CMD-050` + `CMD-051`）实测：JS 语法检查 `node --check perfpilot/web/assets/app.js` 退出码 `0`；定向测试 `tests/test_web_workbench.py` + `tests/test_cli.py` `18 passed, 0 failed`（`16.86s`）；默认全量回归 `uv run pytest -v --tb=short` `151 passed, 0 failed, 3 deselected`（`343.39s`，总测试集 154 项，较阶段 9.1 新增 11 项 Web 工作台端到端 HTTP 测试）。因阶段 10A 未改动求解器/DRC/模型，`-m generalization`（`1 passed`，`187.46s`，`15/15` 软件可焊、`13/15 pass_clean`）与 `-m slow`（`2 passed`，`143.76s`，30×40 `partial / unrouted=6`，50 组固定种子随机 `98.0% (49/50)`）沿用 `ed7f522`（`CMD-048`）同日实测通过记录未重跑 |
+| **实现** | 本地 CLI 原型核心链路、**阶段 10A 本地可视化 Web 工作台**与**阶段 10B 半自动交互式布局与布线工作台**（`10B-1`~`10B-4`，零新增第三方依赖、零外链原生 HTML/CSS/JS）、首块实焊前可信度修复、全局裸排针防短路规则与同源软成对约束、通用 `solder_access_zones` 烙铁可达区本体遮挡感知、阶段 9/9.1 KiCad 复杂符号/多单元器件导入增强与结构性错误硬门禁、常用直插器件库扩充、`ic_74hc00` 门内+整门换脚组合、`T1..T4` 可解与 `T5/T6` 负面基准矩阵、15 块固定回归评测集及统一评分单一真相源已实现 | 覆盖 CLI 与本地 Web 工作台（`perfpilot/web/` + `perfpilot/solver/interactive_edit.py` + `perfpilot/solver/route_invalidation.py`：`WorkbenchService` + `ThreadingHTTPServer` + 零外链静态工作台 `editor.js`/`app.js`，提供网表导入、工程打开/原子保存与 `.snapshots/` 备份、逐项人工核对与显式器件替换、板型/策略求解、2D 正/背面 1:1 SVG 与离线 3D 预览、DRC 孔位高亮定位、5 份正式资料硬门禁导出，以及阶段 10B 半自动交互能力：`LockedPlacement.pin_swap_map` 闭环、4 类走线失效与实时 Prim 飞线、增量局部重布与 `409` 代际防覆盖、Copy-on-Edit 与原自动候选无损保留、正面 2D 拖拽/旋转/1 格微调/变体/换脚/锁定/Undo-Redo 与手工 4 类走线增删微调；交互式分步焊台与既有核心模块大规模重构仍暂缓）、网表导入与人工核对门禁、常用直插器件与封装库、SA 布局与 PathFinder 布线、四层 DRC 与统一评分体系、15 块电路固定回归评测集、离线 3D 视图 `board_3d.html` 及 MIT `LICENSE` |
+| **软件验证** | 全量默认回归（178 项）+ 阶段 10B/Web 定向测试（38 项）+ `app.js`/`editor.js` 语法检查本轮均以退出码 0 通过；`-m generalization`（1 项）与 `-m slow`（2 项）沿用 `ed7f522`（`CMD-048`）同日实测通过记录 | 2027-01-02 阶段 10B-4（`CMD-057`）实测：JS 语法检查 `node --check perfpilot/web/assets/app.js` 与 `editor.js` 退出码均为 `0`；定向测试（6 份测试文件：`test_manual_routing_edit.py`、`test_web_interactive_api.py`、`test_web_workbench.py`、`test_incremental_reroute.py`、`test_interactive_edit_backend.py`、`test_locked_pin_swap.py`）`38 passed, 0 failed`（`56.75s`）；默认全量回归 `uv run pytest -v --tb=short` `178 passed, 0 failed, 3 deselected`（`401.88s`，总测试集 181 项，较阶段 10A 新增 27 项阶段 10B 测试）。因默认整板布局/布线搜索路径零改动，`-m generalization`（`1 passed`，`187.46s`，`15/15` 软件可焊、`13/15 pass_clean`）与 `-m slow`（`2 passed`，`143.76s`，30×40 `partial / unrouted=6`，50 组固定种子随机 `98.0% (49/50)`）沿用 `ed7f522`（`CMD-048`）同日实测通过记录未重跑；`10B-3`（5 项）与 `10B-4`（4 项）真实 Chromium 闭环验收已通过（隔离工作区实测，0 外部请求） |
 | **实物验证** | `prototype_verified = false`（未完成） | 1:1 纸模打印比例校准、实焊样机（优先使用未手工改线且 4 颗 `header_1x1` 排针已按 >= 7.62mm 隔孔生成的 `exports/ne555-pwm-auto/`）、通断与上电验收及同学独立试用均尚未开展（3D 视图保留 3D 杜邦胶壳示意外观，并在 3D 界面与文档中注明实物、BOM 与 DRC 按 30AWG OK 细线 0.55 mm 执行）；自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过 |
 
 ## 当前阶段
@@ -15,7 +15,7 @@
 | 项目 | 状态 |
 | --- | --- |
 | 本地 CLI、网表导入、工程存储 | 已实现原型 |
-| 本地可视化 Web 工作台第一版（`python -m perfpilot web`，零新增第三方依赖、零外链） | 已实现原型（不含拖拽编辑与局部手工布线） |
+| 本地可视化 Web 工作台与半自动交互式布局/布线编辑（`python -m perfpilot web`，阶段 10A + 10B，零新增第三方依赖、零外链） | 已实现原型（含拖拽/旋转/变体/换脚/锁定、实时飞线、增量局部重布、手工 4 类走线增删微调与 Undo/Redo；`10B-3` 5 项与 `10B-4` 4 项真实 Chromium 闭环验收已通过） |
 | 布局、布线、DRC 与启发式评分 | 已实现原型 |
 | SVG 纸模、Markdown/JSON 焊接指南与离线 3D 视图（`board_3d.html`） | 已实现（软件导出，未完成实机手感与实焊验收） |
 | 标准导出流程中的离线交互式 HTML 焊台（`soldering_bench.html`） | 未实现 |
@@ -52,28 +52,29 @@
 
 1. **输入与导入可靠性（阶段 9 / 9.1 已落地主体增强与审查修复）**：已完成 KiCad `(libsource ...)` 符号识别、多单元 IC 按位号前缀收集/合并与引脚及混合型号冲突拦截、未用子单元 `nc_pins`、结构性硬错误（`unc_missing_power_unit_*` / `unc_multi_unit_conflict_*` / `unc_model_conflict_*`）与人工确认项分离且不可被 `--confirm-verified` 跳过、类型/型号/封装独立解析与交叉校验（含 BOM 原型号保留与替代模型/SMD 转接说明）、二端按键跨触点组映射、有源 IC 单脚悬空电源网显式外部供电确认、2/3 脚极性器件（含 `LM317` 与 MOSFET）`(pinfunction ...)` 映射与缺失/冲突阻断、8 颗常用直插器件与 `axial_diode_do41` 封装扩充及 CLI `--nets-csv`；后续按真实 KiCad 导出反馈按需补充更多变体与器件。
 2. **基准与评估体系（阶段 8A/8B 及 9.1 固定回归收口）**：已完成阶段 8A 既有 3 块真实工程兼容性复核（`CMD-042`）、阶段 8B 15 块电路评测集建设与盲测（`CMD-043`）、`solder_access_zones` 通用本体遮挡感知（`CMD-044`）及阶段 9.1 独立运行目录（`exports/generalization-runs/<run_id>/`）与回归下限断言（`CMD-047`）。15 块电路已转作固定回归集，后续独立泛化评估需另留全新外部网表。
-3. **阶段 10A（本地可视化 Web 工作台第一版，`CMD-050` + `CMD-051` 已完成）**：已落地 `perfpilot/web/` 与 `python -m perfpilot web` 入口，覆盖网表导入、工程管理、器件与脚序逐项核对、板型与策略求解、2D SVG/3D 预览、DRC 风险定位与 5 份正式资料导出，所有入口复用现有门禁/DRC/导出逻辑且页面不自动批量确认；暂缓拖拽编辑、局部手工布线、交互式分步焊台与大规模模块重构（`pathfinder.py`、`placement.py`、`engine.py`、`viewer_3d.py`）。
+3. **阶段 10A & 10B（本地可视化 Web 工作台与半自动交互式布局/布线，`CMD-050`~`CMD-057` 已完成主体实现）**：已落地 `perfpilot/web/`、`perfpilot/solver/interactive_edit.py` 与 `perfpilot/solver/route_invalidation.py`，覆盖网表导入、工程管理、器件与脚序逐项核对、板型与策略求解、2D SVG/3D 预览、DRC 风险定位、5 份正式资料导出，以及半自动交互编辑闭环（`LockedPlacement.pin_swap_map`、4 类走线失效与实时飞线、增量局部重布与 `409` 代际防覆盖、正面 2D 拖拽/旋转/微调/变体/换脚/锁定/Undo-Redo 与手工 4 类走线微调），所有入口复用现有门禁/DRC/导出逻辑且页面不自动批量确认；交互式分步焊台与既有核心模块大规模重构仍暂缓。
 
 ## 当前验证状态
 
-2027-01-02 在完成**阶段 10A（`CMD-050` + `CMD-051`：本地可视化 Web 工作台第一版与实机检出 `/favicon.ico` 204/内联图标、切工程预览 DOM 清理及 3D 去重防抖修复；新增 11 项端到端 HTTP 回归测试）**后，当前自动化验证状态如下（自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过）：
+2027-01-02 在完成**阶段 10B（`10B-1`~`10B-4` / `CMD-053`~`CMD-057`：半自动交互式布局与布线工作台，含 `LockedPlacement.pin_swap_map` 闭环、4 类走线失效与实时飞线、增量局部重布与 `409` 代际防覆盖、零外链原生 2D 拖拽/旋转/变体/换脚/锁定/Undo-Redo 及手工 4 类走线微调；较阶段 10A 新增 27 项自动化测试）**后，当前自动化验证状态如下（自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过）：
 
-1. **阶段 10A 前端语法检查与工作台/CLI 定向测试（`CMD-051`，本轮实跑）**：
-   - `node --check perfpilot/web/assets/app.js`：退出码 `0`（Node.js `v24.16.0`）。
-   - `uv run pytest tests/test_web_workbench.py tests/test_cli.py -v --tb=short`：退出码 `0`，`18 passed, 0 failed, 0 deselected`，耗时 `16.86s`（覆盖静态资源 0 外链、`/favicon.ico` 返回 204、正常 KiCad 端到端流程、4 份结构硬错误负例全拦截、`04-floating-supply` 外部供电确认流程、`T5` 阻断工程诊断定位与 0 文件导出拦截、路径穿越 400 防护及 `web --help`）。
-2. **阶段 10A 全量默认回归（`CMD-051`，本轮实跑）**：
+1. **阶段 10B-4 前端语法检查与交互工作台定向测试（`CMD-057`，本轮实跑）**：
+   - `node --check perfpilot/web/assets/app.js` 与 `node --check perfpilot/web/assets/editor.js`：退出码均为 `0`。
+   - `uv run pytest tests/test_manual_routing_edit.py tests/test_web_interactive_api.py tests/test_web_workbench.py tests/test_incremental_reroute.py tests/test_interactive_edit_backend.py tests/test_locked_pin_swap.py -v --tb=short`：退出码 `0`，`38 passed, 0 failed, 0 deselected`，耗时 `56.75s`（覆盖手工 4 类走线增删、`bare_non_orthogonal` / `jumper_flush_conflict` 实时 DRC 与 `422` 零写出阻断、失效 `TestPointPad` 剔除、Undo/Redo 与 `.snapshots/` 保存重开、增量局部重布与 `409` 代际冲突、`LockedPlacement.pin_swap_map` 闭环、静态资源 0 `http(s)://` 外链及新控件 DOM ID 校验）。
+   - `10B-4` 4 项真实 Chromium 闭环实测（隔离工作区实测）：背面镜像删线触发飞线/DRC/422 零写盘导出、镜像实点补回拖锡线恢复 `pass_clean (92.55)` 并刷新 3D、Undo/Redo 哈希一致、保存生成 `.snapshots/pre_save_*` 且重载保留编辑候选与原自动候选、0 外部请求。
+2. **阶段 10B-4 全量默认回归（`CMD-057`，本轮实跑）**：
    - 命令：`uv run pytest -v --tb=short`（退出码：`0`）
-   - 结果：`151 passed, 0 failed, 3 deselected`，耗时 `343.39s`（0:05:43）。
-   - 说明：当前测试集共 154 项（较阶段 9.1 的 143 项新增 11 项 `tests/test_web_workbench.py` 测试），默认选择 151 项，跳过 2 项 `slow` 压测与 1 项 `generalization` 固定回归长测。（注：本轮首次全量默认回归曾因时间预算波动在未改动的 `tests/test_solver.py::test_solve_t4_mixed_signal_dual_nettie_modes` 出现 `overall_score=41.79 < 49.5`，完整重跑后 151 项全部通过。）
+   - 结果：`178 passed, 0 failed, 3 deselected`，耗时 `401.88s`（0:06:41）。
+   - 说明：当前测试集共 181 项（较阶段 10A 的 154 项新增 27 项阶段 10B 测试），默认选择 178 项，跳过 2 项 `slow` 压测与 1 项 `generalization` 固定回归长测。
 3. **15 块电路固定回归（`-m generalization`，沿用 `ed7f522` / `CMD-048` 同日实测，本轮未重跑）**：
-   - 沿用说明：阶段 10A 仅新增 `perfpilot/web/`、CLI `web` 子命令与工作台测试，未改动求解器/DRC/模型，故沿用 2027-01-02 `ed7f522`（`CMD-048`）实测结果：`uv run pytest -m generalization -v -s --tb=short` 退出码 `0`，`1 passed, 0 failed, 142 deselected`（当时总计 143 项），耗时 `187.46s`（0:03:07）；报告写入独立目录 `exports/generalization-runs/20270102-045238-19632/`，`exports/generalization-baseline/` 未被覆盖。
+   - 沿用说明：阶段 10A/10B 对默认整板布局/布线搜索路径零改动（增量重布参数缺省时与原路径等价），故沿用 2027-01-02 `ed7f522`（`CMD-048`）实测结果：`uv run pytest -m generalization -v -s --tb=short` 退出码 `0`，`1 passed, 0 failed, 142 deselected`（当时总计 143 项），耗时 `187.46s`（0:03:07）；报告写入独立目录 `exports/generalization-runs/20270102-045238-19632/`，`exports/generalization-baseline/` 未被覆盖。
    - 汇总指标：`software_solderable = 15/15 (100.0%)`、`pass_clean = 13/15 (86.7%)`、`pass_with_risk_confirmation = 2/15 (13.3%)`（`G03`: `84.39` / `solder_joint_at_limit×1`；`G12`: `32.18` / `routing_solder_bridge_risk×8`）、`blocked_invalid = 0/15`、`0` 崩溃、`solder_access_blocked = 0`、DRC/导出门禁一致性 `15/15 (100.0%)`、单板耗时 `mean=12.14s`（`median=12.91s`、`p95=13.88s`）。说明：该 15 块电路在首次盲测后已用于指导改进，现按固定回归集使用，并已附加回归下限断言；由于求解器使用时间预算，单次运行中 `G09`（本次转 `pass_clean / 92.71`）与 `G12`（本次出现 8 处 `routing_solder_bridge_risk`）存在一定波动。
    - **待验证已知问题（G12 布局质量退化，保留至后续通用对照验证）**：
      - 症状（`ed7f522` / `CMD-048` 实测）：15 块固定回归中 `G12` 为 `pass_with_risk_confirmation / 32.18 / routing_solder_bridge_risk×8 / top_jp=18(multi=4) / ok=0 / bare_bends=70(13) / bbox=1176 / dt=12.74s`；总指挥单独复测 `G12` 为 `pass_with_risk_confirmation / 68.91 / routing_solder_bridge_risk×1 / top_jp=15 / ok=1 / bbox=580 / dt=12.88s`。
      - 修复前旧候选（`df66a90` `CMD-044` 与 `PerfPilot-review-20270102/rerun.md`）：两次实测均为 `pass_clean / 76.06 / br=0 / top_jp=13(multi=2) / ok=0 / bbox=540 / dt=11.90s~11.97s`。
      - 待验证原因（推断，未做消融对照）：`CMD-047` 在 `perfpilot/solver/placement.py` 中放开子单元内 `swappable_pin_groups` 枚举后，`G12` 含 2 颗 `switch_tact`，其单件换脚候选由 2 种增至 8 种，在 15s 时间预算下可能改变了贪心/退火搜索轨迹与预算分配；后续开展通用对称换脚去重与对照验证，不针对 `G12` 做特例调参。
 4. **专项压测（`-m slow`，沿用 `ed7f522` / `CMD-048` 同日实测，本轮未重跑）**：
-   - 沿用说明：因阶段 10A 未改动求解器/DRC/模型，沿用 2027-01-02 `ed7f522`（`CMD-048`）实测结果：`uv run pytest -m slow -v -s --tb=short` 退出码 `0`，`2 passed, 0 failed, 141 deselected`（当时总计 143 项），耗时 `143.76s`（0:02:23）。
+   - 沿用说明：因阶段 10A/10B 对默认整板布局/布线搜索路径零改动，沿用 2027-01-02 `ed7f522`（`CMD-048`）实测结果：`uv run pytest -m slow -v -s --tb=short` 退出码 `0`，`2 passed, 0 failed, 141 deselected`（当时总计 143 项），耗时 `143.76s`（0:02:23）。
    - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`[Cat2 30x40] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | status=partial time=14.345s drc=False unrouted=6 score=None`。
    - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`[Cat7 50-Random] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | success_rate=98.0% (49/50) partial_rate=2.0% (1/50) failed=0/50 crash_rate=0.0% p50=2.362s p95=3.095s drc_consistency=100.0%`。该统计为固定种子（`20261214..+49`）随机回归样本下的合成网表结果，不作为独立真实 EDA 泛化证明或用户采用意愿依据。
 5. **阶段 9.1 独立审查复现脚本（`ed7f522` / `CMD-048`，同日实测）**：
@@ -83,6 +84,8 @@
    - `peak_detector_v24`（旧方案 `blocked_invalid`，含 6 项 `error` 与 3 项 `confirm_required`）经原始网表非破坏完整 CLI 重求解为 `peak_detector_v24_v2`，达成 `pass_clean / 85.44`（`0` 错误、`0` 确认项、`ok=0`、`jp=3`、`max_attach=2`、`bbox 378→315`，7 颗拆分裸排针异网距 `3` 且同源三组 MST 均 `=3`，`board_3d.html` 0 外链且内联 JS 通过 `node --check`；同步记录客观权衡点：`C_p0a/C_p1b` 退耦距 `2→3`、`C_H` `2→4`、`multi_jp 0→2`、`bare_micro 0→2`）。
 
 ### 历史记录（旧测试记录）
+
+- **2027-01-02 阶段 10A（`CMD-050` + `CMD-051`）基线**：`node --check perfpilot/web/assets/app.js` 退出码 `0`；定向测试 `tests/test_web_workbench.py` + `tests/test_cli.py` `18 passed, 0 failed`（`16.86s`）；默认全量回归 `151 passed, 0 failed, 3 deselected`（`343.39s`，总计 154 项）。
 
 - **2027-01-02 阶段 9.1（`CMD-047` + `CMD-048` / `ed7f522`）基线**：默认回归 `140 passed, 0 failed, 3 deselected`（`338.05s`，总计 143 项）；15 块固定回归 `-m generalization` `1 passed, 0 failed, 142 deselected`（`187.46s`）；`-m slow` `2 passed, 0 failed, 141 deselected`（`143.76s`）。
 

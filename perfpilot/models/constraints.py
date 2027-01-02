@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import Field
@@ -92,6 +93,13 @@ class TestPointReq(PerfModel):
     require_adjacent_gnd: bool = False
 
 
+def normalize_pin_swap_map(pin_swap_map: Mapping[str, str] | None) -> dict[str, str]:
+    """Return a canonical pin_swap_map with identity (k == v) entries removed."""
+    if not pin_swap_map:
+        return {}
+    return {str(k): str(v) for k, v in pin_swap_map.items() if str(k) != str(v)}
+
+
 class LockedPlacement(PerfModel):
     """User-locked component placement."""
 
@@ -99,6 +107,7 @@ class LockedPlacement(PerfModel):
     origin: GridPoint
     rotation: RotationDeg
     variant_id: str = Field(min_length=1)
+    pin_swap_map: dict[str, str] | None = None
 
 
 class CraftPreferences(PerfModel):

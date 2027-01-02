@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Iterable, Sequence
 
 from perfpilot import geometry_kernel as gk
 from perfpilot.drc.grid_state import expand_routing_to_segments, project_board_state
 from perfpilot.models.common import GridPoint, RectMM
 from perfpilot.models.layout import (
+    BentLeadBridge,
+    BottomBareTrace,
     NetTieRealization,
     PlacementItem,
     RoutingSolution,
@@ -18,6 +21,19 @@ from perfpilot.models.layout import (
 from perfpilot.models.project import ProjectDocument
 from perfpilot.solver.lead_router import promote_traces_to_bent_leads
 from perfpilot.solver.pathfinder import run_pathfinder_routing
+from perfpilot.solver.route_invalidation import compute_unrouted_and_ratsnest
+
+
+def _max_prefixed_index(prefix: str, ids: Iterable[str]) -> int:
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+    best = 0
+    for item in ids:
+        m = pat.match(item)
+        if m is not None:
+            val = int(m.group(1))
+            if val > best:
+                best = val
+    return best
 
 
 def _assign_stack_orders(routing: RoutingSolution, project: ProjectDocument) -> None:
@@ -64,6 +80,8 @@ def _realize_test_points(
     project: ProjectDocument,
     placements: Sequence[PlacementItem],
     routing: RoutingSolution,
+    *,
+    preserved_test_points: Sequence[TestPointPad] | None = None,
 ) -> list[TestPointPad]:
     if not project.constraints.test_points:
         return []
@@ -139,9 +157,68 @@ def _realize_test_points(
             return False
         return True
 
+    def _is_preserved_dedicated_valid(pt: GridPoint, claimed: set[GridPoint]) -> bool:
+        if not gk.is_in_bounds(pt, board) or _is_forbidden_hole(pt) or pt in claimed:
+            return False
+        if len(state.hole_occupants.get(pt, [])) >= board.hole_capacity_default:
+            return False
+        pmm = gk.grid_to_mm(pt, board)
+        box = RectMM(
+            x_min=pmm.x_mm - 0.65,
+            y_min=pmm.y_mm - 0.65,
+            x_max=pmm.x_mm + 0.65,
+            y_max=pmm.y_mm + 0.65,
+        )
+        if any(gk.rects_overlap(box, body) for body in all_bodies):
+            return False
+        cur_att = len(state.solder_attachments.get(pt, []))
+        proj_att = (cur_att + 2) if cur_att == 0 else (cur_att + 1)
+        if proj_att > max_att:
+            return False
+        return True
+
     claimed_dedicated: set[GridPoint] = set()
+    kept_by_req_key: dict[tuple[str, str], TestPointPad] = {}
+
+    if preserved_test_points:
+        req_by_key = {(req.net_id, req.label): req for req in project.constraints.test_points}
+        for tp in preserved_test_points:
+            req_key = (tp.net_id, tp.label)
+            req = req_by_key.get(req_key)
+            if req is None or req_key in kept_by_req_key:
+                continue
+            if not gk.is_in_bounds(tp.pad, board) or tp.net_id not in state.pad_nets.get(tp.pad, set()):
+                continue
+            if tp.realization_mode == "dedicated_pin" and not _is_preserved_dedicated_valid(tp.pad, claimed_dedicated):
+                continue
+            if req.require_adjacent_gnd and gnd_pads and tp.paired_gnd_pad is None:
+                continue
+            if tp.paired_gnd_pad is not None:
+                if not gk.is_in_bounds(tp.paired_gnd_pad, board) or not (
+                    state.pad_nets.get(tp.paired_gnd_pad, set()) & gnd_nets
+                ):
+                    continue
+                if tp.paired_gnd_mode == "dedicated_pin":
+                    if tp.paired_gnd_pad == tp.pad and tp.realization_mode == "dedicated_pin":
+                        continue
+                    if not _is_preserved_dedicated_valid(tp.paired_gnd_pad, claimed_dedicated):
+                        continue
+            kept_by_req_key[req_key] = tp.model_copy(deep=True)
+            if tp.realization_mode == "dedicated_pin":
+                claimed_dedicated.add(tp.pad)
+                soldered_by_net.setdefault(tp.pad, set()).add(tp.net_id)
+            if tp.paired_gnd_pad is not None and tp.paired_gnd_mode == "dedicated_pin":
+                claimed_dedicated.add(tp.paired_gnd_pad)
+                soldered_by_net.setdefault(tp.paired_gnd_pad, set()).update(
+                    state.pad_nets.get(tp.paired_gnd_pad, set()) & gnd_nets
+                )
+
     out: list[TestPointPad] = []
     for req in project.constraints.test_points:
+        existing_tp = kept_by_req_key.get((req.net_id, req.label))
+        if existing_tp is not None:
+            out.append(existing_tp)
+            continue
         net_pads = sorted(
             (pt for pt, nets in state.pad_nets.items() if req.net_id in nets),
             key=lambda p: (p.y, p.x),
@@ -214,41 +291,172 @@ def route_board(
     *,
     deadline: float | None = None,
     max_rr_rounds: int = 12,
+    target_nets: set[str] | None = None,
+    fixed_routing: RoutingSolution | None = None,
 ) -> RoutingSolution:
-    """Route all nets onto the 7-layer perfboard model via PathFinder + factory long-lead direct folding."""
+    """Route all nets (or incremental target_nets while preserving fixed_routing) onto the 7-layer perfboard model."""
     _ = seed  # deterministic PathFinder tie-breaking
-    pf = run_pathfinder_routing(
-        board=project.board,
-        netlist=project.netlist,
-        parts=project.parts,
-        footprints=project.footprints,
-        constraints=project.constraints,
-        placements=placements,
-        strategy_profile=strategy_profile,
-        critical_solder_attachments=project.scoring_config.critical_solder_attachments,
-        deadline=deadline,
-        max_negotiation_iters=max(4, max_rr_rounds),
-    )
+    if target_nets is None and fixed_routing is None:
+        pf = run_pathfinder_routing(
+            board=project.board,
+            netlist=project.netlist,
+            parts=project.parts,
+            footprints=project.footprints,
+            constraints=project.constraints,
+            placements=placements,
+            strategy_profile=strategy_profile,
+            critical_solder_attachments=project.scoring_config.critical_solder_attachments,
+            deadline=deadline,
+            max_negotiation_iters=max(4, max_rr_rounds),
+        )
 
-    bare_traces, bent_bridges = promote_traces_to_bent_leads(
-        bare_traces=pf.bare_traces,
-        placements=placements,
-        netlist=project.netlist,
-        footprints=project.footprints,
-        craft=project.constraints.craft_preferences,
-        occupied_holes=pf.occupied_holes,
-    )
+        bare_traces, bent_bridges = promote_traces_to_bent_leads(
+            bare_traces=pf.bare_traces,
+            placements=placements,
+            netlist=project.netlist,
+            footprints=project.footprints,
+            craft=project.constraints.craft_preferences,
+            occupied_holes=pf.occupied_holes,
+        )
 
-    routing = RoutingSolution(
-        bottom_bare_traces=bare_traces,
-        bent_lead_bridges=bent_bridges,
-        top_insulated_jumpers=pf.top_jumpers,
-        bottom_insulated_wires=pf.bottom_ok_wires,
-        net_tie_realizations=_realize_net_ties(project),
-        unrouted_nets=pf.unrouted_nets,
-    )
+        routing = RoutingSolution(
+            bottom_bare_traces=bare_traces,
+            bent_lead_bridges=bent_bridges,
+            top_insulated_jumpers=pf.top_jumpers,
+            bottom_insulated_wires=pf.bottom_ok_wires,
+            net_tie_realizations=_realize_net_ties(project),
+            unrouted_nets=pf.unrouted_nets,
+        )
 
-    routing.test_point_pads = _realize_test_points(project, placements, routing)
+        routing.test_point_pads = _realize_test_points(project, placements, routing)
+    else:
+        target_net_set = set(target_nets) if target_nets is not None else None
+        pf = run_pathfinder_routing(
+            board=project.board,
+            netlist=project.netlist,
+            parts=project.parts,
+            footprints=project.footprints,
+            constraints=project.constraints,
+            placements=placements,
+            strategy_profile=strategy_profile,
+            critical_solder_attachments=project.scoring_config.critical_solder_attachments,
+            deadline=deadline,
+            max_negotiation_iters=max(4, max_rr_rounds),
+            target_nets=target_net_set,
+            fixed_routing=fixed_routing,
+        )
+
+        if fixed_routing is not None and target_net_set is not None:
+            preserved_bare = [
+                tr.model_copy(deep=True)
+                for tr in fixed_routing.bottom_bare_traces
+                if tr.net_id not in target_net_set
+            ]
+            preserved_bent = [
+                br.model_copy(deep=True)
+                for br in fixed_routing.bent_lead_bridges
+                if br.net_id not in target_net_set
+            ]
+            preserved_jumpers = [
+                jp.model_copy(deep=True)
+                for jp in fixed_routing.top_insulated_jumpers
+                if jp.net_id not in target_net_set
+            ]
+            preserved_ok = [
+                w.model_copy(deep=True)
+                for w in fixed_routing.bottom_insulated_wires
+                if w.net_id not in target_net_set
+            ]
+            preserved_tps = [
+                tp.model_copy(deep=True)
+                for tp in fixed_routing.test_point_pads
+                if tp.net_id not in target_net_set
+            ]
+        else:
+            preserved_bare = []
+            preserved_bent = []
+            preserved_jumpers = []
+            preserved_ok = []
+            preserved_tps = []
+
+        # Promote ONLY newly generated bare traces, passing full occupied_holes (pins + preserved + new jumpers + preserved dedicated TPs)
+        new_bare_raw = list(pf.bare_traces)
+        new_bare_promoted, new_bent_raw = promote_traces_to_bent_leads(
+            bare_traces=new_bare_raw,
+            placements=placements,
+            netlist=project.netlist,
+            footprints=project.footprints,
+            craft=project.constraints.craft_preferences,
+            occupied_holes=pf.occupied_holes,
+        )
+
+        # Protect against BentLeadBridge ID collisions and duplicate (source_refdes, source_physical_pin) with preserved bridges
+        preserved_bent_sources = {
+            (br.source_refdes, br.source_physical_pin) for br in preserved_bent
+        }
+        used_bridge_ids = {br.bridge_id for br in preserved_bent}
+        next_bl_seq = (_max_prefixed_index("bl_", used_bridge_ids) + 1) if used_bridge_ids else 1
+
+        kept_new_trace_ids = {tr.trace_id for tr in new_bare_promoted}
+        promoted_src_traces = [tr for tr in new_bare_raw if tr.trace_id not in kept_new_trace_ids]
+
+        final_new_bare: list[BottomBareTrace] = list(new_bare_promoted)
+        final_new_bent: list[BentLeadBridge] = []
+        for idx_br, br in enumerate(new_bent_raw):
+            if (br.source_refdes, br.source_physical_pin) in preserved_bent_sources:
+                if idx_br < len(promoted_src_traces):
+                    final_new_bare.append(promoted_src_traces[idx_br])
+                continue
+            bid = br.bridge_id
+            if bid in used_bridge_ids or used_bridge_ids:
+                cand_id = f"bl_{next_bl_seq:04d}"
+                while cand_id in used_bridge_ids:
+                    next_bl_seq += 1
+                    cand_id = f"bl_{next_bl_seq:04d}"
+                bid = cand_id
+                next_bl_seq += 1
+            used_bridge_ids.add(bid)
+            final_new_bent.append(
+                br.model_copy(update={"bridge_id": bid}) if bid != br.bridge_id else br
+            )
+
+        routing = RoutingSolution(
+            bottom_bare_traces=[*preserved_bare, *final_new_bare],
+            bent_lead_bridges=[*preserved_bent, *final_new_bent],
+            top_insulated_jumpers=[*preserved_jumpers, *pf.top_jumpers],
+            bottom_insulated_wires=[*preserved_ok, *pf.bottom_ok_wires],
+            net_tie_realizations=_realize_net_ties(project),
+            unrouted_nets=[],
+        )
+
+        # Keep unrouted_nets strictly consistent with the merged conductive graph
+        reason_by_net: dict[str, str] = {}
+        if fixed_routing is not None and target_net_set is not None:
+            for u in fixed_routing.unrouted_nets:
+                if u.net_id not in target_net_set:
+                    reason_by_net[u.net_id] = u.reason
+        for u in pf.unrouted_nets:
+            reason_by_net[u.net_id] = u.reason
+
+        live_unrouted, _ = compute_unrouted_and_ratsnest(project, placements, routing)
+        merged_unrouted = [
+            u.model_copy(update={"reason": reason_by_net.get(u.net_id, u.reason)})
+            for u in live_unrouted
+        ]
+        seen_unrouted_ids = {u.net_id for u in merged_unrouted}
+        for u in pf.unrouted_nets:
+            if u.net_id not in seen_unrouted_ids:
+                merged_unrouted.append(u)
+                seen_unrouted_ids.add(u.net_id)
+        routing.unrouted_nets = merged_unrouted
+
+        routing.test_point_pads = _realize_test_points(
+            project,
+            placements,
+            routing,
+            preserved_test_points=preserved_tps if preserved_tps else None,
+        )
+
     routing.physical_segments = expand_routing_to_segments(
         placements,
         routing,

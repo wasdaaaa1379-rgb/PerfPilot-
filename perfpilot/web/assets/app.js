@@ -7,13 +7,21 @@
     workspaceProjects: [],
     activeTab: "import",
     previewMode: "front", // "front" | "back" | "3d"
+    editMode: false,
+    activeTool: "component", // "component" | "delete_route" | "draw_route"
+    routeDraftPoints: [],
+    routeDraftNetId: "",
+    routeDraftType: "bottom_bare:tinned_copper_wire",
+    showRatsnest: true,
+    selectedRefdes: null,
+    editBusy: false,
     svgCache: null,       // { view, candidate_id, svg, coord_mapping, diagnostic_only, diagnostic_reason }
     previewLoadedKey: null,
     previewInFlightKey: null,
     previewRequestSeq: 0,
     zoom: 1.0,
     drcFilter: "all",
-    activeHighlight: null // { label, color, coords: [{x_mm, y_mm, grid_label}], sourceKey }
+    activeHighlight: null // { label, color, frontCoords, backCoords, gridLabels, sourceKey }
   };
 
   function $(id) {
@@ -38,6 +46,63 @@
 
   function hideBanner() {
     $("global-banner").classList.add("hidden");
+  }
+
+  function getEditEpoch() {
+    if (
+      appState.state &&
+      appState.state.edit_session &&
+      typeof appState.state.edit_session.edit_epoch === "number"
+    ) {
+      return appState.state.edit_session.edit_epoch;
+    }
+    return null;
+  }
+
+  function isEditableTarget(el) {
+    if (!el) return false;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    return !!el.isContentEditable;
+  }
+
+  function canonicalSwapKey(swapMap) {
+    if (!swapMap || typeof swapMap !== "object") return "{}";
+    const keys = Object.keys(swapMap).filter(function (k) {
+      return swapMap[k] !== k;
+    }).sort();
+    const norm = {};
+    keys.forEach(function (k) { norm[k] = swapMap[k]; });
+    return JSON.stringify(norm);
+  }
+
+  function formatPinSwapLabel(swapMap) {
+    if (!swapMap || typeof swapMap !== "object") return "默认脚序";
+    const keys = Object.keys(swapMap).filter(function (k) {
+      return swapMap[k] !== k;
+    });
+    if (!keys.length) return "默认脚序";
+    keys.sort(function (a, b) {
+      const na = Number(a);
+      const nb = Number(b);
+      if (!isNaN(na) && !isNaN(nb)) return na - nb;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    return keys.map(function (k) { return k + "→" + swapMap[k]; }).join(", ");
+  }
+
+  async function handleApiError(prefix, err) {
+    const msg = (err && err.message) ? err.message : "未知错误";
+    if (err && err.status === 409) {
+      showBanner(prefix + "（编辑代际冲突 409，正在同步最新状态）: " + msg, "error");
+      try {
+        await refreshState();
+      } catch (_syncErr) {
+        // Ignore secondary sync failure
+      }
+      return;
+    }
+    showBanner(prefix + ": " + msg, "error");
   }
 
   async function apiJson(url, options) {
@@ -127,21 +192,32 @@
     applyState(state);
   }
 
-  function resetPreviewState() {
+  function invalidatePreviewCacheKeepMode() {
     appState.svgCache = null;
-    appState.activeHighlight = null;
     appState.previewLoadedKey = null;
     appState.previewInFlightKey = null;
     appState.previewRequestSeq += 1;
+    $("viewer-3d-frame").srcdoc = "";
+    $("viewer-3d-frame").classList.add("hidden");
+    $("viewer-3d-error").classList.add("hidden");
+    $("viewer-3d-error").textContent = "";
+    const fb = $("edit-drag-feedback");
+    if (fb) {
+      fb.classList.add("hidden");
+      fb.textContent = "";
+    }
+  }
+
+  function resetPreviewState() {
+    invalidatePreviewCacheKeepMode();
+    appState.activeHighlight = null;
+    appState.selectedRefdes = null;
+    appState.routeDraftPoints = [];
     appState.previewMode = "front";
     $("btn-view-front").classList.add("active");
     $("btn-view-back").classList.remove("active");
     $("btn-view-3d").classList.remove("active");
     $("svg-canvas-holder").innerHTML = "";
-    $("viewer-3d-frame").srcdoc = "";
-    $("viewer-3d-frame").classList.add("hidden");
-    $("viewer-3d-error").classList.add("hidden");
-    $("viewer-3d-error").textContent = "";
     $("viewer-3d-wrap").classList.add("hidden");
     $("svg-viewport").classList.remove("hidden");
     $("diagnostic-banner").classList.add("hidden");
@@ -150,21 +226,61 @@
     $("highlight-info-bar").textContent = "";
   }
 
-  function applyState(state) {
-    const prevProjId = appState.state && appState.state.project ? appState.state.project.project_id : null;
-    const prevCandId = appState.state ? appState.state.active_candidate_id : null;
+  function buildComponentHighlight(pl) {
+    return {
+      sourceKey: "comp:" + pl.refdes,
+      label: "器件定位: " + pl.refdes + (pl.value ? (" (" + pl.value + ")") : "") + " | 旋转 " + pl.rotation + "°",
+      color: "#0284c7",
+      frontCoords: (pl.pins || []).map(function (p) {
+        return { x_mm: p.front_mm.x_mm, y_mm: p.front_mm.y_mm, grid_label: p.grid_label };
+      }),
+      backCoords: (pl.pins || []).map(function (p) {
+        return { x_mm: p.back_mm.x_mm, y_mm: p.back_mm.y_mm, grid_label: p.grid_label };
+      }),
+      gridLabels: (pl.pins || []).map(function (p) { return p.grid_label; })
+    };
+  }
+
+  function applyState(state, opts) {
+    const prevState = appState.state;
+    const prevProjId = prevState && prevState.project ? prevState.project.project_id : null;
+    const prevCandId = prevState ? prevState.active_candidate_id : null;
+    const prevHash = prevState && prevState.active_drc ? prevState.active_drc.candidate_content_hash : null;
+    const prevEpoch = prevState && prevState.edit_session ? prevState.edit_session.edit_epoch : null;
+
     const nextProjId = state && state.project ? state.project.project_id : null;
     const nextCandId = state ? state.active_candidate_id : null;
-    if (prevProjId !== nextProjId || prevCandId !== nextCandId || !nextCandId) {
+    const nextHash = state && state.active_drc ? state.active_drc.candidate_content_hash : null;
+    const nextEpoch = state && state.edit_session ? state.edit_session.edit_epoch : null;
+
+    if (prevProjId !== nextProjId || !nextCandId || (opts && opts.resetMode)) {
       resetPreviewState();
+    } else if (prevCandId !== nextCandId || prevHash !== nextHash || prevEpoch !== nextEpoch) {
+      invalidatePreviewCacheKeepMode();
     }
+
     appState.state = state;
+
+    const overlays = (state && state.placements_overlay) || [];
+    if (appState.selectedRefdes) {
+      const stillExists = overlays.find(function (p) { return p.refdes === appState.selectedRefdes; });
+      if (!stillExists) {
+        appState.selectedRefdes = null;
+      } else if (appState.activeHighlight && appState.activeHighlight.sourceKey === "comp:" + stillExists.refdes) {
+        appState.activeHighlight = buildComponentHighlight(stillExists);
+      }
+    }
+
     renderTopbar(state);
     renderOptions(state);
     renderReviewTab(state);
     renderSolveTab(state);
     renderPreviewSide(state);
     renderExportTab(state);
+
+    if (appState.activeTab === "preview" && state && state.active_candidate_id) {
+      refreshPreview();
+    }
   }
 
   function renderTopbar(state) {
@@ -173,6 +289,7 @@
     const gateBadge = $("badge-gate");
     const drcBadge = $("badge-drc");
     const protoBadge = $("badge-proto");
+    const dirtyBadge = $("badge-dirty");
     const quickSave = $("btn-quick-save");
     const quickExport = $("btn-quick-export");
     const navRev = $("nav-badge-review");
@@ -187,6 +304,7 @@
       drcBadge.textContent = "实时 DRC: 无方案";
       protoBadge.className = "badge badge-neutral";
       protoBadge.textContent = "样机实焊: 未验证 (false)";
+      dirtyBadge.classList.add("hidden");
       quickSave.disabled = true;
       quickExport.disabled = true;
       navRev.classList.add("hidden");
@@ -246,6 +364,9 @@
       protoBadge.className = "badge badge-neutral";
       protoBadge.textContent = "样机实焊: 未验证 (false)";
     }
+
+    const isDirty = !!(state.edit_session && state.edit_session.dirty);
+    dirtyBadge.classList.toggle("hidden", !isDirty);
 
     quickSave.disabled = false;
     quickExport.disabled = false;
@@ -718,6 +839,679 @@
     }
   }
 
+  function renderEditToolbar(state) {
+    const toggleBtn = $("btn-toggle-edit-mode");
+    const banner = $("edit-mode-banner");
+    const bannerText = $("edit-mode-banner-text");
+    const switchFrontBtn = $("btn-switch-front-from-back");
+    const viewport = $("svg-viewport");
+    const ratsChk = $("chk-show-ratsnest");
+    const ratsBadge = $("ratsnest-count-badge");
+    const btnRerouteUnrouted = $("btn-reroute-unrouted");
+    const btnRerouteFull = $("btn-reroute-full-keep");
+    const btnUndo = $("btn-edit-undo");
+    const btnRedo = $("btn-edit-redo");
+    const btnRestore = $("btn-restore-source-cand");
+    const btnToolComp = $("btn-tool-component");
+    const btnToolDel = $("btn-tool-delete-route");
+    const btnToolDraw = $("btn-tool-draw-route");
+
+    toggleBtn.textContent = appState.editMode
+      ? "编辑模式（拖拽/走线/锁定）"
+      : "只读查图模式（点击开启编辑）";
+    toggleBtn.className = "btn btn-small " + (appState.editMode ? "btn-edit-active" : "btn-secondary");
+    toggleBtn.setAttribute("aria-pressed", appState.editMode ? "true" : "false");
+
+    viewport.classList.toggle("is-edit-mode", appState.editMode);
+
+    const hasCand = !!(state && state.active_candidate_id);
+    const busy = !!appState.editBusy;
+    const toolsDisabled = busy || !hasCand || !appState.editMode;
+
+    if (btnToolComp && btnToolDel && btnToolDraw) {
+      btnToolComp.disabled = toolsDisabled;
+      btnToolDel.disabled = toolsDisabled;
+      btnToolDraw.disabled = toolsDisabled;
+      btnToolComp.classList.toggle("active", appState.activeTool === "component");
+      btnToolDel.classList.toggle("active", appState.activeTool === "delete_route");
+      btnToolDraw.classList.toggle("active", appState.activeTool === "draw_route");
+    }
+
+    if (appState.editMode) {
+      banner.classList.remove("hidden");
+      if (appState.activeTool === "delete_route") {
+        bannerText.textContent = appState.previewMode === "back"
+          ? "点选删线（背面视图）：点击任意背面裸线/弯脚桥/OK 线立即删除并刷新飞线与实时 DRC。"
+          : "点选删线（正面视图）：点击任意正面 24AWG 跳线立即删除；删背面走线请切到背面镜像视图。";
+        switchFrontBtn.classList.add("hidden");
+      } else if (appState.activeTool === "draw_route") {
+        bannerText.textContent =
+          "手工画线模式：在下方选择网络与走线类型，依次点击洞洞板孔位绘制折线并提交（后端实时四层 DRC 校验）。";
+        switchFrontBtn.classList.add("hidden");
+      } else if (appState.previewMode === "back") {
+        bannerText.textContent =
+          "交互编辑画布（背面镜像视图不支持拖拽移位，请切回正面拖动，或切换上方「点选删线」「手工画线」微调走线）。";
+        switchFrontBtn.classList.remove("hidden");
+      } else {
+        bannerText.textContent =
+          "交互编辑画布（拖动预览，松手后由后端运行完整四层 DRC；严禁将编辑画布直接替代 1:1 正式打印，正式资料请通过导出门禁生成）";
+        switchFrontBtn.classList.add("hidden");
+      }
+    } else {
+      banner.classList.add("hidden");
+      switchFrontBtn.classList.add("hidden");
+    }
+
+    ratsChk.checked = appState.showRatsnest;
+    const ratsCount = (state && state.ratsnest) ? state.ratsnest.length : 0;
+    ratsBadge.textContent = "飞线: " + ratsCount;
+    ratsBadge.className = "tag " + (ratsCount > 0 ? "tag-danger" : "tag-ok");
+
+    const es = (state && state.edit_session) || {};
+
+    btnRerouteUnrouted.disabled = busy || !hasCand;
+    btnRerouteFull.disabled = busy || !hasCand;
+    btnUndo.textContent = "撤销 (" + (es.undo_depth || 0) + ")";
+    btnUndo.disabled = busy || !es.can_undo;
+    btnRedo.textContent = "重做 (" + (es.redo_depth || 0) + ")";
+    btnRedo.disabled = busy || !es.can_redo;
+    btnRestore.disabled = busy || !es.source_candidate_id;
+    btnRestore.title = es.source_candidate_id
+      ? ("切回原自动候选: " + es.source_candidate_id)
+      : "当前未处于编辑派生候选";
+
+    renderRouteDrawControls(state);
+  }
+
+  function renderRouteDrawControls(state) {
+    const panel = $("route-draw-controls");
+    if (!panel) return;
+    const showPanel = !!(appState.editMode && appState.activeTool === "draw_route" && appState.previewMode !== "3d");
+    panel.classList.toggle("hidden", !showPanel);
+    if (!showPanel) return;
+
+    const selNet = $("sel-route-net");
+    const selType = $("sel-route-type");
+    const btnCommit = $("btn-route-commit");
+    const btnPop = $("btn-route-pop-point");
+    const btnCancel = $("btn-route-cancel");
+    const summaryEl = $("route-draw-points-summary");
+
+    const unroutedSet = {};
+    const unroutedList = (state && state.active_drc && state.active_drc.unrouted_nets) || [];
+    for (let i = 0; i < unroutedList.length; i += 1) {
+      unroutedSet[unroutedList[i].net_id] = true;
+    }
+
+    const nets = (state && state.nets) || [];
+    const sortedNets = nets.slice().sort(function (a, b) {
+      const ua = unroutedSet[a.net_id] ? 0 : 1;
+      const ub = unroutedSet[b.net_id] ? 0 : 1;
+      if (ua !== ub) return ua - ub;
+      return a.net_id < b.net_id ? -1 : (a.net_id > b.net_id ? 1 : 0);
+    });
+
+    const netIds = sortedNets.map(function (n) { return n.net_id; });
+    if (!appState.routeDraftNetId || netIds.indexOf(appState.routeDraftNetId) === -1) {
+      appState.routeDraftNetId = netIds.length > 0 ? netIds[0] : "";
+    }
+
+    selNet.innerHTML = "";
+    sortedNets.forEach(function (n) {
+      const opt = document.createElement("option");
+      opt.value = n.net_id;
+      opt.textContent = n.net_id + (unroutedSet[n.net_id] ? " [未连通]" : "");
+      if (n.net_id === appState.routeDraftNetId) opt.selected = true;
+      selNet.appendChild(opt);
+    });
+
+    if (selType.value !== appState.routeDraftType) {
+      selType.value = appState.routeDraftType;
+    }
+
+    const pts = appState.routeDraftPoints || [];
+    const busy = !!appState.editBusy;
+    selNet.disabled = busy || netIds.length === 0;
+    selType.disabled = busy;
+    btnCommit.disabled = busy || !appState.routeDraftNetId || pts.length < 2;
+    btnPop.disabled = busy || pts.length === 0;
+    btnCancel.disabled = busy;
+
+    const isBare = appState.routeDraftType.indexOf("bottom_bare") === 0;
+    let hasDiagonal = false;
+    for (let i = 0; i < pts.length - 1; i += 1) {
+      if (pts[i].x !== pts[i + 1].x && pts[i].y !== pts[i + 1].y) {
+        hasDiagonal = true;
+        break;
+      }
+    }
+
+    if (!pts.length) {
+      summaryEl.className = "route-draw-summary";
+      summaryEl.textContent = "在画布上依次点击洞洞板孔位绘制走线（当前 0 个孔位，至少需 2 个孔位）。";
+    } else {
+      const coordStr = pts.map(function (p) { return "(" + p.x + "," + p.y + ")"; }).join(" → ");
+      if (isBare && hasDiagonal) {
+        summaryEl.className = "route-draw-summary is-warn";
+        summaryEl.textContent = "已选孔位 (" + pts.length + "): " + coordStr + " | 预警: 裸线含斜向段，提交后将报 bare_non_orthogonal 硬错误。";
+      } else {
+        summaryEl.className = "route-draw-summary";
+        summaryEl.textContent = "已选孔位 (" + pts.length + "): " + coordStr;
+      }
+    }
+  }
+
+  function setActiveTool(tool) {
+    if (tool !== "component" && tool !== "delete_route" && tool !== "draw_route") return;
+    if (appState.activeTool !== tool) {
+      appState.activeTool = tool;
+      if (tool !== "draw_route") {
+        appState.routeDraftPoints = [];
+      }
+    }
+    if (appState.state) {
+      renderEditToolbar(appState.state);
+      renderSvgInteractiveOverlays();
+    }
+  }
+
+  function parseRouteTypeSelection(rawVal) {
+    if (rawVal === "bottom_bare:solder_bridge") {
+      return { route_type: "bottom_bare", routing_method: "solder_bridge" };
+    }
+    if (rawVal === "bottom_bare:tinned_copper_wire") {
+      return { route_type: "bottom_bare", routing_method: "tinned_copper_wire" };
+    }
+    if (rawVal === "top_insulated") {
+      return { route_type: "top_insulated", routing_method: null };
+    }
+    if (rawVal === "bottom_insulated") {
+      return { route_type: "bottom_insulated", routing_method: null };
+    }
+    return { route_type: "bottom_bare", routing_method: "tinned_copper_wire" };
+  }
+
+  function appendRouteDraftPoint(pt) {
+    if (!pt || typeof pt.x !== "number" || typeof pt.y !== "number") return;
+    const pts = appState.routeDraftPoints;
+    if (pts.length > 0) {
+      const prev = pts[pts.length - 1];
+      if (prev.x === pt.x && prev.y === pt.y) {
+        showBanner("不能连续点击同一孔位 (" + pt.x + ", " + pt.y + ")。", "info");
+        return;
+      }
+    }
+    pts.push({ x: pt.x, y: pt.y });
+    if (appState.state) {
+      renderRouteDrawControls(appState.state);
+      renderSvgInteractiveOverlays();
+    }
+  }
+
+  async function submitDeleteManualRoute(route) {
+    if (appState.editBusy || !route) return;
+    appState.editBusy = true;
+    if (appState.state) renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/route/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          route_type: route.route_type,
+          route_id: route.route_id
+        })
+      });
+      appState.editBusy = false;
+      applyState(next);
+      const remain = (next.ratsnest || []).length;
+      showBanner(
+        "已删除走线 " + route.route_id + "（" + route.route_type + " / " + (route.net_id || "") + "），当前飞线: " + remain + "。",
+        remain > 0 ? "info" : "ok"
+      );
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("删除走线失败", err);
+      if (appState.state) {
+        renderPreviewSide(appState.state);
+        renderSvgInteractiveOverlays();
+      }
+    }
+  }
+
+  async function submitAddManualRoute() {
+    if (appState.editBusy) return;
+    const netId = appState.routeDraftNetId;
+    const pts = appState.routeDraftPoints || [];
+    if (!netId) {
+      showBanner("请先选择要布线的网络。", "error");
+      return;
+    }
+    if (pts.length < 2) {
+      showBanner("手工画线至少需要点击 2 个洞洞板孔位。", "error");
+      return;
+    }
+    const spec = parseRouteTypeSelection(appState.routeDraftType);
+    const payload = {
+      route_type: spec.route_type,
+      net_id: netId,
+      points: pts.map(function (p) { return { x: p.x, y: p.y }; })
+    };
+    if (spec.routing_method) {
+      payload.routing_method = spec.routing_method;
+    }
+
+    appState.editBusy = true;
+    if (appState.state) renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/route/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      appState.editBusy = false;
+      appState.routeDraftPoints = [];
+      applyState(next);
+      const drc = next.active_drc || {};
+      const blocking = (drc.violations || []).filter(function (v) {
+        return v.severity === "error" || v.action_level === "blocking_error";
+      });
+      const remain = (next.ratsnest || []).length;
+      if (blocking.length > 0) {
+        const codes = blocking.slice(0, 3).map(function (v) { return v.code; }).join(", ");
+        showBanner(
+          "已添加手工走线（网络 " + netId + "），但触发实时 DRC 阻断错误 [" + codes + "]，3D 与正式导出已阻断。",
+          "error"
+        );
+      } else {
+        showBanner(
+          "已添加手工走线（网络 " + netId + "），当前剩余飞线: " + remain + "。",
+          remain === 0 ? "ok" : "info"
+        );
+      }
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("添加手工走线被拒绝", err);
+      if (appState.state) {
+        renderPreviewSide(appState.state);
+        renderSvgInteractiveOverlays();
+      }
+    }
+  }
+
+  function renderComponentInspector(state) {
+    const emptyEl = $("inspector-empty");
+    const contentEl = $("inspector-content");
+    const lockBadge = $("insp-lock-badge");
+
+    const overlays = (state && state.placements_overlay) || [];
+    const pl = appState.selectedRefdes
+      ? overlays.find(function (p) { return p.refdes === appState.selectedRefdes; })
+      : null;
+
+    if (!pl) {
+      emptyEl.classList.remove("hidden");
+      contentEl.classList.add("hidden");
+      lockBadge.classList.add("hidden");
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+    contentEl.classList.remove("hidden");
+    lockBadge.classList.remove("hidden");
+    lockBadge.textContent = pl.is_locked ? "已锁定" : "未锁定";
+    lockBadge.className = "tag " + (pl.is_locked ? "tag-warning" : "");
+
+    $("insp-refdes").textContent = pl.refdes;
+    $("insp-value").textContent = pl.value ? ("(" + pl.value + ")") : "";
+    $("insp-origin").textContent = "(" + pl.origin.x + ", " + pl.origin.y + ") / " + (pl.origin_label || "-");
+    $("insp-rotation").textContent = pl.rotation + "°";
+
+    // Connected nets
+    const netsWrap = $("insp-nets");
+    netsWrap.innerHTML = "";
+    const comp = ((state && state.components) || []).find(function (c) { return c.refdes === pl.refdes; });
+    const pinNets = [];
+    if (comp && comp.pins) {
+      comp.pins.forEach(function (pin) {
+        pinNets.push({
+          pin: pin.logical_pin,
+          name: pin.pin_name,
+          net: pin.is_nc ? "NC" : (pin.connected_net_id || "悬空"),
+          type: pin.electrical_type,
+          isNc: pin.is_nc || !pin.connected_net_id
+        });
+      });
+    }
+    if (!pinNets.length) {
+      netsWrap.innerHTML = '<span class="muted-text">无连接网络信息</span>';
+    } else {
+      pinNets.forEach(function (item) {
+        const chip = document.createElement("span");
+        let cls = "pin-chip";
+        if (item.type === "power") cls += " is-pwr";
+        else if (item.type === "ground") cls += " is-gnd";
+        else if (item.isNc) cls += " is-nc";
+        chip.className = cls;
+        chip.textContent = "P" + item.pin + ": " + item.net;
+        netsWrap.appendChild(chip);
+      });
+    }
+
+    const isLocked = !!pl.is_locked;
+    const controlsDisabled = isLocked || appState.editBusy;
+    $("insp-locked-hint").classList.toggle("hidden", !isLocked);
+
+    $("btn-comp-rotate").disabled = controlsDisabled;
+    $("btn-comp-move-up").disabled = controlsDisabled;
+    $("btn-comp-move-down").disabled = controlsDisabled;
+    $("btn-comp-move-left").disabled = controlsDisabled;
+    $("btn-comp-move-right").disabled = controlsDisabled;
+
+    const btnLock = $("btn-comp-toggle-lock");
+    btnLock.textContent = isLocked ? "解锁器件" : "锁定器件";
+    btnLock.className = "btn btn-small " + (isLocked ? "btn-edit-active" : "btn-secondary");
+    btnLock.disabled = !!appState.editBusy;
+
+    // Variant selector
+    const selVar = $("sel-comp-variant");
+    selVar.innerHTML = "";
+    const variants = (pl.available_variants && pl.available_variants.length)
+      ? pl.available_variants
+      : [pl.variant_id];
+    variants.forEach(function (vid) {
+      const opt = document.createElement("option");
+      opt.value = vid;
+      opt.textContent = vid;
+      if (vid === pl.variant_id) opt.selected = true;
+      selVar.appendChild(opt);
+    });
+    selVar.disabled = controlsDisabled || variants.length <= 1;
+
+    // Pin swap selector
+    const selSwap = $("sel-comp-pin-swap");
+    selSwap.innerHTML = "";
+    const swaps = (pl.available_pin_swaps && pl.available_pin_swaps.length)
+      ? pl.available_pin_swaps
+      : [pl.pin_swap_map || {}];
+    const curSwapKey = canonicalSwapKey(pl.pin_swap_map || {});
+    swaps.forEach(function (sw) {
+      const opt = document.createElement("option");
+      const key = canonicalSwapKey(sw);
+      opt.value = key;
+      opt.textContent = formatPinSwapLabel(sw);
+      if (key === curSwapKey) opt.selected = true;
+      selSwap.appendChild(opt);
+    });
+    selSwap.disabled = controlsDisabled || swaps.length <= 1;
+
+    // Related DRC notes for selected component
+    const drcBox = $("insp-drc-notes");
+    const related = ((state && state.active_drc && state.active_drc.violations) || []).filter(function (v) {
+      return (v.involved_refdes || []).indexOf(pl.refdes) !== -1;
+    });
+    if (related.length > 0) {
+      drcBox.classList.remove("hidden");
+      drcBox.innerHTML = "<strong>当前器件相关 DRC 提示 (" + related.length + "):</strong><ul>" +
+        related.map(function (v) {
+          return "<li><code>" + escapeHtml(v.code) + "</code>: " + escapeHtml(v.message) + "</li>";
+        }).join("") + "</ul>";
+    } else {
+      drcBox.classList.add("hidden");
+      drcBox.innerHTML = "";
+    }
+  }
+
+  function selectComponent(refdes, opts) {
+    if (!appState.state) return;
+    const pl = (appState.state.placements_overlay || []).find(function (p) { return p.refdes === refdes; });
+    if (!pl) return;
+    appState.selectedRefdes = pl.refdes;
+    appState.activeHighlight = buildComponentHighlight(pl);
+    if (appState.previewMode === "3d" && !(opts && opts.keepMode)) {
+      setPreviewMode("front");
+    }
+    renderPreviewSide(appState.state);
+    applySvgHighlightOverlay();
+    if (!(opts && opts.fromCanvasPointerDown)) {
+      renderSvgInteractiveOverlays();
+    }
+  }
+
+  function updateDragFeedback(info) {
+    const fb = $("edit-drag-feedback");
+    if (!fb) return;
+    if (!info || !info.active) {
+      fb.classList.add("hidden");
+      fb.textContent = "";
+      return;
+    }
+    fb.classList.remove("hidden");
+    const deltaStr = "(" + (info.dxGrid >= 0 ? "+" : "") + info.dxGrid + ", " + (info.dyGrid >= 0 ? "+" : "") + info.dyGrid + ")";
+    const posStr = info.refdes + " → (" + info.toOrigin.x + ", " + info.toOrigin.y + ") Δ" + deltaStr;
+    if (info.ok) {
+      fb.className = "edit-drag-feedback is-ok";
+      fb.textContent = "拖动预览 [轻量预检通过]: " + posStr + "（松手后由后端运行完整四层 DRC）";
+    } else {
+      fb.className = "edit-drag-feedback is-warn";
+      fb.textContent = "拖动预览 [碰撞/越界预警]: " + posStr + " — " + (info.reasons || []).join("；");
+    }
+  }
+
+  function renderSvgInteractiveOverlays() {
+    const holder = $("svg-canvas-holder");
+    const svgEl = holder.querySelector("svg");
+    if (!svgEl || !appState.svgCache || !appState.state || !window.PerfPilotEditor) return;
+    window.PerfPilotEditor.renderAllOverlays(svgEl, {
+      state: appState.state,
+      mapping: appState.svgCache.coord_mapping,
+      editMode: appState.editMode,
+      activeTool: appState.activeTool,
+      draftPoints: appState.routeDraftPoints,
+      draftRouteType: appState.routeDraftType,
+      previewMode: appState.previewMode,
+      showRatsnest: appState.showRatsnest,
+      selectedRefdes: appState.selectedRefdes,
+      callbacks: {
+        onSelectComponent: function (refdes, opts) {
+          selectComponent(refdes, opts);
+        },
+        onSelectionVisualSync: function () {
+          renderSvgInteractiveOverlays();
+        },
+        onDragStatus: function (info) {
+          updateDragFeedback(info);
+        },
+        onBackDragAttempt: function (refdes) {
+          showBanner("背面镜像视图不支持拖拽移位（" + refdes + "），请点击「一键切回正面视图」再拖动以防镜像误拖。", "info");
+        },
+        onLockedDragAttempt: function (refdes) {
+          showBanner("器件 " + refdes + " 已锁定，请先在右侧「选中器件检查器」中解锁后再拖动。", "info");
+        },
+        onCommitMove: function (refdes, newOrigin) {
+          submitComponentEdit(
+            { refdes: refdes, origin: newOrigin },
+            "已移动器件 " + refdes + " 至 (" + newOrigin.x + ", " + newOrigin.y + ")"
+          );
+        },
+        onDeleteRoute: function (route) {
+          submitDeleteManualRoute(route);
+        },
+        onAddDraftPoint: function (pt) {
+          appendRouteDraftPoint(pt);
+        }
+      }
+    });
+  }
+
+  async function submitComponentEdit(payload, successMsg) {
+    if (appState.editBusy) return;
+    appState.editBusy = true;
+    if (appState.state) renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/component", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      appState.editBusy = false;
+      applyState(next);
+      showBanner(successMsg || ("已更新器件 " + payload.refdes), "ok");
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("编辑器件被拒绝", err);
+      if (appState.state) {
+        renderPreviewSide(appState.state);
+        renderSvgInteractiveOverlays();
+      }
+    }
+  }
+
+  async function submitLockToggle(refdes, locked) {
+    if (appState.editBusy) return;
+    appState.editBusy = true;
+    if (appState.state) renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/lock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refdes: refdes, locked: locked })
+      });
+      appState.editBusy = false;
+      applyState(next);
+      showBanner(locked ? ("已锁定器件 " + refdes + "（固定位置、旋转、变体与当前 pin_swap_map）") : ("已解锁器件 " + refdes), "ok");
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("锁定/解锁失败", err);
+      if (appState.state) renderPreviewSide(appState.state);
+    }
+  }
+
+  async function triggerReroute(mode, timeoutSec, btnId, idleLabel) {
+    if (appState.editBusy) return;
+    appState.editBusy = true;
+    const btn = $(btnId);
+    if (btn) btn.textContent = "重布中...";
+    if (appState.state) renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/reroute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: mode,
+          timeout_sec: timeoutSec,
+          expected_edit_epoch: getEditEpoch()
+        })
+      });
+      appState.editBusy = false;
+      if (btn) btn.textContent = idleLabel;
+      applyState(next);
+      const remain = (next.ratsnest || []).length;
+      showBanner(
+        (mode === "unrouted_only" ? "局部重布未连通网完成" : "全板重布(保位)完成") +
+        "，当前剩余飞线: " + remain + "。",
+        remain === 0 ? "ok" : "info"
+      );
+    } catch (err) {
+      appState.editBusy = false;
+      if (btn) btn.textContent = idleLabel;
+      await handleApiError("重布失败", err);
+      if (appState.state) renderPreviewSide(appState.state);
+    }
+  }
+
+  async function triggerUndo() {
+    if (appState.editBusy) return;
+    if (!appState.state || !appState.state.edit_session || !appState.state.edit_session.can_undo) return;
+    appState.editBusy = true;
+    renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/undo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      appState.editBusy = false;
+      appState.routeDraftPoints = [];
+      applyState(next);
+      showBanner("已撤销上一步编辑。", "info");
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("撤销失败", err);
+      if (appState.state) renderPreviewSide(appState.state);
+    }
+  }
+
+  async function triggerRedo() {
+    if (appState.editBusy) return;
+    if (!appState.state || !appState.state.edit_session || !appState.state.edit_session.can_redo) return;
+    appState.editBusy = true;
+    renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/edit/redo", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      appState.editBusy = false;
+      appState.routeDraftPoints = [];
+      applyState(next);
+      showBanner("已重做编辑操作。", "info");
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("重做失败", err);
+      if (appState.state) renderPreviewSide(appState.state);
+    }
+  }
+
+  async function triggerRestoreSourceCandidate() {
+    if (appState.editBusy) return;
+    const sourceId = appState.state && appState.state.edit_session && appState.state.edit_session.source_candidate_id;
+    if (!sourceId) return;
+    appState.editBusy = true;
+    renderPreviewSide(appState.state);
+    try {
+      const next = await apiJson("/api/candidate/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ candidate_id: sourceId })
+      });
+      appState.editBusy = false;
+      applyState(next);
+      showBanner("已恢复原自动求解候选: " + sourceId, "ok");
+    } catch (err) {
+      appState.editBusy = false;
+      await handleApiError("恢复原自动候选失败", err);
+      if (appState.state) renderPreviewSide(appState.state);
+    }
+  }
+
+  function getSelectedPlacement() {
+    if (!appState.state || !appState.selectedRefdes) return null;
+    return (appState.state.placements_overlay || []).find(function (p) {
+      return p.refdes === appState.selectedRefdes;
+    }) || null;
+  }
+
+  function triggerRotateSelected() {
+    const pl = getSelectedPlacement();
+    if (!pl || pl.is_locked) return;
+    const nextRot = (pl.rotation + 90) % 360;
+    submitComponentEdit(
+      { refdes: pl.refdes, rotation: nextRot },
+      "已旋转器件 " + pl.refdes + " 至 " + nextRot + "°"
+    );
+  }
+
+  function triggerNudgeSelected(dx, dy) {
+    const pl = getSelectedPlacement();
+    if (!pl || pl.is_locked) return;
+    const nextOrigin = { x: pl.origin.x + dx, y: pl.origin.y + dy };
+    submitComponentEdit(
+      { refdes: pl.refdes, origin: nextOrigin },
+      "已微调器件 " + pl.refdes + " 至 (" + nextOrigin.x + ", " + nextOrigin.y + ")"
+    );
+  }
+
   function renderPreviewSide(state) {
     const emptyEl = $("preview-empty");
     const bodyEl = $("preview-body");
@@ -728,6 +1522,9 @@
     }
     emptyEl.classList.add("hidden");
     bodyEl.classList.remove("hidden");
+
+    renderEditToolbar(state);
+    renderComponentInspector(state);
 
     const d = state.active_drc;
     const violations = d.violations || [];
@@ -798,27 +1595,14 @@
     (state.placements_overlay || []).forEach(function (pl) {
       const chip = document.createElement("button");
       chip.type = "button";
+      const isSelected = appState.selectedRefdes === pl.refdes;
       const activeKey = "comp:" + pl.refdes;
-      chip.className = "loc-chip" + (appState.activeHighlight && appState.activeHighlight.sourceKey === activeKey ? " active" : "");
-      chip.textContent = pl.refdes + " (" + pl.origin_label + ")";
+      chip.className = "loc-chip" +
+        ((isSelected || (appState.activeHighlight && appState.activeHighlight.sourceKey === activeKey)) ? " active" : "") +
+        (pl.is_locked ? " is-locked" : "");
+      chip.textContent = pl.refdes + " (" + pl.origin_label + ")" + (pl.is_locked ? " [锁]" : "");
       chip.addEventListener("click", function () {
-        if (appState.previewMode === "3d") {
-          setPreviewMode("front");
-        }
-        appState.activeHighlight = {
-          sourceKey: activeKey,
-          label: "器件定位: " + pl.refdes + " (" + pl.value + ") | 旋转 " + pl.rotation + "°",
-          color: "#0284c7",
-          frontCoords: (pl.pins || []).map(function (p) {
-            return { x_mm: p.front_mm.x_mm, y_mm: p.front_mm.y_mm, grid_label: p.grid_label };
-          }),
-          backCoords: (pl.pins || []).map(function (p) {
-            return { x_mm: p.back_mm.x_mm, y_mm: p.back_mm.y_mm, grid_label: p.grid_label };
-          }),
-          gridLabels: (pl.pins || []).map(function (p) { return p.grid_label; })
-        };
-        renderPreviewSide(appState.state);
-        applySvgHighlightOverlay();
+        selectComponent(pl.refdes);
       });
       chips.appendChild(chip);
     });
@@ -829,6 +1613,9 @@
     $("btn-view-front").classList.toggle("active", mode === "front");
     $("btn-view-back").classList.toggle("active", mode === "back");
     $("btn-view-3d").classList.toggle("active", mode === "3d");
+    if (appState.state) {
+      renderEditToolbar(appState.state);
+    }
     if (appState.activeTab === "preview" && appState.state && appState.state.active_candidate_id) {
       refreshPreview();
     }
@@ -838,8 +1625,10 @@
     if (appState.activeTab !== "preview") return;
     if (!appState.state || !appState.state.active_candidate_id) return;
     const candId = appState.state.active_candidate_id;
+    const contentHash = (appState.state.active_drc && appState.state.active_drc.candidate_content_hash) || "";
+    const editEpoch = getEditEpoch();
     const mode = appState.previewMode;
-    const reqKey = mode + "::" + candId;
+    const reqKey = mode + "::" + candId + "::" + contentHash + "::" + String(editEpoch != null ? editEpoch : 0);
     if (appState.previewLoadedKey === reqKey || appState.previewInFlightKey === reqKey) {
       return;
     }
@@ -908,6 +1697,7 @@
         holder.innerHTML = data.svg;
         applyZoom();
         applySvgHighlightOverlay();
+        renderSvgInteractiveOverlays();
       } catch (err) {
         if (reqSeq !== appState.previewRequestSeq) return;
         $("svg-canvas-holder").innerHTML = '<div class="alert-card alert-danger">' + escapeHtml(err.message) + "</div>";
@@ -950,6 +1740,7 @@
     const svgNS = svgEl.namespaceURI;
     const g = document.createElementNS(svgNS, "g");
     g.setAttribute("data-role", "drc-highlight-overlay");
+    g.setAttribute("pointer-events", "none");
 
     coords.forEach(function (pt) {
       const cx = mapping.board_origin_x_mm + pt.x_mm;
@@ -1260,15 +2051,16 @@
           body: JSON.stringify({
             strategy_profile: $("solve-strategy").value || "easy_solder",
             timeout_sec: parseFloat($("solve-timeout").value || "15"),
-            seed: parseInt($("solve-seed").value || "42", 10)
+            seed: parseInt($("solve-seed").value || "42", 10),
+            expected_edit_epoch: getEditEpoch()
           })
         });
         resetPreviewState();
-        applyState(next);
+        applyState(next, { resetMode: true });
         showBanner("求解完成，当前激活候选: " + next.active_candidate_id, "ok");
         setActiveTab("preview");
       } catch (err) {
-        showBanner("求解被拦截或失败: " + err.message, "error");
+        await handleApiError("求解被拦截或失败", err);
       } finally {
         btn.disabled = false;
         btn.textContent = "运行自动布局布线";
@@ -1296,6 +2088,180 @@
       appState.activeHighlight = null;
       if (appState.state) renderPreviewSide(appState.state);
       applySvgHighlightOverlay();
+    });
+
+    // Interactive edit toolbar controls
+    $("btn-toggle-edit-mode").addEventListener("click", function () {
+      appState.editMode = !appState.editMode;
+      if (!appState.editMode) {
+        appState.activeTool = "component";
+        appState.routeDraftPoints = [];
+      }
+      if (appState.state) {
+        renderEditToolbar(appState.state);
+        renderSvgInteractiveOverlays();
+      }
+      if (appState.editMode && appState.previewMode === "3d") {
+        setPreviewMode("front");
+      }
+    });
+
+    $("btn-tool-component").addEventListener("click", function () {
+      setActiveTool("component");
+    });
+
+    $("btn-tool-delete-route").addEventListener("click", function () {
+      setActiveTool("delete_route");
+    });
+
+    $("btn-tool-draw-route").addEventListener("click", function () {
+      setActiveTool("draw_route");
+    });
+
+    $("sel-route-net").addEventListener("change", function () {
+      appState.routeDraftNetId = $("sel-route-net").value;
+      if (appState.state) renderRouteDrawControls(appState.state);
+    });
+
+    $("sel-route-type").addEventListener("change", function () {
+      appState.routeDraftType = $("sel-route-type").value;
+      if (appState.state) {
+        renderRouteDrawControls(appState.state);
+        renderSvgInteractiveOverlays();
+      }
+    });
+
+    $("btn-route-commit").addEventListener("click", submitAddManualRoute);
+
+    $("btn-route-pop-point").addEventListener("click", function () {
+      if (appState.routeDraftPoints.length > 0) {
+        appState.routeDraftPoints.pop();
+        if (appState.state) {
+          renderRouteDrawControls(appState.state);
+          renderSvgInteractiveOverlays();
+        }
+      }
+    });
+
+    $("btn-route-cancel").addEventListener("click", function () {
+      appState.routeDraftPoints = [];
+      if (appState.state) {
+        renderRouteDrawControls(appState.state);
+        renderSvgInteractiveOverlays();
+      }
+      showBanner("已清空当前草稿走线。", "info");
+    });
+
+    $("btn-switch-front-from-back").addEventListener("click", function () {
+      setPreviewMode("front");
+    });
+
+    $("chk-show-ratsnest").addEventListener("change", function () {
+      appState.showRatsnest = $("chk-show-ratsnest").checked;
+      renderSvgInteractiveOverlays();
+    });
+
+    $("btn-reroute-unrouted").addEventListener("click", function () {
+      triggerReroute("unrouted_only", 5.0, "btn-reroute-unrouted", "局部重布未连通网");
+    });
+
+    $("btn-reroute-full-keep").addEventListener("click", function () {
+      triggerReroute("full_keep_placements", 8.0, "btn-reroute-full-keep", "全板重布(保位)");
+    });
+
+    $("btn-edit-undo").addEventListener("click", triggerUndo);
+    $("btn-edit-redo").addEventListener("click", triggerRedo);
+    $("btn-restore-source-cand").addEventListener("click", triggerRestoreSourceCandidate);
+
+    // Selected component inspector controls
+    $("btn-comp-rotate").addEventListener("click", triggerRotateSelected);
+    $("btn-comp-move-up").addEventListener("click", function () { triggerNudgeSelected(0, -1); });
+    $("btn-comp-move-down").addEventListener("click", function () { triggerNudgeSelected(0, 1); });
+    $("btn-comp-move-left").addEventListener("click", function () { triggerNudgeSelected(-1, 0); });
+    $("btn-comp-move-right").addEventListener("click", function () { triggerNudgeSelected(1, 0); });
+
+    $("sel-comp-variant").addEventListener("change", function () {
+      const pl = getSelectedPlacement();
+      if (!pl || pl.is_locked) return;
+      const vid = $("sel-comp-variant").value;
+      if (!vid || vid === pl.variant_id) return;
+      submitComponentEdit(
+        { refdes: pl.refdes, variant_id: vid },
+        "已切换器件 " + pl.refdes + " 安装变体为 " + vid
+      );
+    });
+
+    $("sel-comp-pin-swap").addEventListener("change", function () {
+      const pl = getSelectedPlacement();
+      if (!pl || pl.is_locked) return;
+      const raw = $("sel-comp-pin-swap").value;
+      if (raw === canonicalSwapKey(pl.pin_swap_map || {})) return;
+      let parsed = {};
+      try {
+        parsed = raw ? JSON.parse(raw) : {};
+      } catch (_e) {
+        return;
+      }
+      submitComponentEdit(
+        { refdes: pl.refdes, pin_swap_map: parsed },
+        "已切换器件 " + pl.refdes + " 脚序映射为 " + formatPinSwapLabel(parsed)
+      );
+    });
+
+    $("btn-comp-toggle-lock").addEventListener("click", function () {
+      const pl = getSelectedPlacement();
+      if (!pl) return;
+      submitLockToggle(pl.refdes, !pl.is_locked);
+    });
+
+    // Global keyboard shortcuts for interactive editing (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, R)
+    document.addEventListener("keydown", function (ev) {
+      if (appState.activeTab !== "preview") return;
+      if (!appState.state || !appState.state.active_candidate_id) return;
+      if (isEditableTarget(ev.target)) return;
+      if (appState.editBusy) return;
+
+      const keyLower = (ev.key || "").toLowerCase();
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+        if (keyLower === "z" && !ev.shiftKey) {
+          if (appState.state.edit_session && appState.state.edit_session.can_undo) {
+            ev.preventDefault();
+            triggerUndo();
+          }
+          return;
+        }
+        if (keyLower === "y" || (keyLower === "z" && ev.shiftKey)) {
+          if (appState.state.edit_session && appState.state.edit_session.can_redo) {
+            ev.preventDefault();
+            triggerRedo();
+          }
+          return;
+        }
+      }
+
+      if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && keyLower === "r") {
+        if (appState.editMode && appState.activeTool === "component" && appState.selectedRefdes) {
+          const pl = getSelectedPlacement();
+          if (pl && !pl.is_locked) {
+            ev.preventDefault();
+            triggerRotateSelected();
+          }
+        }
+      }
+
+      if (appState.editMode && appState.activeTool === "draw_route" && appState.routeDraftPoints.length > 0) {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          appState.routeDraftPoints = [];
+          renderRouteDrawControls(appState.state);
+          renderSvgInteractiveOverlays();
+        } else if (ev.key === "Backspace") {
+          ev.preventDefault();
+          appState.routeDraftPoints.pop();
+          renderRouteDrawControls(appState.state);
+          renderSvgInteractiveOverlays();
+        }
+      }
     });
 
     document.querySelectorAll(".filter-btn").forEach(function (btn) {

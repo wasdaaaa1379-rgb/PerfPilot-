@@ -16,13 +16,14 @@ from perfpilot.export.exporter import ExportPathError
 from perfpilot.export.guide_builder import ExportBlockedError
 from perfpilot.solver import VerificationGateError
 from perfpilot.storage import MigrationError, RevisionConflictError
-from perfpilot.web.service import SandboxPathError, WorkbenchService
+from perfpilot.web.service import EditConflictError, SandboxPathError, WorkbenchService
 
 _ASSETS_DIR = (Path(__file__).resolve().parent / "assets").resolve()
 _ALLOWED_STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/assets/editor.js": ("editor.js", "application/javascript; charset=utf-8"),
     "/assets/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 _MAX_BODY_BYTES = 20 * 1024 * 1024  # 20 MB
@@ -134,7 +135,7 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.NOT_FOUND,
                 {"error": str(exc), "code": "not_found"},
             )
-        elif isinstance(exc, (FileExistsError, RevisionConflictError)):
+        elif isinstance(exc, (FileExistsError, RevisionConflictError, EditConflictError)):
             self._send_json(
                 HTTPStatus.CONFLICT,
                 {"error": str(exc), "code": "conflict"},
@@ -282,10 +283,16 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/solve":
+                raw_epoch = body.get("expected_edit_epoch")
+                if raw_epoch is not None and (
+                    isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int)
+                ):
+                    raise ValueError("expected_edit_epoch 必须为整数。")
                 state = svc.run_solve(
                     strategy_profile=str(body.get("strategy_profile") or "easy_solder"),
                     timeout_sec=float(body.get("timeout_sec", 15.0)),
                     seed=int(body.get("seed", 42)),
+                    expected_edit_epoch=raw_epoch,
                 )
                 self._send_json(HTTPStatus.OK, state)
                 return
@@ -295,6 +302,104 @@ class WorkbenchRequestHandler(BaseHTTPRequestHandler):
                 if not cand_id:
                     raise ValueError("必须提供 candidate_id。")
                 self._send_json(HTTPStatus.OK, svc.select_candidate(cand_id))
+                return
+
+            if path == "/api/edit/component":
+                refdes = body.get("refdes")
+                if not isinstance(refdes, str) or not refdes.strip():
+                    raise ValueError("必须提供非空字符串参数 refdes。")
+                state = svc.edit_component(
+                    refdes=refdes,
+                    origin=body.get("origin"),
+                    rotation=body.get("rotation"),
+                    variant_id=body.get("variant_id"),
+                    pin_swap_map=body.get("pin_swap_map"),
+                )
+                self._send_json(HTTPStatus.OK, state)
+                return
+
+            if path == "/api/edit/lock":
+                refdes = body.get("refdes")
+                locked = body.get("locked")
+                if not isinstance(refdes, str) or not refdes.strip():
+                    raise ValueError("必须提供非空字符串参数 refdes。")
+                if not isinstance(locked, bool):
+                    raise ValueError("必须提供布尔参数 locked。")
+                state = svc.lock_component(refdes=refdes, locked=locked)
+                self._send_json(HTTPStatus.OK, state)
+                return
+
+            if path == "/api/edit/route/add":
+                route_type = body.get("route_type")
+                net_id = body.get("net_id")
+                points = body.get("points")
+                routing_method = body.get("routing_method")
+                if not isinstance(route_type, str) or not route_type.strip():
+                    raise ValueError("必须提供非空字符串参数 route_type。")
+                if not isinstance(net_id, str) or not net_id.strip():
+                    raise ValueError("必须提供非空字符串参数 net_id。")
+                if not isinstance(points, list) or len(points) < 2:
+                    raise ValueError("必须提供至少包含 2 个坐标点的 points 数组。")
+                if routing_method is not None and (
+                    not isinstance(routing_method, str) or not routing_method.strip()
+                ):
+                    raise ValueError("routing_method 必须为非空字符串或 null。")
+                state = svc.add_manual_route(
+                    route_type=route_type.strip(),
+                    net_id=net_id.strip(),
+                    points=points,
+                    routing_method=routing_method.strip() if isinstance(routing_method, str) else None,
+                )
+                self._send_json(HTTPStatus.OK, state)
+                return
+
+            if path == "/api/edit/route/delete":
+                route_type = body.get("route_type")
+                route_id = body.get("route_id")
+                if not isinstance(route_type, str) or not route_type.strip():
+                    raise ValueError("必须提供非空字符串参数 route_type。")
+                if not isinstance(route_id, str) or not route_id.strip():
+                    raise ValueError("必须提供非空字符串参数 route_id。")
+                state = svc.delete_manual_route(
+                    route_type=route_type.strip(),
+                    route_id=route_id.strip(),
+                )
+                self._send_json(HTTPStatus.OK, state)
+                return
+
+            if path == "/api/edit/undo":
+                self._send_json(HTTPStatus.OK, svc.undo_edit())
+                return
+
+            if path == "/api/edit/redo":
+                self._send_json(HTTPStatus.OK, svc.redo_edit())
+                return
+
+            if path == "/api/edit/reroute":
+                mode = body.get("mode", "unrouted_only")
+                if not isinstance(mode, str) or not mode.strip():
+                    raise ValueError("mode 必须为非空字符串。")
+                raw_targets = body.get("target_nets")
+                if raw_targets is not None:
+                    if not isinstance(raw_targets, list) or not all(
+                        isinstance(item, str) for item in raw_targets
+                    ):
+                        raise ValueError("target_nets 必须为字符串数组。")
+                raw_timeout = body.get("timeout_sec", 5.0)
+                if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                    raise ValueError("timeout_sec 必须为数值。")
+                raw_epoch = body.get("expected_edit_epoch")
+                if raw_epoch is not None and (
+                    isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int)
+                ):
+                    raise ValueError("expected_edit_epoch 必须为整数。")
+                state = svc.reroute_active_candidate(
+                    mode=mode.strip(),
+                    target_nets=raw_targets,
+                    timeout_sec=float(raw_timeout),
+                    expected_edit_epoch=raw_epoch,
+                )
+                self._send_json(HTTPStatus.OK, state)
                 return
 
             if path == "/api/export":

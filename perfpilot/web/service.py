@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -37,6 +39,7 @@ from perfpilot.library.boards import BOARD_PRESETS, get_board_preset
 from perfpilot.library.footprints import FOOTPRINT_LIBRARY, get_footprint
 from perfpilot.library.parts import PART_LIBRARY, resolve_libraries_for_netlist
 from perfpilot.models.common import GridPoint
+from perfpilot.models.constraints import LockedPlacement, normalize_pin_swap_map
 from perfpilot.models.guide import SolderingGuide
 from perfpilot.models.layout import DrcAndScoreReport, LayoutCandidate, RoutingSolution, SubScores
 from perfpilot.models.project import (
@@ -46,6 +49,17 @@ from perfpilot.models.project import (
     find_structural_netlist_errors,
 )
 from perfpilot.solver import VerificationGateError, solve_project
+from perfpilot.solver.interactive_edit import (
+    apply_add_manual_route,
+    apply_component_edit,
+    apply_delete_manual_route,
+    apply_incremental_reroute,
+    apply_lock_component,
+    infer_source_candidate_id,
+    is_edit_candidate_id,
+)
+from perfpilot.solver.placement import _candidate_pin_swaps
+from perfpilot.solver.route_invalidation import compute_ratsnest_edges
 from perfpilot.storage import load_project, save_project
 
 _STRATEGY_OPTIONS: list[dict[str, str]] = [
@@ -76,6 +90,10 @@ _VIEWBOX_RE = re.compile(r'viewBox="0 0 ([0-9.+-]+) ([0-9.+-]+)"')
 
 class SandboxPathError(ValueError):
     """Raised when a requested path attempts to escape the allowed workspace sandbox."""
+
+
+class EditConflictError(Exception):
+    """Raised when an edit or solve commit conflicts with a newer edit_epoch or project change."""
 
 
 def _sanitize_project_id(raw: str) -> str:
@@ -125,6 +143,17 @@ def _is_structural_uncertain_item(item_id: str, blocking_kind: str) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _EditSnapshot:
+    """Immutable deep-copied mutable slice for bounded session undo/redo."""
+
+    candidates: list[LayoutCandidate]
+    active_candidate_id: str | None
+    locked_placements: list[LockedPlacement]
+    soldering_guide: SolderingGuide | None
+    source_candidate_by_edit_id: dict[str, str]
+
+
 class WorkbenchService:
     """Thread-safe local workbench session wrapping PerfPilot core modules."""
 
@@ -142,6 +171,12 @@ class WorkbenchService:
         self._saved_path: str | None = None
         self._import_warnings: list[str] = []
         self._last_export: dict[str, Any] | None = None
+        self._undo_stack: list[_EditSnapshot] = []
+        self._redo_stack: list[_EditSnapshot] = []
+        self._max_history: int = 100
+        self._edit_epoch: int = 0
+        self._dirty: bool = False
+        self._source_candidate_by_edit_id: dict[str, str] = {}
 
         if initial_project_path is not None:
             init_p = Path(initial_project_path).resolve()
@@ -151,6 +186,60 @@ class WorkbenchService:
                 self._saved_path = init_p.relative_to(self.workspace_root).as_posix()
             else:
                 self._saved_path = None
+
+    def _reset_edit_session(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._source_candidate_by_edit_id.clear()
+        self._dirty = False
+        self._edit_epoch += 1
+
+    def _capture_edit_snapshot(self, doc: ProjectDocument) -> _EditSnapshot:
+        return _EditSnapshot(
+            candidates=[c.model_copy(deep=True) for c in doc.candidates],
+            active_candidate_id=doc.active_candidate_id,
+            locked_placements=[lp.model_copy(deep=True) for lp in doc.constraints.locked_placements],
+            soldering_guide=(
+                doc.soldering_guide.model_copy(deep=True)
+                if doc.soldering_guide is not None
+                else None
+            ),
+            source_candidate_by_edit_id=dict(self._source_candidate_by_edit_id),
+        )
+
+    def _restore_edit_snapshot(
+        self, doc: ProjectDocument, snap: _EditSnapshot
+    ) -> ProjectDocument:
+        new_constraints = doc.constraints.model_copy(
+            update={
+                "locked_placements": [
+                    lp.model_copy(deep=True) for lp in snap.locked_placements
+                ]
+            }
+        )
+        restored = doc.model_copy(
+            update={
+                "candidates": [c.model_copy(deep=True) for c in snap.candidates],
+                "active_candidate_id": snap.active_candidate_id,
+                "constraints": new_constraints,
+                "soldering_guide": (
+                    snap.soldering_guide.model_copy(deep=True)
+                    if snap.soldering_guide is not None
+                    else None
+                ),
+            }
+        )
+        restored._validate_project_invariants()
+        self._source_candidate_by_edit_id = dict(snap.source_candidate_by_edit_id)
+        return restored
+
+    def _push_undo_snapshot(self, snap: _EditSnapshot) -> None:
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > self._max_history:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._edit_epoch += 1
+        self._dirty = True
 
     # --- Strict sandbox helpers ---
 
@@ -268,6 +357,7 @@ class WorkbenchService:
             self._saved_path = target.relative_to(self.workspace_root).as_posix()
             self._import_warnings = []
             self._last_export = None
+            self._reset_edit_session()
             return self.get_state()
 
     def open_project_content(self, filename: str, json_text: str) -> dict[str, Any]:
@@ -280,6 +370,7 @@ class WorkbenchService:
             self._saved_path = None
             self._import_warnings = []
             self._last_export = None
+            self._reset_edit_session()
             return self.get_state()
 
     def save_current_project(self, rel_path: str | None = None) -> dict[str, Any]:
@@ -302,6 +393,7 @@ class WorkbenchService:
             )
             self._doc = saved
             self._saved_path = target.relative_to(self.workspace_root).as_posix()
+            self._dirty = False
             return {
                 "saved_path": self._saved_path,
                 "revision": saved.revision,
@@ -397,6 +489,7 @@ class WorkbenchService:
             self._saved_path = None
             self._import_warnings = list(ing.warnings)
             self._last_export = None
+            self._reset_edit_session()
             return self.get_state()
 
     # --- 3. Explicit per-item manual review (no auto-confirm / batch skip) ---
@@ -577,6 +670,7 @@ class WorkbenchService:
         )
         self._doc = updated_doc
         self._last_export = None
+        self._reset_edit_session()
 
     # --- 4. Board preset, strategy & solve ---
 
@@ -600,6 +694,7 @@ class WorkbenchService:
                     }
                 )
                 self._last_export = None
+                self._reset_edit_session()
             return self.get_state()
 
     def run_solve(
@@ -607,48 +702,149 @@ class WorkbenchService:
         strategy_profile: str = "easy_solder",
         timeout_sec: float = 15.0,
         seed: int = 42,
+        *,
+        expected_edit_epoch: int | None = None,
     ) -> dict[str, Any]:
-        """Run solver strictly with confirm_verified=False and append candidate."""
+        """Run solver strictly with confirm_verified=False, double-checking edit_epoch outside lock."""
+        if strategy_profile not in ("easy_solder", "signal_layout_first", "compact"):
+            raise ValueError(f"不支持的策略配置: {strategy_profile!r}")
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise ValueError("求解超时必须为数值。")
+        timeout_val = float(timeout_sec)
+        if not math.isfinite(timeout_val) or timeout_val <= 0.5 or timeout_val > 120.0:
+            raise ValueError("求解超时必须在 0.5 ~ 120 秒之间。")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("seed 必须为整数。")
+        seed_val = int(seed)
+        if expected_edit_epoch is not None and (
+            isinstance(expected_edit_epoch, bool) or not isinstance(expected_edit_epoch, int)
+        ):
+            raise ValueError("expected_edit_epoch 必须为整数。")
+
         with self._lock:
             doc = self._require_doc()
-            if strategy_profile not in ("easy_solder", "signal_layout_first", "compact"):
-                raise ValueError(f"不支持的策略配置: {strategy_profile!r}")
-            timeout_val = float(timeout_sec)
-            if timeout_val <= 0.5 or timeout_val > 120.0:
-                raise ValueError("求解超时必须在 0.5 ~ 120 秒之间。")
-            seed_val = int(seed)
+            if expected_edit_epoch is not None and expected_edit_epoch != self._edit_epoch:
+                raise EditConflictError(
+                    f"编辑代际已过期（期望 edit_epoch={expected_edit_epoch}，当前为 {self._edit_epoch}），请刷新后重试。"
+                )
+            source_epoch = self._edit_epoch
+            source_project_id = doc.project_id
+            source_doc_ref = doc
+            work_doc = doc.model_copy(deep=True)
 
-            cand = solve_project(
-                doc,
-                strategy_profile=strategy_profile,  # type: ignore[arg-type]
-                timeout_sec=timeout_val,
-                seed=seed_val,
-                confirm_verified=False,
-            )
+        cand = solve_project(
+            work_doc,
+            strategy_profile=strategy_profile,  # type: ignore[arg-type]
+            timeout_sec=timeout_val,
+            seed=seed_val,
+            confirm_verified=False,
+        )
 
-            existing_ids = {c.candidate_id for c in doc.candidates}
+        with self._lock:
+            cur_doc = self._doc
+            if (
+                cur_doc is None
+                or cur_doc is not source_doc_ref
+                or cur_doc.project_id != source_project_id
+                or self._edit_epoch != source_epoch
+            ):
+                raise EditConflictError(
+                    f"求解期间工程状态已变化（源 edit_epoch={source_epoch}，当前为 {self._edit_epoch}），已放弃写回以防覆盖。"
+                )
+
+            existing_ids = {c.candidate_id for c in cur_doc.candidates}
             if cand.candidate_id in existing_ids:
-                suffix = len(doc.candidates) + 1
+                suffix = len(cur_doc.candidates) + 1
                 new_id = f"{cand.candidate_id}_r{suffix}"
                 while new_id in existing_ids:
                     suffix += 1
                     new_id = f"{cand.candidate_id}_r{suffix}"
                 cand = cand.model_copy(update={"candidate_id": new_id})
 
-            updated_guide = doc.soldering_guide
+            updated_guide = cur_doc.soldering_guide
             if (
                 updated_guide is not None
                 and updated_guide.candidate_content_hash != cand.candidate_content_hash
             ):
                 updated_guide = updated_guide.model_copy(update={"is_outdated": True})
 
-            self._doc = doc.model_copy(
+            self._doc = cur_doc.model_copy(
                 update={
-                    "candidates": [*doc.candidates, cand],
+                    "candidates": [*cur_doc.candidates, cand],
                     "active_candidate_id": cand.candidate_id,
                     "soldering_guide": updated_guide,
                 }
             )
+            self._edit_epoch += 1
+            self._dirty = True
+            return self.get_state()
+
+    def reroute_active_candidate(
+        self,
+        *,
+        mode: str = "unrouted_only",
+        target_nets: list[str] | None = None,
+        timeout_sec: float = 5.0,
+        expected_edit_epoch: int | None = None,
+    ) -> dict[str, Any]:
+        """Run incremental or full-keep-placements reroute outside lock with double edit_epoch guard."""
+        if not isinstance(mode, str) or mode not in (
+            "unrouted_only",
+            "affected_nets",
+            "full_keep_placements",
+        ):
+            raise ValueError(
+                f"不支持的重布模式: {mode!r}；仅支持 ['affected_nets', 'full_keep_placements', 'unrouted_only']。"
+            )
+        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)):
+            raise ValueError("timeout_sec 必须为数值。")
+        timeout_val = float(timeout_sec)
+        if not math.isfinite(timeout_val) or timeout_val < 0.5 or timeout_val > 60.0:
+            raise ValueError("重布超时 timeout_sec 必须在 0.5 ~ 60.0 秒之间。")
+        if expected_edit_epoch is not None and (
+            isinstance(expected_edit_epoch, bool) or not isinstance(expected_edit_epoch, int)
+        ):
+            raise ValueError("expected_edit_epoch 必须为整数。")
+        if target_nets is not None:
+            if not isinstance(target_nets, list) or not all(
+                isinstance(item, str) for item in target_nets
+            ):
+                raise ValueError("target_nets 必须为字符串列表。")
+
+        with self._lock:
+            doc = self._require_doc()
+            if expected_edit_epoch is not None and expected_edit_epoch != self._edit_epoch:
+                raise EditConflictError(
+                    f"编辑代际已过期（期望 edit_epoch={expected_edit_epoch}，当前为 {self._edit_epoch}），请刷新后重试。"
+                )
+            source_epoch = self._edit_epoch
+            source_project_id = doc.project_id
+            source_doc_ref = doc
+            before_snap = self._capture_edit_snapshot(doc)
+            work_doc = doc.model_copy(deep=True)
+
+        res = apply_incremental_reroute(
+            work_doc,
+            mode=mode,
+            target_nets=target_nets,
+            timeout_sec=timeout_val,
+        )
+
+        with self._lock:
+            cur_doc = self._doc
+            if (
+                cur_doc is None
+                or cur_doc is not source_doc_ref
+                or cur_doc.project_id != source_project_id
+                or self._edit_epoch != source_epoch
+            ):
+                raise EditConflictError(
+                    f"局部重布期间工程状态已变化（源 edit_epoch={source_epoch}，当前为 {self._edit_epoch}），已放弃写回以防覆盖。"
+                )
+            self._push_undo_snapshot(before_snap)
+            self._doc = res.doc
+            if res.source_candidate_id is not None:
+                self._source_candidate_by_edit_id[res.candidate_id] = res.source_candidate_id
             return self.get_state()
 
     def select_candidate(self, candidate_id: str) -> dict[str, Any]:
@@ -658,6 +854,120 @@ class WorkbenchService:
             if not any(c.candidate_id == candidate_id for c in doc.candidates):
                 raise ValueError(f"未找到候选方案: {candidate_id!r}")
             self._doc = doc.model_copy(update={"active_candidate_id": candidate_id})
+            return self.get_state()
+
+    # --- 4b. Interactive component edit, lock, and dual-stack undo/redo ---
+
+    def edit_component(
+        self,
+        *,
+        refdes: str,
+        origin: dict[str, Any] | None = None,
+        rotation: int | None = None,
+        variant_id: str | None = None,
+        pin_swap_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Apply a single component geometry edit with Copy-on-Edit and bounded undo stack."""
+        with self._lock:
+            doc = self._require_doc()
+            before_snap = self._capture_edit_snapshot(doc)
+            res = apply_component_edit(
+                doc,
+                refdes=refdes,
+                origin=origin,
+                rotation=rotation,
+                variant_id=variant_id,
+                pin_swap_map=pin_swap_map,
+            )
+            self._push_undo_snapshot(before_snap)
+            self._doc = res.doc
+            if res.source_candidate_id is not None:
+                self._source_candidate_by_edit_id[res.candidate_id] = res.source_candidate_id
+            return self.get_state()
+
+    def lock_component(self, *, refdes: str, locked: bool) -> dict[str, Any]:
+        """Lock or unlock a component on an edit candidate and record in undo stack."""
+        with self._lock:
+            doc = self._require_doc()
+            before_snap = self._capture_edit_snapshot(doc)
+            res = apply_lock_component(doc, refdes=refdes, locked=locked)
+            self._push_undo_snapshot(before_snap)
+            self._doc = res.doc
+            if res.source_candidate_id is not None:
+                self._source_candidate_by_edit_id[res.candidate_id] = res.source_candidate_id
+            return self.get_state()
+
+    def add_manual_route(
+        self,
+        *,
+        route_type: str,
+        net_id: str,
+        points: list[dict[str, Any]],
+        routing_method: str | None = None,
+    ) -> dict[str, Any]:
+        """Add a manual route on an edit candidate and push onto the shared undo/redo stack."""
+        with self._lock:
+            doc = self._require_doc()
+            before_snap = self._capture_edit_snapshot(doc)
+            res = apply_add_manual_route(
+                doc,
+                route_type=route_type,
+                net_id=net_id,
+                points=points,
+                routing_method=routing_method,
+            )
+            self._push_undo_snapshot(before_snap)
+            self._doc = res.doc
+            if res.source_candidate_id is not None:
+                self._source_candidate_by_edit_id[res.candidate_id] = res.source_candidate_id
+            return self.get_state()
+
+    def delete_manual_route(self, *, route_type: str, route_id: str) -> dict[str, Any]:
+        """Delete an authoritative route on an edit candidate and push onto the shared undo/redo stack."""
+        with self._lock:
+            doc = self._require_doc()
+            before_snap = self._capture_edit_snapshot(doc)
+            res = apply_delete_manual_route(
+                doc,
+                route_type=route_type,
+                route_id=route_id,
+            )
+            self._push_undo_snapshot(before_snap)
+            self._doc = res.doc
+            if res.source_candidate_id is not None:
+                self._source_candidate_by_edit_id[res.candidate_id] = res.source_candidate_id
+            return self.get_state()
+
+    def undo_edit(self) -> dict[str, Any]:
+        """Undo the most recent interactive edit or lock operation."""
+        with self._lock:
+            doc = self._require_doc()
+            if not self._undo_stack:
+                raise ValueError("没有可撤销的编辑操作。")
+            cur_snap = self._capture_edit_snapshot(doc)
+            prev_snap = self._undo_stack.pop()
+            self._redo_stack.append(cur_snap)
+            if len(self._redo_stack) > self._max_history:
+                self._redo_stack.pop(0)
+            self._doc = self._restore_edit_snapshot(doc, prev_snap)
+            self._edit_epoch += 1
+            self._dirty = True
+            return self.get_state()
+
+    def redo_edit(self) -> dict[str, Any]:
+        """Redo the most recently undone interactive edit or lock operation."""
+        with self._lock:
+            doc = self._require_doc()
+            if not self._redo_stack:
+                raise ValueError("没有可重做的编辑操作。")
+            cur_snap = self._capture_edit_snapshot(doc)
+            next_snap = self._redo_stack.pop()
+            self._undo_stack.append(cur_snap)
+            if len(self._undo_stack) > self._max_history:
+                self._undo_stack.pop(0)
+            self._doc = self._restore_edit_snapshot(doc, next_snap)
+            self._edit_epoch += 1
+            self._dirty = True
             return self.get_state()
 
     # --- 5. SVG / 3D preview & DRC risk location ---
@@ -929,6 +1239,18 @@ class WorkbenchService:
                     "active_candidate_id": None,
                     "active_drc": None,
                     "placements_overlay": [],
+                    "routes_overlay": [],
+                    "ratsnest": [],
+                    "locked_placements": [],
+                    "edit_session": {
+                        "can_undo": False,
+                        "can_redo": False,
+                        "undo_depth": 0,
+                        "redo_depth": 0,
+                        "dirty": False,
+                        "edit_epoch": self._edit_epoch,
+                        "source_candidate_id": None,
+                    },
                     "bom_preview": [],
                     "last_export": None,
                     **options,
@@ -1041,6 +1363,8 @@ class WorkbenchService:
                 candidates_out.append(
                     {
                         "candidate_id": c.candidate_id,
+                        "candidate_revision": c.candidate_revision,
+                        "candidate_content_hash": c.candidate_content_hash,
                         "strategy_profile": c.strategy_profile,
                         "solve_status": c.solve_status,
                         "solderability_status": c.evaluation.solderability_status,
@@ -1054,6 +1378,7 @@ class WorkbenchService:
 
             active_drc_out: dict[str, Any] | None = None
             placements_overlay: list[dict[str, Any]] = []
+            routes_overlay: list[dict[str, Any]] = []
             prototype_verified = False
             prototype_verification_detail: dict[str, Any] | None = None
 
@@ -1134,6 +1459,8 @@ class WorkbenchService:
 
                 active_drc_out = {
                     "candidate_id": active_cand.candidate_id,
+                    "candidate_revision": active_cand.candidate_revision,
+                    "candidate_content_hash": active_cand.candidate_content_hash,
                     "strategy_profile": active_cand.strategy_profile,
                     "solve_status": active_cand.solve_status,
                     "drc_passed": live_eval.drc_passed,
@@ -1153,8 +1480,37 @@ class WorkbenchService:
                     "violations": violations_out,
                 }
 
-                comp_val_by_ref = {c.refdes: c.value for c in doc.netlist.components}
+                comp_by_ref = {c.refdes: c for c in doc.netlist.components}
+                locked_refdes_set = {lp.refdes for lp in doc.constraints.locked_placements}
                 for pl in sorted(active_cand.placements, key=lambda p: p.refdes):
+                    comp = comp_by_ref.get(pl.refdes)
+                    part_def = doc.parts.get(comp.part_def_id) if comp is not None else None
+                    fp_def = doc.footprints.get(comp.footprint_id) if comp is not None else None
+                    variant = (
+                        next((v for v in fp_def.mounting_variants if v.variant_id == pl.variant_id), None)
+                        if fp_def is not None
+                        else None
+                    )
+                    norm_swap = normalize_pin_swap_map(pl.pin_swap_map)
+                    available_variants = (
+                        [v.variant_id for v in fp_def.mounting_variants]
+                        if fp_def is not None
+                        else [pl.variant_id]
+                    )
+                    if comp is not None and part_def is not None and variant is not None:
+                        available_pin_swaps = _candidate_pin_swaps(comp, part_def, variant)
+                        if norm_swap not in available_pin_swaps:
+                            available_pin_swaps = [norm_swap, *available_pin_swaps]
+                    else:
+                        available_pin_swaps = [norm_swap]
+                    keepout_rect_mm = (
+                        gk.transform_local_rect_to_board_mm(
+                            variant.clearance_keepout_mm, pl.origin, pl.rotation, doc.board
+                        ).model_dump(mode="json")
+                        if variant is not None and variant.clearance_keepout_mm is not None
+                        else None
+                    )
+
                     pins_loc: list[dict[str, Any]] = []
                     for lpin, pt in sorted(pl.pin_grid_map.items()):
                         f_mm = gk.grid_to_mm(pt, doc.board)
@@ -1171,10 +1527,20 @@ class WorkbenchService:
                     placements_overlay.append(
                         {
                             "refdes": pl.refdes,
-                            "value": comp_val_by_ref.get(pl.refdes, ""),
+                            "value": comp.value if comp is not None else "",
                             "variant_id": pl.variant_id,
                             "rotation": pl.rotation,
+                            "origin": {"x": pl.origin.x, "y": pl.origin.y},
                             "origin_label": gk.format_grid_label(pl.origin, doc.board),
+                            "is_locked": bool(pl.is_locked or pl.refdes in locked_refdes_set),
+                            "pin_swap_map": norm_swap,
+                            "available_variants": available_variants,
+                            "available_pin_swaps": available_pin_swaps,
+                            "body_rects_mm": [r.model_dump(mode="json") for r in pl.occupied_body_rects_mm],
+                            "keepout_rect_mm": keepout_rect_mm,
+                            "header_interface_mode": (
+                                comp.header_interface_mode if comp is not None else None
+                            ),
                             "pins": pins_loc,
                         }
                     )
@@ -1183,7 +1549,76 @@ class WorkbenchService:
                     item.model_dump(mode="json")
                     for item in _build_bom_summary(doc, active_cand)
                 ]
+                ratsnest_out = compute_ratsnest_edges(doc, active_cand)
+
+                def _serialize_route_entry(
+                    r_type: str,
+                    r_id: str,
+                    n_id: str,
+                    r_method: str,
+                    pts: list[GridPoint],
+                ) -> dict[str, Any]:
+                    pts_grid: list[dict[str, int]] = []
+                    front_mm: list[dict[str, float]] = []
+                    back_mm: list[dict[str, float]] = []
+                    for pt in pts:
+                        fm = gk.grid_to_mm(pt, doc.board)
+                        bm = gk.front_to_back_mm(fm, doc.board)
+                        pts_grid.append({"x": pt.x, "y": pt.y})
+                        front_mm.append({"x_mm": round(fm.x_mm, 3), "y_mm": round(fm.y_mm, 3)})
+                        back_mm.append({"x_mm": round(bm.x_mm, 3), "y_mm": round(bm.y_mm, 3)})
+                    return {
+                        "route_type": r_type,
+                        "route_id": r_id,
+                        "net_id": n_id,
+                        "routing_method": r_method,
+                        "points_grid": pts_grid,
+                        "front_mm": front_mm,
+                        "back_mm": back_mm,
+                    }
+
+                for tr in active_cand.routing.bottom_bare_traces:
+                    routes_overlay.append(
+                        _serialize_route_entry(
+                            "bottom_bare",
+                            tr.trace_id,
+                            tr.net_id,
+                            tr.routing_method,
+                            list(tr.path_points),
+                        )
+                    )
+                for br in active_cand.routing.bent_lead_bridges:
+                    routes_overlay.append(
+                        _serialize_route_entry(
+                            "bent_lead",
+                            br.bridge_id,
+                            br.net_id,
+                            "bent_lead",
+                            list(br.path_points),
+                        )
+                    )
+                for jp in active_cand.routing.top_insulated_jumpers:
+                    routes_overlay.append(
+                        _serialize_route_entry(
+                            "top_insulated",
+                            jp.jumper_id,
+                            jp.net_id,
+                            jp.wire_spec,
+                            list(jp.waypoints),
+                        )
+                    )
+                for wire in active_cand.routing.bottom_insulated_wires:
+                    routes_overlay.append(
+                        _serialize_route_entry(
+                            "bottom_insulated",
+                            wire.wire_id,
+                            wire.net_id,
+                            wire.wire_spec,
+                            list(wire.waypoints),
+                        )
+                    )
             else:
+                ratsnest_out = []
                 dummy_cand = LayoutCandidate(
                     candidate_id="preview_only",
                     candidate_content_hash="0" * 64,
@@ -1208,6 +1643,14 @@ class WorkbenchService:
                     item.model_dump(mode="json")
                     for item in _build_bom_summary(doc, dummy_cand)
                 ]
+
+            source_candidate_id: str | None = None
+            if active_cand is not None:
+                source_candidate_id = self._source_candidate_by_edit_id.get(active_cand.candidate_id)
+                if source_candidate_id is None and is_edit_candidate_id(active_cand.candidate_id):
+                    source_candidate_id = infer_source_candidate_id(
+                        active_cand.candidate_id, doc.candidates
+                    )
 
             return {
                 "has_project": True,
@@ -1242,6 +1685,20 @@ class WorkbenchService:
                 "active_candidate_id": active_cand.candidate_id if active_cand else None,
                 "active_drc": active_drc_out,
                 "placements_overlay": placements_overlay,
+                "routes_overlay": routes_overlay,
+                "ratsnest": ratsnest_out,
+                "locked_placements": [
+                    lp.model_dump(mode="json") for lp in doc.constraints.locked_placements
+                ],
+                "edit_session": {
+                    "can_undo": len(self._undo_stack) > 0,
+                    "can_redo": len(self._redo_stack) > 0,
+                    "undo_depth": len(self._undo_stack),
+                    "redo_depth": len(self._redo_stack),
+                    "dirty": self._dirty,
+                    "edit_epoch": self._edit_epoch,
+                    "source_candidate_id": source_candidate_id,
+                },
                 "bom_preview": bom_preview,
                 "last_export": self._last_export,
                 **options,

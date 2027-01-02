@@ -10,7 +10,7 @@ from pydantic import Field, model_validator
 from perfpilot import geometry_kernel
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import SCHEMA_VERSION, GridPoint, PerfModel, compute_sha256_jcs
-from perfpilot.models.constraints import DesignConstraints
+from perfpilot.models.constraints import DesignConstraints, LockedPlacement, normalize_pin_swap_map
 from perfpilot.models.guide import SolderingGuide
 from perfpilot.models.layout import LayoutCandidate, ScoringConfig
 from perfpilot.models.netlist import CanonicalNetlist, InstanceOverrides
@@ -224,6 +224,13 @@ def validate_pin_swap_map(
             )
 
 
+def _dump_locked_placement(lp: LockedPlacement) -> dict[str, Any]:
+    dumped = lp.model_dump(mode="json", exclude_none=True)
+    if "pin_swap_map" in dumped:
+        dumped["pin_swap_map"] = normalize_pin_swap_map(dumped["pin_swap_map"])
+    return dumped
+
+
 def _extract_effective_constraints(constraints: DesignConstraints) -> dict[str, Any]:
     """Filter DesignConstraints to only confirmed/effective rules for content hashing (4.8 A)."""
     return {
@@ -242,7 +249,7 @@ def _extract_effective_constraints(constraints: DesignConstraints) -> dict[str, 
         ],
         "net_routing_rules": [r.model_dump(mode="json") for r in constraints.net_routing_rules],
         "test_points": [t.model_dump(mode="json") for t in constraints.test_points],
-        "locked_placements": [lp.model_dump(mode="json") for lp in constraints.locked_placements],
+        "locked_placements": [_dump_locked_placement(lp) for lp in constraints.locked_placements],
         "craft_preferences": constraints.craft_preferences.model_dump(mode="json"),
     }
 
@@ -329,6 +336,26 @@ class ProjectDocument(PerfModel):
             raise ValueError(
                 f"active_candidate_id {self.active_candidate_id!r} not found in candidates"
             )
+
+        for lp in self.constraints.locked_placements:
+            comp = comp_by_refdes.get(lp.refdes)
+            if comp is None:
+                raise ValueError(
+                    f"LockedPlacement references unknown refdes {lp.refdes!r}"
+                )
+            part_def = self.parts[comp.part_def_id]
+            fp_def = self.footprints[comp.footprint_id]
+            variant = next(
+                (v for v in fp_def.mounting_variants if v.variant_id == lp.variant_id),
+                None,
+            )
+            if variant is None:
+                raise ValueError(
+                    f"LockedPlacement {lp.refdes!r} references unknown variant_id {lp.variant_id!r} "
+                    f"in footprint {fp_def.footprint_id!r}"
+                )
+            if lp.pin_swap_map is not None:
+                validate_pin_swap_map(part_def, variant, lp.pin_swap_map, comp.instance_overrides)
 
         # 4.11 #5.1-#5.6: Validate every LayoutCandidate's placements & routing bindings against geometry_kernel
         pin_nets_by_ref_lpin: dict[tuple[str, str], set[str]] = {}

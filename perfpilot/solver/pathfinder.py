@@ -9,11 +9,13 @@ with controlled fallback to Layer 2 (Bottom 30AWG insulated OK wires) only when 
 from __future__ import annotations
 
 import heapq
+import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from perfpilot import geometry_kernel as gk
+from perfpilot.drc.grid_state import project_board_state
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import GridPoint, RectMM
 from perfpilot.models.constraints import DesignConstraints, NetRule
@@ -21,6 +23,7 @@ from perfpilot.models.layout import (
     BottomBareTrace,
     BottomInsulatedWire,
     PlacementItem,
+    RoutingSolution,
     StrategyProfile,
     TopInsulatedJumper,
     UnroutedNet,
@@ -29,6 +32,35 @@ from perfpilot.models.netlist import CanonicalNetlist, NetDef
 from perfpilot.models.parts import ApproachConeSide, FootprintDef, MountingVariant, PartDefinition
 
 _DIRS: tuple[tuple[int, int], ...] = ((1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+def _max_prefixed_index(prefix: str, ids: Iterable[str]) -> int:
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+    best = 0
+    for item in ids:
+        m = pat.match(item)
+        if m is not None:
+            val = int(m.group(1))
+            if val > best:
+                best = val
+    return best
+
+
+def _next_available_id(prefix: str, cur_idx: int, used_ids: set[str]) -> tuple[str, int]:
+    idx = cur_idx
+    cand = f"{prefix}{idx:04d}"
+    while cand in used_ids:
+        idx += 1
+        cand = f"{prefix}{idx:04d}"
+    used_ids.add(cand)
+    return cand, idx + 1
+
+
+def _is_ortho_waypoints(wps: Sequence[GridPoint]) -> bool:
+    return all(
+        wps[i].x == wps[i - 1].x or wps[i].y == wps[i - 1].y
+        for i in range(1, len(wps))
+    )
 
 
 def compress_grid_waypoints(cells: Sequence[int], cols: int) -> list[GridPoint]:
@@ -215,8 +247,10 @@ def run_pathfinder_routing(
     critical_solder_attachments: int | None = None,
     deadline: float | None = None,
     max_negotiation_iters: int = 14,
+    target_nets: set[str] | None = None,
+    fixed_routing: RoutingSolution | None = None,
 ) -> PathfinderResult:
-    """Execute PathFinder negotiated-congestion routing across all normal nets."""
+    """Execute PathFinder negotiated-congestion routing across all normal nets (or target_nets when incremental)."""
     rows, cols = board.rows, board.cols
     n_cells = rows * cols
     craft = constraints.craft_preferences
@@ -447,12 +481,15 @@ def run_pathfinder_routing(
 
     # Build terminal groups for each routable net
     # Note: pins in an internal_shorted_pin_groups equivalence class are already internally connected!
+    target_net_set: set[str] | None = set(target_nets) if target_nets is not None else None
     routable_nets: list[NetDef] = []
     net_terminal_groups: dict[str, list[list[int]]] = {}
     unrouted_initial: list[UnroutedNet] = []
 
     for net in netlist.nets:
         if net.net_status == "single_pin_floating":
+            continue
+        if target_net_set is not None and net.net_id not in target_net_set:
             continue
         raw_cells: list[int] = []
         missing = False
@@ -523,6 +560,227 @@ def run_pathfinder_routing(
     top_cell_owners: list[dict[str, int]] = [{} for _ in range(n_cells)]  # cell -> {net_id: top_seg_count}
     ok_cell_users: list[int] = [0] * n_cells  # total bottom OK wire segments touching cell
     extra_att_count: list[int] = [0] * n_cells  # non-pin wire attachments at pad
+
+    # Incremental-mode preserved occupancy & ID collision avoidance (empty when fixed_routing is None -> zero drift)
+    preserved_occupied_holes: set[int] = set()
+    preserved_solder_bridge_cells: dict[int, set[str]] = {}
+    preserved_top_tuples: list[tuple[list[GridPoint], str, float]] = []
+    preserved_ok_tuples: list[tuple[list[GridPoint], str, float]] = []
+    preserved_ok_height: list[float] = []
+    preserved_ok_count: list[int] = []
+    has_non_ortho_preserved_top = False
+    has_non_ortho_preserved_ok = False
+    preserved_bare_by_cell: dict[int, set[str]] = {}
+    preserved_bare_ids_by_cell: dict[int, list[str]] = {}
+    used_trace_ids: set[str] = set()
+    used_jumper_ids: set[str] = set()
+    used_wire_ids: set[str] = set()
+
+    if fixed_routing is not None and target_net_set is not None:
+        preserved_bare = [tr for tr in fixed_routing.bottom_bare_traces if tr.net_id not in target_net_set]
+        preserved_bent = [br for br in fixed_routing.bent_lead_bridges if br.net_id not in target_net_set]
+        preserved_jumpers = [jp for jp in fixed_routing.top_insulated_jumpers if jp.net_id not in target_net_set]
+        preserved_ok = [w for w in fixed_routing.bottom_insulated_wires if w.net_id not in target_net_set]
+        preserved_tps_raw = [tp for tp in fixed_routing.test_point_pads if tp.net_id not in target_net_set]
+
+        used_trace_ids = {tr.trace_id for tr in preserved_bare}
+        used_jumper_ids = {jp.jumper_id for jp in preserved_jumpers}
+        used_wire_ids = {w.wire_id for w in preserved_ok}
+
+        provisional_preserved = RoutingSolution(
+            bottom_bare_traces=preserved_bare,
+            bent_lead_bridges=preserved_bent,
+            top_insulated_jumpers=preserved_jumpers,
+            bottom_insulated_wires=preserved_ok,
+            net_tie_realizations=list(fixed_routing.net_tie_realizations),
+            test_point_pads=[],
+            physical_segments=[],
+            solder_joints=[],
+            unrouted_nets=[],
+        )
+        provisional_proj = project_board_state(
+            board, netlist, parts, footprints, placements, provisional_preserved
+        )
+        gnd_net_ids = {n.net_id for n in netlist.nets if n.net_class == "ground"}
+        valid_preserved_tps = []
+        for tp in preserved_tps_raw:
+            if not gk.is_in_bounds(tp.pad, board):
+                continue
+            if tp.net_id not in provisional_proj.pad_nets.get(tp.pad, set()):
+                continue
+            if tp.paired_gnd_pad is not None:
+                if not gk.is_in_bounds(tp.paired_gnd_pad, board):
+                    continue
+                if not (provisional_proj.pad_nets.get(tp.paired_gnd_pad, set()) & gnd_net_ids):
+                    continue
+            valid_preserved_tps.append(tp)
+
+        if valid_preserved_tps:
+            provisional_preserved.test_point_pads = valid_preserved_tps
+            preserved_proj = project_board_state(
+                board, netlist, parts, footprints, placements, provisional_preserved
+            )
+        else:
+            preserved_proj = provisional_proj
+
+        # Pre-seed exact preserved solder attachments (endpoints, T/X junctions, bent leads, jumpers, OK wires, dedicated TPs)
+        for pt, atts in preserved_proj.solder_attachments.items():
+            if gk.is_in_bounds(pt, board):
+                c = pt.y * cols + pt.x
+                pres_extra = max(0, len(atts) - base_pin_att[c])
+                if pres_extra > 0:
+                    extra_att_count[c] += pres_extra
+
+        preserved_bare_touch: dict[int, int] = {}
+        for tr in preserved_bare:
+            exp = gk.expand_ortho_grid_path(tr.path_points)
+            seen_tr: set[int] = set()
+            for pt in exp:
+                if not gk.is_in_bounds(pt, board):
+                    continue
+                c = pt.y * cols + pt.x
+                pad_users[c][tr.net_id] = pad_users[c].get(tr.net_id, 0) + 1
+                fixed_pad_nets.setdefault(c, set()).add(tr.net_id)
+                preserved_bare_by_cell.setdefault(c, set()).add(tr.net_id)
+                preserved_bare_ids_by_cell.setdefault(c, []).append(tr.trace_id)
+                if c not in seen_tr:
+                    seen_tr.add(c)
+                    preserved_bare_touch[c] = preserved_bare_touch.get(c, 0) + 1
+                if tr.routing_method == "solder_bridge":
+                    bare_soldered_users[c][tr.net_id] = bare_soldered_users[c].get(tr.net_id, 0) + 1
+                    preserved_solder_bridge_cells.setdefault(c, set()).add(tr.net_id)
+                elif (
+                    pt == tr.start_pad
+                    or pt == tr.end_pad
+                    or c in pin_holes
+                    or len(preserved_proj.solder_attachments.get(pt, ())) >= 2
+                ):
+                    bare_soldered_users[c][tr.net_id] = bare_soldered_users[c].get(tr.net_id, 0) + 1
+
+        for br in preserved_bent:
+            exp = gk.expand_ortho_grid_path(br.path_points)
+            seen_br: set[int] = set()
+            for idx_pt, pt in enumerate(exp):
+                if not gk.is_in_bounds(pt, board):
+                    continue
+                c = pt.y * cols + pt.x
+                pad_users[c][br.net_id] = pad_users[c].get(br.net_id, 0) + 1
+                fixed_pad_nets.setdefault(c, set()).add(br.net_id)
+                preserved_bare_by_cell.setdefault(c, set()).add(br.net_id)
+                if c not in seen_br:
+                    seen_br.add(c)
+                    preserved_bare_touch[c] = preserved_bare_touch.get(c, 0) + 1
+                if (
+                    idx_pt == 0
+                    or idx_pt == len(exp) - 1
+                    or c in pin_holes
+                    or len(preserved_proj.solder_attachments.get(pt, ())) >= 2
+                ):
+                    bare_soldered_users[c][br.net_id] = bare_soldered_users[c].get(br.net_id, 0) + 1
+
+        for c, t_cnt in preserved_bare_touch.items():
+            if t_cnt >= 2:
+                for p_nid in preserved_bare_by_cell.get(c, ()):
+                    bare_soldered_users[c][p_nid] = bare_soldered_users[c].get(p_nid, 0) + 1
+
+        non_ortho_top_segs_mm: list[tuple[gk.PointMM, gk.PointMM]] = []
+        for jp in preserved_jumpers:
+            wps = list(jp.waypoints) if len(jp.waypoints) >= 2 else [jp.start_hole, jp.end_hole]
+            preserved_top_tuples.append((wps, jp.net_id, jp.height_mm))
+            for end_pt in (jp.start_hole, jp.end_hole):
+                if gk.is_in_bounds(end_pt, board):
+                    ec = end_pt.y * cols + end_pt.x
+                    preserved_occupied_holes.add(ec)
+                    hole_via_users[ec][jp.net_id] = hole_via_users[ec].get(jp.net_id, 0) + 1
+                    fixed_pad_nets.setdefault(ec, set()).add(jp.net_id)
+                    pad_users[ec][jp.net_id] = pad_users[ec].get(jp.net_id, 0) + 1
+                    bare_soldered_users[ec][jp.net_id] = bare_soldered_users[ec].get(jp.net_id, 0) + 1
+                    preserved_bare_by_cell.setdefault(ec, set()).add(jp.net_id)
+            if _is_ortho_waypoints(wps):
+                for pt in gk.expand_ortho_grid_path(wps):
+                    if gk.is_in_bounds(pt, board):
+                        c = pt.y * cols + pt.x
+                        top_cell_users[c] += 1
+                        top_cell_owners[c][jp.net_id] = top_cell_owners[c].get(jp.net_id, 0) + 1
+            else:
+                has_non_ortho_preserved_top = True
+                for end_pt in (jp.start_hole, jp.end_hole):
+                    if gk.is_in_bounds(end_pt, board):
+                        ec = end_pt.y * cols + end_pt.x
+                        top_cell_users[ec] += 1
+                        top_cell_owners[ec][jp.net_id] = top_cell_owners[ec].get(jp.net_id, 0) + 1
+                pts_mm_jp = [gk.grid_to_mm(wp, board) for wp in wps]
+                for i_seg in range(len(pts_mm_jp) - 1):
+                    non_ortho_top_segs_mm.append((pts_mm_jp[i_seg], pts_mm_jp[i_seg + 1]))
+
+        if non_ortho_top_segs_mm:
+            pts_mm_grid = [
+                gk.grid_to_mm(GridPoint(x=cell_x[c], y=cell_y[c]), board) for c in range(n_cells)
+            ]
+            mut_top_edges = [list(flags) for flags in top_edge_ok]
+            for c in range(n_cells):
+                p1 = pts_mm_grid[c]
+                for d_idx, nc in cell_dir_neighbors[c]:
+                    if not mut_top_edges[c][d_idx] or nc < c:
+                        continue
+                    p2 = pts_mm_grid[nc]
+                    if any(
+                        gk.segment_to_segment_distance_mm(p1, p2, qa, qb) <= 1e-6
+                        for qa, qb in non_ortho_top_segs_mm
+                    ):
+                        mut_top_edges[c][d_idx] = False
+                        mut_top_edges[nc][d_idx ^ 1] = False
+            top_edge_ok = [(f[0], f[1], f[2], f[3]) for f in mut_top_edges]
+
+        if preserved_ok:
+            preserved_ok_height = [0.0] * n_cells
+            preserved_ok_count = [0] * n_cells
+            for wire in preserved_ok:
+                wps = list(wire.waypoints) if len(wire.waypoints) >= 2 else [wire.start_pad, wire.end_pad]
+                preserved_ok_tuples.append((wps, wire.net_id, wire.height_mm))
+                for end_pt in (wire.start_pad, wire.end_pad):
+                    if gk.is_in_bounds(end_pt, board):
+                        ec = end_pt.y * cols + end_pt.x
+                        fixed_pad_nets.setdefault(ec, set()).add(wire.net_id)
+                if _is_ortho_waypoints(wps):
+                    for pt in gk.expand_ortho_grid_path(wps):
+                        if gk.is_in_bounds(pt, board):
+                            c = pt.y * cols + pt.x
+                            ok_cell_users[c] += 1
+                            preserved_ok_count[c] += 1
+                            preserved_ok_height[c] += wire.height_mm
+                else:
+                    has_non_ortho_preserved_ok = True
+                    for end_pt in (wire.start_pad, wire.end_pad):
+                        if gk.is_in_bounds(end_pt, board):
+                            ec = end_pt.y * cols + end_pt.x
+                            ok_cell_users[ec] += 1
+                            preserved_ok_count[ec] += 1
+                            preserved_ok_height[ec] += wire.height_mm
+
+        for tp in valid_preserved_tps:
+            if tp.realization_mode == "dedicated_pin" and gk.is_in_bounds(tp.pad, board):
+                tc = tp.pad.y * cols + tp.pad.x
+                preserved_occupied_holes.add(tc)
+                hole_via_users[tc][tp.net_id] = hole_via_users[tc].get(tp.net_id, 0) + 1
+                fixed_pad_nets.setdefault(tc, set()).add(tp.net_id)
+                bare_soldered_users[tc][tp.net_id] = bare_soldered_users[tc].get(tp.net_id, 0) + 1
+                top_cell_blocked[tc] = True
+            if (
+                tp.paired_gnd_pad is not None
+                and tp.paired_gnd_mode == "dedicated_pin"
+                and gk.is_in_bounds(tp.paired_gnd_pad, board)
+            ):
+                gc = tp.paired_gnd_pad.y * cols + tp.paired_gnd_pad.x
+                g_nid = next(
+                    (n for n in preserved_proj.pad_nets.get(tp.paired_gnd_pad, set()) if n in gnd_net_ids),
+                    "GND",
+                )
+                preserved_occupied_holes.add(gc)
+                hole_via_users[gc][g_nid] = hole_via_users[gc].get(g_nid, 0) + 1
+                fixed_pad_nets.setdefault(gc, set()).add(g_nid)
+                bare_soldered_users[gc][g_nid] = bare_soldered_users[gc].get(g_nid, 0) + 1
+                top_cell_blocked[gc] = True
 
     hist_pad = [0.0] * n_cells
     hist_bridge = [0.0] * n_cells
@@ -1358,9 +1616,13 @@ def run_pathfinder_routing(
         risk_cells: set[int] = set()
         for other, pairs_set in cand_by_other.items():
             pair_list = list(pairs_set)
-            # Condition 1: both cells are soldered
+            # Condition 1: both cells are soldered; Condition 2: neighbor is a preserved solder_bridge cell
             for c, nc in pair_list:
-                if c in my_soldered and (nc in pin_holes or other in bare_soldered_users[nc]):
+                if (
+                    c in my_soldered and (nc in pin_holes or other in bare_soldered_users[nc])
+                ) or (
+                    preserved_solder_bridge_cells and other in preserved_solder_bridge_cells.get(nc, ())
+                ):
                     lo, hi = (c, nc) if c < nc else (nc, c)
                     risk_pairs.add((other, lo, hi))
                     risk_cells.add(c)
@@ -1730,12 +1992,31 @@ def run_pathfinder_routing(
                         if strict and tot_att > max_att:
                             continue
                         att_soft = _att_penalty(tot_att, pres_fac)
+                    elif (
+                        fixed_routing is not None
+                        and strict
+                        and nc in pin_holes
+                        and extra_att_count[nc] > 0
+                    ):
+                        mid_att = base_pin_att[nc] + extra_att_count[nc] + local_att.get(nc, 0) + 1
+                        if mid_att > max_att:
+                            continue
+                        att_soft = _att_penalty(mid_att, pres_fac)
 
                     adj_nc = _get_adj(nc)
                     nc_is_soldered = (nc in target_set0) or (nc in pin_holes)
                     nc_sol_risk = _get_sol_risk(nc) if nc_is_soldered else 0
+                    nc_sb_risk = (
+                        sum(
+                            1
+                            for other_sb, nb_sb in adj_nc
+                            if other_sb in preserved_solder_bridge_cells.get(nb_sb, ())
+                        )
+                        if (preserved_solder_bridge_cells and adj_nc)
+                        else 0
+                    )
                     nc_run3 = _triggers_run3(nc, state, adj_nc) if adj_nc else 0
-                    nc_risk = nc_sol_risk + nc_run3
+                    nc_risk = nc_sol_risk + nc_sb_risk + nc_run3
                     if hard_zero_bridge_risk and nc_risk > 0:
                         continue
                     courtesy_pen = (
@@ -1816,6 +2097,7 @@ def run_pathfinder_routing(
                     and not top_cell_blocked[cell]
                     and cell not in pin_holes
                     and cell not in keepout_cells
+                    and cell not in preserved_occupied_holes
                     and cell not in local_via_holes
                 ):
                     hole_occ_cnt = sum(hole_via_users[cell].values()) if hole_via_users[cell] else 0
@@ -1896,6 +2178,7 @@ def run_pathfinder_routing(
                     and not top_cell_blocked[cell]
                     and cell not in pin_holes
                     and cell not in keepout_cells
+                    and cell not in preserved_occupied_holes
                     and cell not in local_via_holes
                 ):
                     foreign = _pad_has_foreign_usage(cell, nid)
@@ -2163,20 +2446,45 @@ def run_pathfinder_routing(
                 if len(users) > 1:
                     exempt = single_pad_exempt.get(c)
                     if exempt is None or not set(users).issubset(exempt):
-                        hard_conflicted_nids.update(users)
-                        hist_pad[c] += 1.2
+                        if target_net_set is None:
+                            hard_conflicted_nids.update(users)
+                            hist_pad[c] += 1.2
+                        else:
+                            t_hits = [u for u in users if u in plans]
+                            if t_hits:
+                                hard_conflicted_nids.update(t_hits)
+                                hist_pad[c] += 1.2
                 v_users = hole_via_users[c]
                 if v_users and sum(v_users.values()) > 1:
-                    hard_conflicted_nids.update(v_users)
-                    hist_hole[c] += 1.8
+                    if target_net_set is None:
+                        hard_conflicted_nids.update(v_users)
+                        hist_hole[c] += 1.8
+                    else:
+                        t_hits = [u for u in v_users if u in plans]
+                        if t_hits:
+                            hard_conflicted_nids.update(t_hits)
+                            hist_hole[c] += 1.8
                 if base_pin_att[c] + extra_att_count[c] > max_att:
-                    hard_conflicted_nids.update(users)
-                    hard_conflicted_nids.update(v_users)
-                    hist_pad[c] += 1.5
-                    hist_hole[c] += 1.5
+                    if target_net_set is None:
+                        hard_conflicted_nids.update(users)
+                        hard_conflicted_nids.update(v_users)
+                        hist_pad[c] += 1.5
+                        hist_hole[c] += 1.5
+                    else:
+                        t_hits = [u for u in users if u in plans] + [u for u in v_users if u in plans]
+                        if t_hits:
+                            hard_conflicted_nids.update(t_hits)
+                            hist_pad[c] += 1.5
+                            hist_hole[c] += 1.5
                 if top_cell_users[c] > max_top_stack:
-                    hist_top[c] += 1.8
-                    hard_conflicted_nids.update(top_cell_owners[c])
+                    if target_net_set is None:
+                        hist_top[c] += 1.8
+                        hard_conflicted_nids.update(top_cell_owners[c])
+                    else:
+                        t_hits = [u for u in top_cell_owners[c] if u in plans]
+                        if t_hits:
+                            hist_top[c] += 1.8
+                            hard_conflicted_nids.update(t_hits)
 
             for net in routable_nets:
                 if not plans[net.net_id].connected:
@@ -2259,7 +2567,7 @@ def run_pathfinder_routing(
     # Double-check exact interval-scan top jumper stacks via geometry_kernel
     def _check_top_stacks_exact(candidate_plan: _NetRoutePlan | None = None) -> set[str]:
         # Fast-path: if checking a newly applied candidate_plan whose top cells have no overlap with other jumpers, skip scan
-        if candidate_plan is not None:
+        if candidate_plan is not None and not has_non_ortho_preserved_top:
             has_shared_top = any(
                 top_cell_users[c] > 1
                 for s in candidate_plan.segments
@@ -2268,7 +2576,9 @@ def run_pathfinder_routing(
             )
             if not has_shared_top:
                 return set()
-        top_items: list[tuple[str, tuple[list[GridPoint], str, float]]] = []
+        top_items: list[tuple[str, tuple[list[GridPoint], str, float]]] = [
+            (p_nid, (p_wps, p_nid, p_h)) for p_wps, p_nid, p_h in preserved_top_tuples
+        ]
         for nid, pl in plans.items():
             for s in pl.segments:
                 if s.layer == 1:
@@ -2280,7 +2590,11 @@ def run_pathfinder_routing(
         bad_nids: set[str] = set()
         for _pt, idxs, tot_h in stacks:
             if len(idxs) > max_top_stack or tot_h > craft.max_top_wire_stack_height_mm + 1e-6:
-                bad_nids.add(top_items[idxs[-1]][0])
+                for rev_idx in reversed(idxs):
+                    cand_nid = top_items[rev_idx][0]
+                    if cand_nid in plans:
+                        bad_nids.add(cand_nid)
+                        break
         return bad_nids
 
     for _ in range(3):
@@ -2350,7 +2664,7 @@ def run_pathfinder_routing(
 
     # === Phase 4: Controlled Bottom 30AWG OK-Wire Helper & Disconnected Fallback ===
     def _current_ok_tuples(exclude_nid: str | None = None, extra_ok: Sequence[tuple[list[int], str]] = ()) -> list[tuple[list[GridPoint], str, float]]:
-        out: list[tuple[list[GridPoint], str, float]] = []
+        out: list[tuple[list[GridPoint], str, float]] = list(preserved_ok_tuples)
         for k_nid, k_pl in plans.items():
             if k_nid == exclude_nid:
                 continue
@@ -2426,8 +2740,13 @@ def run_pathfinder_routing(
                 break
             pd = pdir_ok.get(cur, -1)
             for d_idx, nc in cell_dir_neighbors[cur]:
-                if _cur_ok_occ(nc) >= max_ok_stack:
+                occ_nc = _cur_ok_occ(nc)
+                if occ_nc >= max_ok_stack:
                     continue
+                if preserved_ok_height:
+                    cur_h_nc = preserved_ok_height[nc] + 0.55 * max(0, occ_nc - preserved_ok_count[nc])
+                    if cur_h_nc + 0.55 > craft.max_bottom_wire_stack_height_mm + 1e-6:
+                        continue
                 bend = 0.35 if (pd != -1 and pd != d_idx) else 0.0
                 pin_pen = 0.4 if nc in pin_holes else 0.0
                 access_pen = 0.0
@@ -2456,8 +2775,8 @@ def run_pathfinder_routing(
         path.reverse()
         if max_len is not None and (len(path) - 1) > max_len:
             return None
-        # Fast-path: if no cell along `path` overlaps any existing OK wire, exact stack check cannot fail
-        if any(_cur_ok_occ(c) > 0 for c in path):
+        # Fast-path: if no cell along `path` overlaps any existing OK wire (and no non-ortho preserved OK wire), exact stack check cannot fail
+        if has_non_ortho_preserved_ok or any(_cur_ok_occ(c) > 0 for c in path):
             wps = compress_grid_waypoints(path, cols)
             trial = [*_current_ok_tuples(exclude_nid=exclude_nid_from_stacks, extra_ok=extra_ok_for_stacks), (wps, nid, 0.55)]
             if len(trial) >= 2:
@@ -3677,17 +3996,25 @@ def run_pathfinder_routing(
     bare_traces: list[BottomBareTrace] = []
     top_jumpers: list[TopInsulatedJumper] = []
     bottom_ok_wires: list[BottomInsulatedWire] = []
-    occupied_holes_xy: set[tuple[int, int]] = {(cell_x[c], cell_y[c]) for c in pin_holes}
+    occupied_holes_xy: set[tuple[int, int]] = {
+        (cell_x[c], cell_y[c]) for c in pin_holes
+    } | {
+        (cell_x[c], cell_y[c]) for c in preserved_occupied_holes
+    }
 
-    tr_idx = 1
-    jp_idx = 1
-    ok_idx = 1
+    tr_idx = (_max_prefixed_index("tr_", used_trace_ids) + 1) if used_trace_ids else 1
+    jp_idx = (_max_prefixed_index("jp_", used_jumper_ids) + 1) if used_jumper_ids else 1
+    ok_idx = (_max_prefixed_index("ok_", used_wire_ids) + 1) if used_wire_ids else 1
 
     # Map cells -> bare trace IDs for crossed_trace_ids attribution on OK wires
-    cell_bare_ids: dict[int, list[str]] = {}
+    cell_bare_ids: dict[int, list[str]] = {
+        c: list(ids) for c, ids in preserved_bare_ids_by_cell.items()
+    }
 
     merged_by_net: dict[str, list[_NetSegmentPlan]] = {}
-    all_bare_by_cell: dict[int, set[str]] = {}
+    all_bare_by_cell: dict[int, set[str]] = {
+        c: set(nids) for c, nids in preserved_bare_by_cell.items()
+    }
     for net in routable_nets:
         nid = net.net_id
         segs_m = _merge_bare_segments(plans[nid])
@@ -3738,8 +4065,7 @@ def run_pathfinder_routing(
             wps = compress_grid_waypoints(s.cells, cols)
             grid_steps = len(s.cells) - 1
             if s.layer == 0:
-                tid = f"tr_{tr_idx:04d}"
-                tr_idx += 1
+                tid, tr_idx = _next_available_id("tr_", tr_idx, used_trace_ids)
                 if grid_steps == 1 and _is_safe_1grid_solder_bridge(nid, s.cells[0], s.cells[1]):
                     method = "solder_bridge"
                 else:
@@ -3762,8 +4088,7 @@ def run_pathfinder_routing(
                 for c in s.cells:
                     cell_bare_ids.setdefault(c, []).append(tid)
             else:
-                jid = f"jp_{jp_idx:04d}"
-                jp_idx += 1
+                jid, jp_idx = _next_available_id("jp_", jp_idx, used_jumper_ids)
                 occupied_holes_xy.add((wps[0].x, wps[0].y))
                 occupied_holes_xy.add((wps[-1].x, wps[-1].y))
                 top_jumpers.append(
@@ -3784,8 +4109,7 @@ def run_pathfinder_routing(
         nid = net.net_id
         pl = plans[nid]
         for ok_cells in pl.ok_wires:
-            wid = f"ok_{ok_idx:04d}"
-            ok_idx += 1
+            wid, ok_idx = _next_available_id("ok_", ok_idx, used_wire_ids)
             wps = compress_grid_waypoints(ok_cells, cols)
             crossed = sorted(
                 {

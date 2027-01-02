@@ -15,6 +15,7 @@ import numpy as np
 from perfpilot import geometry_kernel as gk
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import GridPoint, LocalSide, PointMM, RectMM, RotationDeg
+from perfpilot.models.constraints import normalize_pin_swap_map
 from perfpilot.models.layout import FailureReason, PlacementItem, StrategyProfile
 from perfpilot.models.netlist import ComponentInstance
 from perfpilot.models.parts import ApproachConeSide, FootprintDef, MountingVariant, PartDefinition
@@ -274,6 +275,7 @@ def _build_comp_meta(
     allow_upright: bool,
     is_locked: bool,
     locked_variant_id: str | None = None,
+    locked_pin_swap_map: Mapping[str, str] | None = None,
     allow_long_axial_bridge: bool = False,
 ) -> _CompMeta:
     if is_locked and locked_variant_id is not None:
@@ -292,9 +294,12 @@ def _build_comp_meta(
     rotations: tuple[RotationDeg, ...] = (0, 90, 180, 270)
     swaps_per_var: list[list[dict[str, str]]] = []
     rot_data: list[list[_RotData]] = []
+    norm_locked_swap = normalize_pin_swap_map(locked_pin_swap_map)
 
     for var in variants:
-        swaps_per_var.append([{}] if is_locked else _candidate_pin_swaps(comp, part, var))
+        swaps_per_var.append(
+            [dict(norm_locked_swap)] if is_locked else _candidate_pin_swaps(comp, part, var)
+        )
         var_rots: list[_RotData] = []
         for rot in rotations:
             rot_offsets = [
@@ -1245,6 +1250,7 @@ def place_components(
             allow_upright=allow_upright,
             is_locked=lp is not None,
             locked_variant_id=lp.variant_id if lp is not None else None,
+            locked_pin_swap_map=lp.pin_swap_map if lp is not None else None,
             allow_long_axial_bridge=(len(netlist.components) <= 18 and strategy_profile != "compact"),
         )
         metas.append(meta)
@@ -1299,7 +1305,8 @@ def place_components(
                 ]
             )
         phys_pts_xy, body_tuples, court_tuple, keepout_tuple = chk
-        pin_coords = _resolve_pin_coords(meta.logical_pins, phys_pts_xy, {})
+        locked_swap = meta.swaps_per_var[0][0]
+        pin_coords = _resolve_pin_coords(meta.logical_pins, phys_pts_xy, locked_swap)
         slot = _PlacedSlot(
             comp_idx=meta.idx,
             var_idx=0,

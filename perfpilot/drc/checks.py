@@ -10,7 +10,7 @@ from perfpilot import geometry_kernel as gk
 from perfpilot.drc.grid_state import ProjectedBoardState
 from perfpilot.models.board import BoardSpec
 from perfpilot.models.common import GridPoint, PointMM, RectMM
-from perfpilot.models.constraints import DesignConstraints
+from perfpilot.models.constraints import DesignConstraints, normalize_pin_swap_map
 from perfpilot.models.guide import SolderingGuide, format_pin_label
 from perfpilot.models.layout import (
     ActionLevel,
@@ -486,7 +486,23 @@ def run_geometry_drc(
     # 4. Locked placement compliance
     for lp in constraints.locked_placements:
         pl = state.placement_by_refdes.get(lp.refdes)
-        if pl is None or pl.origin != lp.origin or pl.rotation != lp.rotation or pl.variant_id != lp.variant_id:
+        swap_mismatch = (
+            pl is not None
+            and lp.pin_swap_map is not None
+            and normalize_pin_swap_map(pl.pin_swap_map) != normalize_pin_swap_map(lp.pin_swap_map)
+        )
+        if (
+            pl is None
+            or pl.origin != lp.origin
+            or pl.rotation != lp.rotation
+            or pl.variant_id != lp.variant_id
+            or swap_mismatch
+        ):
+            msg = (
+                f"Locked placement pin_swap_map violated for {lp.refdes}"
+                if swap_mismatch
+                else f"Locked placement constraint violated for {lp.refdes}"
+            )
             violations.append(
                 vf.make(
                     code="locked_placement_violation",
@@ -495,7 +511,7 @@ def run_geometry_drc(
                     drc_layer="geometry",
                     risk_origin="actual_contact",
                     category="locked_constraint",
-                    message=f"Locked placement constraint violated for {lp.refdes}",
+                    message=msg,
                     coords=[lp.origin],
                     involved_refdes=[lp.refdes],
                 )
