@@ -548,3 +548,47 @@ def verify_cmd(
         f"continuity={ver.continuity_passed} | power_on={ver.power_on_passed} | "
         f"hash={hash_short} | drc_snapshot={drc_snap} | revision={saved.revision}"
     )
+
+
+@app.command("web")
+def web_cmd(
+    host: str = typer.Option("127.0.0.1", "--host", help="监听主机地址（默认仅本机回环 127.0.0.1）"),
+    port: int = typer.Option(8765, "--port", help="监听端口（默认 8765）"),
+    workspace_root: Path = typer.Option(
+        Path("."), "--workspace-root", "-w", help="工作区根目录（工程与导出沙箱根路径）"
+    ),
+    project: Optional[Path] = typer.Option(
+        None, "--project", "-p", exists=True, help="启动时预加载的 .perfproj.json 工程文件"
+    ),
+    open_browser: bool = typer.Option(
+        False, "--open/--no-open", help="启动后是否在默认浏览器中打开工作台页面"
+    ),
+) -> None:
+    """启动 PerfPilot 本地可视化 Web 工作台（零新增第三方依赖，默认仅监听 127.0.0.1）。"""
+    from perfpilot.web.server import create_workbench_server
+
+    ws_root = workspace_root.resolve()
+    try:
+        server, _ = create_workbench_server(
+            host=host,
+            port=port,
+            workspace_root=ws_root,
+            initial_project_path=project.resolve() if project is not None else None,
+        )
+    except Exception as exc:  # noqa: BLE001
+        typer.echo(f"启动本地工作台失败: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    actual_host, actual_port = server.server_address[:2]
+    url = f"http://{actual_host}:{actual_port}/"
+    typer.echo(f"PerfPilot 本地可视化工作台已启动: {url}")
+    typer.echo(f"工作区根目录: {ws_root}")
+    typer.echo("按 Ctrl+C 停止服务。")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        typer.echo("正在关闭 PerfPilot 本地工作台...")
+    finally:
+        server.server_close()

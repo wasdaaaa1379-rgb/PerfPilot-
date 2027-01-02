@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PerfPilot 本地洞洞板规划工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNiIgZmlsbD0iIzFkNGVkOCIvPjxjaXJjbGUgY3g9IjEwIiBjeT0iMTAiIHI9IjMiIGZpbGw9IiNmZGU2OGEiLz48Y2lyY2xlIGN4PSIyMiIgY3k9IjEwIiByPSIzIiBmaWxsPSIjZmRlNjhhIi8+PGNpcmNsZSBjeD0iMTAiIGN5PSIyMiIgcj0iMyIgZmlsbD0iI2ZkZTY4YSIvPjxjaXJjbGUgY3g9IjIyIiBjeT0iMjIiIHI9IjMiIGZpbGw9IiNmZGU2OGEiLz48L3N2Zz4=" />
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">PerfPilot</div>
+      <div class="project-meta">
+        <span id="hdr-project-name" class="project-name">未加载工程</span>
+        <span id="hdr-project-sub" class="project-sub">请先导入网表或打开 projects/ 中的工程</span>
+      </div>
+    </div>
+    <div class="topbar-center">
+      <span id="badge-gate" class="badge badge-neutral">门禁状态: 未加载</span>
+      <span id="badge-drc" class="badge badge-neutral">实时 DRC: 无方案</span>
+      <span id="badge-proto" class="badge badge-neutral">样机实焊: 未验证 (false)</span>
+    </div>
+    <div class="topbar-right">
+      <button id="btn-quick-save" class="btn btn-secondary" type="button" disabled>保存工程</button>
+      <button id="btn-quick-export" class="btn btn-primary" type="button" disabled>导出 5 份正式资料</button>
+    </div>
+  </header>
+
+  <div id="global-banner" class="global-banner hidden" role="status" aria-live="polite">
+    <span id="global-banner-text"></span>
+    <button id="global-banner-close" class="banner-close" type="button" aria-label="关闭提示">×</button>
+  </div>
+
+  <div class="workspace-shell">
+    <nav class="sidebar" aria-label="工作台导航">
+      <button class="nav-item active" data-tab="import" type="button">
+        <span class="nav-step">1</span>
+        <span>导入与工程</span>
+      </button>
+      <button class="nav-item" data-tab="review" type="button">
+        <span class="nav-step">2</span>
+        <span>器件与脚序核对</span>
+        <span id="nav-badge-review" class="nav-pill hidden"></span>
+      </button>
+      <button class="nav-item" data-tab="solve" type="button">
+        <span class="nav-step">3</span>
+        <span>板型、策略与求解</span>
+      </button>
+      <button class="nav-item" data-tab="preview" type="button">
+        <span class="nav-step">4</span>
+        <span>2D / 3D 与 DRC 定位</span>
+        <span id="nav-badge-drc" class="nav-pill hidden"></span>
+      </button>
+      <button class="nav-item" data-tab="export" type="button">
+        <span class="nav-step">5</span>
+        <span>BOM 与正式导出</span>
+      </button>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-note-title">本地离线工作台约束</div>
+        <ul class="sidebar-note-list">
+          <li>求解固定启用人工核对门禁，不提供一键跳过。</li>
+          <li>结构性硬错误必须修正源网表后重导。</li>
+          <li>正式导出复用实时 DRC 阻断机制。</li>
+        </ul>
+      </div>
+    </nav>
+
+    <main class="main-content">
+      <!-- 1. 导入与工程 -->
+      <section id="tab-import" class="tab-panel active">
+        <div class="panel-header">
+          <h1>1. 导入网表与工作区工程管理</h1>
+          <p class="panel-desc">支持导入 KiCad (.net)、PerfPilot JSON (.json) 或双 CSV 网表；也可打开或保存本机 projects/ 中的 .perfproj.json 工程。</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h2>导入网表（不自动确认）</h2>
+            <form id="form-import" class="form-stack">
+              <div class="form-row-2">
+                <label class="field">
+                  <span>网表格式</span>
+                  <select id="imp-format">
+                    <option value="auto">自动识别 (按扩展名)</option>
+                    <option value="kicad">KiCad / 嘉立创标准版 (.net)</option>
+                    <option value="json">PerfPilot JSON (.json)</option>
+                    <option value="csv">双 CSV (器件表 + 网络表)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>目标洞洞板预设</span>
+                  <select id="imp-board-preset"></select>
+                </label>
+              </div>
+
+              <label class="field">
+                <span>主网表文件 (.net / .json / 器件表 .csv)</span>
+                <input id="imp-file" type="file" accept=".net,.json,.csv,.txt">
+              </label>
+
+              <label class="field">
+                <span>文件名（用于识别格式与工程 ID）</span>
+                <input id="imp-filename" type="text" placeholder="例如 circuit.net">
+              </label>
+
+              <label class="field">
+                <span>主网表内容（选择文件后自动填充，也可直接粘贴）</span>
+                <textarea id="imp-content" rows="6" placeholder="选择文件或粘贴 KiCad .net / JSON / 器件表 CSV 内容"></textarea>
+              </label>
+
+              <div id="imp-csv-nets-wrap" class="form-stack hidden">
+                <label class="field">
+                  <span>网络表 CSV 文件 (nets.csv，仅 CSV 模式必填)</span>
+                  <input id="imp-nets-file" type="file" accept=".csv,.txt">
+                </label>
+                <label class="field">
+                  <span>网络表 CSV 内容</span>
+                  <textarea id="imp-nets-content" rows="4" placeholder="net_id,name,net_class,nodes"></textarea>
+                </label>
+              </div>
+
+              <div class="form-row-2">
+                <label class="field">
+                  <span>工程名称（可选）</span>
+                  <input id="imp-project-name" type="text" placeholder="留空则使用文件名">
+                </label>
+                <label class="field checkbox-field">
+                  <input id="imp-split-headers" type="checkbox" checked>
+                  <span>自动拆分多信号裸排针 (split_bare_headers)</span>
+                </label>
+              </div>
+
+              <div class="form-row-3">
+                <label class="field">
+                  <span>固定胶壳插头排针 (mated_plug)</span>
+                  <input id="imp-mated-plug" type="text" placeholder="例如 J1, J2">
+                </label>
+                <label class="field">
+                  <span>外部供电点网络 (external_supply_net)</span>
+                  <input id="imp-ext-supply" type="text" placeholder="例如 VCC, GND">
+                </label>
+                <label class="field">
+                  <span>独立芯片位号 (independent_refdes)</span>
+                  <input id="imp-indep-refdes" type="text" placeholder="例如 U1A, U1B">
+                </label>
+              </div>
+
+              <div class="actions-row">
+                <button class="btn btn-primary" type="submit">导入并进入核对</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="form-stack">
+            <div class="card">
+              <div class="card-title-row">
+                <h2>打开本机 projects/ 工程</h2>
+                <button id="btn-refresh-projects" class="btn btn-small btn-secondary" type="button">刷新列表</button>
+              </div>
+              <div class="form-stack">
+                <label class="field">
+                  <span>工作区工程文件</span>
+                  <select id="ws-project-select"></select>
+                </label>
+                <div id="ws-project-info" class="muted-box">正在读取工作区 projects/ 目录...</div>
+                <div class="actions-row">
+                  <button id="btn-open-ws-project" class="btn btn-primary" type="button">打开选中工程</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>上传任意本地 .perfproj.json</h2>
+              <div class="form-stack">
+                <label class="field">
+                  <span>选择本地工程文件</span>
+                  <input id="upload-proj-file" type="file" accept=".json">
+                </label>
+                <div class="actions-row">
+                  <button id="btn-open-upload-proj" class="btn btn-secondary" type="button">载入上传的工程</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>保存当前工程到工作区 projects/</h2>
+              <div class="form-stack">
+                <label class="field">
+                  <span>目标路径（必须位于 projects/ 内且以 .perfproj.json 结尾）</span>
+                  <input id="save-rel-path" type="text" placeholder="projects/my_board.perfproj.json">
+                </label>
+                <div class="actions-row">
+                  <button id="btn-save-project" class="btn btn-secondary" type="button">原子保存工程（保留快照）</button>
+                </div>
+                <div id="save-status-note" class="muted-text"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. 器件与脚序核对 -->
+      <section id="tab-review" class="tab-panel">
+        <div class="panel-header">
+          <h1>2. 器件、脚序与人工核对门禁</h1>
+          <p class="panel-desc">请逐项核对器件封装、引脚映射、极性方向与电源/地网络。结构性硬错误不可跳过，无自动批量确认入口。</p>
+        </div>
+
+        <div id="review-empty" class="empty-state">请先在「导入与工程」中导入网表或打开工程。</div>
+
+        <div id="review-body" class="form-stack hidden">
+          <div id="structural-errors-card" class="alert-card alert-danger hidden">
+            <h3>结构性硬错误（不可跳过，必须修正源网表后重新导入）</h3>
+            <ul id="structural-errors-list"></ul>
+          </div>
+
+          <div id="import-warnings-card" class="alert-card alert-info hidden">
+            <h3>导入提示</h3>
+            <ul id="import-warnings-list"></ul>
+          </div>
+
+          <div id="gate-status-card" class="alert-card alert-warning">
+            <h3 id="gate-status-title">门禁状态</h3>
+            <ul id="gate-blocking-list"></ul>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h2>待人工核对项</h2>
+              <p class="muted-text">仅可确认类条目支持逐项勾选；单脚悬空电源/地网请到下方网络表显式确认外部供电点。</p>
+              <div id="uncertains-container" class="list-stack"></div>
+            </div>
+
+            <div class="card">
+              <h2>人工核对清单（须逐项人工勾选）</h2>
+              <div class="checklist-stack">
+                <label class="check-row">
+                  <input id="chk-power-nets" type="checkbox">
+                  <div>
+                    <div class="check-title">电源/地网络已人工核对 (power_nets_checked)</div>
+                    <div class="check-sub">确认全部电源与地网名称、电压域及外部供电点无误。</div>
+                  </div>
+                </label>
+                <label class="check-row">
+                  <input id="chk-ic-pins" type="checkbox">
+                  <div>
+                    <div class="check-title">芯片与多脚器件引脚已人工核对 (ic_pins_checked)</div>
+                    <div class="check-sub">确认各芯片逻辑脚号、功能定义与实际封装一致。</div>
+                  </div>
+                </label>
+                <label class="check-row">
+                  <input id="chk-polarity" type="checkbox">
+                  <div>
+                    <div class="check-title">有极性器件方向已人工核对 (polarity_checked)</div>
+                    <div class="check-sub">确认二极管、LED、电解电容、三极管及芯片 Pin 1 极性。</div>
+                  </div>
+                </label>
+                <div class="check-row readonly-row">
+                  <span id="chk-uncertains-indicator" class="status-dot"></span>
+                  <div>
+                    <div class="check-title">全部待核对项已处理 (all_uncertains_resolved，系统自动汇总)</div>
+                    <div id="chk-uncertains-summary" class="check-sub">不可手动覆写，随上方逐条核对自动更新。</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>器件与脚序明细表</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>位号 / 原值</th>
+                    <th>源封装 / 贴片标记</th>
+                    <th>当前库模型与兼容封装（可显式替换）</th>
+                    <th>极性核对</th>
+                    <th>引脚别名与逐脚网络对照</th>
+                  </tr>
+                </thead>
+                <tbody id="components-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>电源 / 地与网络核对表</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>网络 ID / 名称</th>
+                    <th>类别 / 状态</th>
+                    <th>连接引脚</th>
+                    <th>人工核对 (verified_by_user)</th>
+                    <th>外部供电点确认 (仅单脚电源/地)</th>
+                  </tr>
+                </thead>
+                <tbody id="nets-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 板型、策略与求解 -->
+      <section id="tab-solve" class="tab-panel">
+        <div class="panel-header">
+          <h1>3. 板型预设、求解策略与候选方案</h1>
+          <p class="panel-desc">选择标准洞洞板尺寸与布线策略，调用后端求解器（固定 confirm_verified=False）生成并对比候选方案。</p>
+        </div>
+
+        <div id="solve-empty" class="empty-state">请先导入网表或打开工程。</div>
+
+        <div id="solve-body" class="form-stack hidden">
+          <div class="card">
+            <h2>选择洞洞板预设尺寸</h2>
+            <div id="board-preset-grid" class="preset-grid"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h2>运行自动布局布线</h2>
+              <form id="form-solve" class="form-stack">
+                <label class="field">
+                  <span>求解策略</span>
+                  <select id="solve-strategy"></select>
+                </label>
+                <div class="form-row-2">
+                  <label class="field">
+                    <span>超时上限（秒，0.5 ~ 120）</span>
+                    <input id="solve-timeout" type="number" min="1" max="120" step="0.5" value="15">
+                  </label>
+                  <label class="field">
+                    <span>随机种子</span>
+                    <input id="solve-seed" type="number" step="1" value="42">
+                  </label>
+                </div>
+                <div id="solve-gate-hint" class="muted-box"></div>
+                <div class="actions-row">
+                  <button id="btn-run-solve" class="btn btn-primary" type="submit">运行自动布局布线</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <h2>当前激活候选指标摘要</h2>
+              <div id="active-metrics-box" class="muted-box">尚未求解生成候选方案。</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>历史候选方案列表</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>候选 ID</th>
+                    <th>策略</th>
+                    <th>求解状态</th>
+                    <th>DRC 状态</th>
+                    <th>总分</th>
+                    <th>告警 / 未布通</th>
+                    <th>样机实焊</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="candidates-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 2D SVG / 3D 预览与 DRC 风险定位 -->
+      <section id="tab-preview" class="tab-panel">
+        <div class="panel-header">
+          <h1>4. 2D 纸模 SVG / 离线 3D 视图与 DRC 风险定位</h1>
+          <p class="panel-desc">支持正面 1:1 装配图、翻书镜像背面图与离线 Three.js 3D 预览；点击右侧任意 DRC 告警或位号可在 2D 纸模上高亮定位孔位。</p>
+        </div>
+
+        <div id="preview-empty" class="empty-state">请先导入工程并求解（或打开含候选方案的工程）。</div>
+
+        <div id="preview-body" class="preview-layout hidden">
+          <div class="preview-main card">
+            <div class="preview-toolbar">
+              <div class="segmented">
+                <button id="btn-view-front" class="seg-btn active" type="button">正面 1:1 SVG</button>
+                <button id="btn-view-back" class="seg-btn" type="button">背面镜像 1:1 SVG</button>
+                <button id="btn-view-3d" class="seg-btn" type="button">离线 3D 视图</button>
+              </div>
+              <div class="zoom-controls">
+                <button id="btn-zoom-out" class="btn btn-small btn-secondary" type="button">缩小</button>
+                <span id="zoom-label" class="zoom-label">100%</span>
+                <button id="btn-zoom-in" class="btn btn-small btn-secondary" type="button">放大</button>
+                <button id="btn-zoom-reset" class="btn btn-small btn-secondary" type="button">重置</button>
+                <button id="btn-clear-highlight" class="btn btn-small btn-secondary" type="button">清除高亮</button>
+              </div>
+            </div>
+
+            <div id="diagnostic-banner" class="alert-card alert-warning hidden"></div>
+            <div id="highlight-info-bar" class="highlight-bar hidden"></div>
+
+            <div id="svg-viewport" class="svg-viewport">
+              <div id="svg-canvas-holder" class="svg-canvas-holder"></div>
+            </div>
+
+            <div id="viewer-3d-wrap" class="viewer-3d-wrap hidden">
+              <div id="viewer-3d-error" class="alert-card alert-danger hidden"></div>
+              <iframe id="viewer-3d-frame" class="viewer-3d-frame" title="PerfPilot 离线 3D 预览" sandbox="allow-scripts"></iframe>
+            </div>
+          </div>
+
+          <aside class="preview-side form-stack">
+            <div class="card">
+              <h2>实时 DRC 风险与定位</h2>
+              <div id="drc-summary-strip" class="drc-summary-strip"></div>
+              <div class="filter-row">
+                <button class="filter-btn active" data-drc-filter="all" type="button">全部</button>
+                <button class="filter-btn" data-drc-filter="error" type="button">阻断错误</button>
+                <button class="filter-btn" data-drc-filter="confirm_required" type="button">需确认</button>
+                <button class="filter-btn" data-drc-filter="advisory" type="button">建议</button>
+              </div>
+              <div id="drc-list" class="drc-list"></div>
+            </div>
+
+            <div class="card">
+              <h2>器件快速定位</h2>
+              <div id="component-locator-chips" class="chip-grid"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 5. BOM 与正式资料导出 -->
+      <section id="tab-export" class="tab-panel">
+        <div class="panel-header">
+          <h1>5. BOM 汇总与正式制造资料导出</h1>
+          <p class="panel-desc">导出严格经过后端结构硬错误与实时 DRC 硬门禁，通过后一次性写出 5 份离线制造资料到工作区 exports/ 目录。</p>
+        </div>
+
+        <div id="export-empty" class="empty-state">请先导入网表或打开工程。</div>
+
+        <div id="export-body" class="form-stack hidden">
+          <div class="card">
+            <h2>BOM 备料与替代/转接标注预览</h2>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>类型</th>
+                    <th>名称（含原型号与替代模型标注）</th>
+                    <th>规格 / 封装 / 贴片转接标注</th>
+                    <th>数量</th>
+                    <th>位号 / 估算线长</th>
+                  </tr>
+                </thead>
+                <tbody id="bom-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>正式资料导出（5 份文件）</h2>
+            <div class="form-row-2">
+              <label class="field">
+                <span>重名覆盖策略 (overwrite_policy)</span>
+                <select id="export-policy">
+                  <option value="versioned_filename">自动递增版本文件名 (versioned_filename)</option>
+                  <option value="overwrite_within_export_dir">覆盖导出目录内同名文件 (overwrite_within_export_dir)</option>
+                  <option value="fail_if_exists">存在同名文件则报错 (fail_if_exists)</option>
+                </select>
+              </label>
+              <div class="field align-end">
+                <button id="btn-run-export" class="btn btn-primary" type="button">导出 5 份正式制造资料</button>
+              </div>
+            </div>
+
+            <div id="export-error-box" class="alert-card alert-danger hidden"></div>
+            <div id="export-result-box" class="export-result hidden"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>
