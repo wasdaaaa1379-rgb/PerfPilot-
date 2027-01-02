@@ -66,6 +66,7 @@ class ComponentInstance(PerfModel):
     polarity_verified: bool = False
     header_interface_mode: HeaderInterfaceMode = "bare_clip"
     header_group_id: str | None = None
+    independent_refdes: bool = False
 
 
 class NetNode(PerfModel):
@@ -100,6 +101,7 @@ class NetDef(PerfModel):
     net_status: NetStatus = "normal"
     electrical_spec: ElectricalSpec | None = None
     verified_by_user: bool = False
+    external_supply_confirmed: bool = False
 
     @model_validator(mode="after")
     def _validate_net_nodes(self) -> NetDef:
@@ -144,6 +146,7 @@ class UncertainItem(PerfModel):
     target_ref: str = Field(min_length=1)
     message: str = Field(min_length=1)
     resolved: bool = False
+    blocking_kind: Literal["confirmable", "structural_error"] = "confirmable"
 
 
 class VerificationChecklist(PerfModel):

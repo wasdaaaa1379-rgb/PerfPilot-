@@ -675,7 +675,7 @@ def test_t2_pin_swap_svg_legend_no_overlap_and_must_not_short_physical_pins() ->
 
 
 def test_scene_3d_data_t1_to_t4_geometry_wires_swaps_and_drc() -> None:
-    """build_scene_3d_data aligns with geometry_kernel, preserves all 4 wire classes/stack_order, pin swaps, and DRC."""
+    """build_scene_3d_data aligns with geometry_kernel, preserves all 4 wire classes/stack_order, real swaps, and DRC."""
     from perfpilot.export import build_scene_3d_data
     from perfpilot.models.board import WireTerminal
     from perfpilot.models.layout import BottomInsulatedWire, TopInsulatedJumper
@@ -686,7 +686,6 @@ def test_scene_3d_data_t1_to_t4_geometry_wires_swaps_and_drc() -> None:
         build_t3_stm32_oled_system(),
         build_t4_mixed_signal_board("zero_ohm_resistor"),
     ]
-    seen_swapped_t2 = False
 
     for base_proj in projects:
         proj, cand = _solve_and_attach(base_proj)
@@ -720,8 +719,6 @@ def test_scene_3d_data_t1_to_t4_geometry_wires_swaps_and_drc() -> None:
                 assert p3d["y_mm"] == pytest.approx(exp_mm.y_mm, abs=1e-3)
                 if lpin != ppin:
                     assert p3d["swapped"] is True
-                    if proj.project_id == "bench-t2" and pl.refdes == "U1":
-                        seen_swapped_t2 = True
 
         # Wires cover all 4 lists and stack_order aligns with physical_segments
         expected_wire_count = (
@@ -750,8 +747,6 @@ def test_scene_3d_data_t1_to_t4_geometry_wires_swaps_and_drc() -> None:
                 exp = gk.grid_to_mm(gpt, proj.board)
                 assert cmm["x_mm"] == pytest.approx(exp.x_mm, abs=1e-3)
                 assert cmm["y_mm"] == pytest.approx(exp.y_mm, abs=1e-3)
-
-    assert seen_swapped_t2, "Expected swapped=True pins on T2 NE5532 U1"
 
     # Synthetic verification for all 4 wire kinds + explicit non-zero stack_order from physical_segments
     t1_proj, t1_cand = _solve_and_attach(build_t1_divider_led())
@@ -822,6 +817,80 @@ def test_scene_3d_data_t1_to_t4_geometry_wires_swaps_and_drc() -> None:
     assert kinds == {"bottom_bare", "bottom_bent_lead", "top_insulated", "bottom_insulated"}
     ok_entry = next(w for w in scene_all4["wires"] if w["id"] == "ok_synth_1")
     assert ok_entry["stack_order"] == 2
+
+
+def test_scene_3d_data_fixed_pin_swap_fixture() -> None:
+    """Dedicated fixed legal A/B subunit pin-swap fixture verifies 3D swapped=True display independently."""
+    from perfpilot.export import build_scene_3d_data
+    from perfpilot.solver.router import route_board
+
+    proj, cand = _solve_and_attach(build_t2_ne5532_filter())
+    u1_idx = next(i for i, p in enumerate(cand.placements) if p.refdes == "U1")
+    u1_pl = cand.placements[u1_idx]
+    u1_comp = next(c for c in proj.netlist.components if c.refdes == "U1")
+    u1_part = proj.parts[u1_comp.part_def_id]
+    u1_fp = proj.footprints[u1_comp.footprint_id]
+    u1_var = next(v for v in u1_fp.mounting_variants if v.variant_id == u1_pl.variant_id)
+
+    ab_swap_map = {
+        "1": "7",
+        "2": "6",
+        "3": "5",
+        "4": "4",
+        "5": "3",
+        "6": "2",
+        "7": "1",
+        "8": "8",
+    }
+    logical_pins = [p.logical_pin for p in u1_part.pins if p.logical_pin not in u1_comp.nc_pins]
+    new_grid_map, new_body, new_court = gk.compute_placement_geometry(
+        u1_var,
+        u1_pl.origin,
+        u1_pl.rotation,
+        proj.board,
+        logical_pins=logical_pins,
+        pin_swap_map=ab_swap_map,
+    )
+    new_u1 = u1_pl.model_copy(
+        update={
+            "pin_swap_map": ab_swap_map,
+            "pin_grid_map": new_grid_map,
+            "occupied_body_rects_mm": new_body,
+            "occupied_courtyard_mm": new_court,
+        }
+    )
+    new_pls = list(cand.placements)
+    new_pls[u1_idx] = new_u1
+    new_routing = route_board(proj, new_pls, strategy_profile=cand.strategy_profile)
+    new_eval = evaluate_candidate(
+        proj, new_pls, new_routing, strategy_profile=cand.strategy_profile
+    )
+    assert new_eval.software_solderable is True
+    swapped_cand = cand.model_copy(
+        update={"placements": new_pls, "routing": new_routing, "evaluation": new_eval}
+    )
+    swapped_proj = proj.model_copy(
+        update={"candidates": [swapped_cand], "active_candidate_id": swapped_cand.candidate_id}
+    )
+
+    guide = build_soldering_guide(swapped_proj)
+    scene = build_scene_3d_data(swapped_proj, swapped_cand, guide)
+    u1_3d = next(c for c in scene["components"] if c["refdes"] == "U1")
+    pin_by_phys = {p["physical_pin"]: p for p in u1_3d["pins"]}
+    swapped_pins = []
+    for lpin, grid_pt in new_u1.pin_grid_map.items():
+        ppin = ab_swap_map.get(lpin, lpin)
+        p3d = pin_by_phys[ppin]
+        exp_mm = gk.grid_to_mm(grid_pt, swapped_proj.board)
+        assert p3d["grid"] == [grid_pt.x, grid_pt.y]
+        assert p3d["x_mm"] == pytest.approx(exp_mm.x_mm, abs=1e-3)
+        assert p3d["y_mm"] == pytest.approx(exp_mm.y_mm, abs=1e-3)
+        if lpin != ppin:
+            assert p3d["swapped"] is True
+            swapped_pins.append(ppin)
+        else:
+            assert p3d["swapped"] is False
+    assert swapped_pins, "Expected swapped=True pins on fixed T2 NE5532 A/B swap fixture"
 
 
 def test_3d_viewer_html_offline_json_escape_and_export_gates(tmp_path: Path) -> None:
@@ -1675,5 +1744,84 @@ def test_guide_test_point_mixed_and_probe_modes() -> None:
     assert "背面已有焊盘直接搭表笔测量" in step_c.instruction
     assert f"{tp_c.label}({tp_c.net_id} @ {pad_a_lbl})" in step_c.instruction
     assert f"{tp_c.label} 参考地焊盘(GND @ {probe_gnd_lbl})" in step_c.instruction
+
+
+def test_bom_preserves_original_model_and_smd_adapter_and_export_blocks_structural_errors(
+    tmp_path: Path,
+) -> None:
+    """BOM preserves original part model + substitute note + SMD source footprint separation; export blocks structural errors."""
+    from perfpilot.export import export_3d_viewer_file
+    from perfpilot.ingestion import (
+        apply_confirm_verified,
+        build_project_document,
+        import_kicad_netlist,
+    )
+    from perfpilot.library import get_board_preset
+    from perfpilot.models.netlist import UncertainItem
+    from perfpilot.storage import load_project, save_project
+
+    kicad_bom = """(export (version "E")
+     (components
+       (comp (ref D1) (value SS14) (footprint Diode_SMD:D_SMA) (libsource (lib Device) (part D_Schottky)))
+       (comp (ref D2) (value 1N4001) (footprint Diode_THT:D_DO-41_SOD81_P10.16mm_Horizontal))
+       (comp (ref D3) (value SS14) (footprint Diode_THT:D_DO-41_SOD81_P10.16mm_Horizontal)))
+     (nets
+       (net (code 1) (name VCC)
+         (node (ref D1) (pin 1) (pinfunction K))
+         (node (ref D2) (pin 1) (pinfunction K))
+         (node (ref D3) (pin 1) (pinfunction K)))
+       (net (code 2) (name GND)
+         (node (ref D1) (pin 2) (pinfunction A))
+         (node (ref D2) (pin 2) (pinfunction A))
+         (node (ref D3) (pin 2) (pinfunction A)))))"""
+    ing = import_kicad_netlist(kicad_bom)
+    ing.netlist = apply_confirm_verified(ing.netlist)
+    proj = build_project_document(ing, get_board_preset("perf_5x7cm"), "BOM Substitute & SMD Test")
+    proj, _ = _solve_and_attach(proj)
+    bundle = export_manufacturing_package(proj, workspace_root=tmp_path / "bom_ok")
+    comp_bom = [b for b in bundle.guide.bom_summary if b.item_type == "component"]
+
+    # D1 (SMD SS14) and D3 (THT SS14) must NOT merge into one BOM row because source_footprint differs
+    d1_row = next(b for b in comp_bom if b.refdes_list == ["D1"])
+    d2_row = next(b for b in comp_bom if b.refdes_list == ["D2"])
+    d3_row = next(b for b in comp_bom if b.refdes_list == ["D3"])
+    assert d1_row.name == "SS14 (替代模型: 1N5819 Schottky Barrier Diode)"
+    assert "Diode_SMD:D_SMA" in d1_row.value_or_spec
+    assert "SMD->直插转接/替代" in d1_row.value_or_spec
+    assert d2_row.name == "1N4001 (替代模型: 1N4007 Rectifier Diode)"
+    assert "SMD->直插转接/替代" not in d2_row.value_or_spec
+    assert d3_row.name == "SS14 (替代模型: 1N5819 Schottky Barrier Diode)"
+    assert "SMD->直插转接/替代" not in d3_row.value_or_spec
+
+    # Structural error injected into an already-solved project must block export after save/reload with 0 files written
+    bad_proj = proj.model_copy(
+        update={
+            "netlist": proj.netlist.model_copy(
+                update={
+                    "uncertain_items": [
+                        UncertainItem(
+                            item_id="unc_model_conflict_D1",
+                            target_ref="D1",
+                            message="simulated model conflict",
+                            resolved=True,
+                            blocking_kind="structural_error",
+                        )
+                    ]
+                }
+            )
+        }
+    )
+    bad_path = tmp_path / "bad_export.perfproj.json"
+    save_project(bad_proj, bad_path)
+    reloaded_bad = load_project(bad_path)
+    blocked_ws = tmp_path / "blocked_ws"
+    blocked_ws.mkdir()
+    with pytest.raises(ExportBlockedError):
+        build_soldering_guide(reloaded_bad)
+    with pytest.raises(ExportBlockedError):
+        export_manufacturing_package(reloaded_bad, workspace_root=blocked_ws)
+    with pytest.raises(ExportBlockedError):
+        export_3d_viewer_file(reloaded_bad, workspace_root=blocked_ws)
+    assert [p for p in blocked_ws.rglob("*") if p.is_file()] == []
 
 

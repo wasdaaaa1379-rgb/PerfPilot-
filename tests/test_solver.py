@@ -2566,6 +2566,53 @@ def test_polish_eliminates_solder_access_body_obstruction() -> None:
     assert not any(v.code == "solder_access_blocked" for v in polished.evaluation.violations)
 
 
+def test_74hc00_candidate_pin_swaps_includes_input_and_combined_swaps() -> None:
+    """_candidate_pin_swaps for ic_74hc00 includes 1<->2 input swap and combined gate+input swaps, all valid."""
+    from perfpilot.library import get_footprint, get_part
+    from perfpilot.models.netlist import ComponentInstance, InstanceOverrides
+    from perfpilot.models.project import validate_pin_swap_map
+    from perfpilot.solver.placement import _candidate_pin_swaps
+
+    part = get_part("ic_74hc00")
+    variant = get_footprint("dip_14_socket").mounting_variants[0]
+    comp = ComponentInstance(
+        refdes="U1",
+        part_def_id=part.part_def_id,
+        footprint_id="dip_14_socket",
+        value="74HC00",
+    )
+
+    swaps = _candidate_pin_swaps(comp, part, variant, max_candidates=64)
+    assert len(swaps) > 24
+    assert any(m.get("1") == "2" and m.get("2") == "1" and len(m) == 2 for m in swaps)
+    # Must also contain a combined gate permutation + intra-gate input swap (e.g. 1->5, 2->4, 3->6)
+    assert any(
+        m.get("1") in ("5", "10", "13") and m.get("3") in ("6", "8", "11")
+        for m in swaps
+    )
+    for m in swaps:
+        validate_pin_swap_map(part, variant, m)
+
+    # Respects disable_subunit_swap while keeping intra-gate input swaps
+    comp_no_sub = comp.model_copy(
+        update={"instance_overrides": InstanceOverrides(disable_subunit_swap=True)}
+    )
+    swaps_no_sub = _candidate_pin_swaps(comp_no_sub, part, variant, max_candidates=64)
+    assert any(m.get("1") == "2" and m.get("2") == "1" for m in swaps_no_sub)
+    for m in swaps_no_sub:
+        validate_pin_swap_map(part, variant, m, comp_no_sub.instance_overrides)
+
+    # Respects disable_pin_swap while keeping pure gate permutations
+    comp_no_pin = comp.model_copy(
+        update={"instance_overrides": InstanceOverrides(disable_pin_swap=True)}
+    )
+    swaps_no_pin = _candidate_pin_swaps(comp_no_pin, part, variant, max_candidates=64)
+    assert not any(m.get("1") == "2" and m.get("2") == "1" for m in swaps_no_pin)
+    assert len(swaps_no_pin) == 24
+    for m in swaps_no_pin:
+        validate_pin_swap_map(part, variant, m, comp_no_pin.instance_overrides)
+
+
 
 
 

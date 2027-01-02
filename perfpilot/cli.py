@@ -21,6 +21,7 @@ from perfpilot.export import (
 from perfpilot.ingestion import (
     apply_confirm_verified,
     build_project_document,
+    find_structural_netlist_errors,
     import_csv_netlist,
     import_json_netlist,
     import_kicad_netlist,
@@ -78,6 +79,16 @@ def import_netlist_cmd(
         "--mated-plug",
         help="声明采用带绝缘胶壳固定插头的排针位号（可重复传入，豁免拆分并在指南中给出安全提示）",
     ),
+    external_supply_net: list[str] = typer.Option(
+        [],
+        "--external-supply-net",
+        help="显式将指定单脚电源/地网标记为外部供电点（可重复传入）",
+    ),
+    independent_refdes: list[str] = typer.Option(
+        [],
+        "--independent-refdes",
+        help="显式声明带后缀位号本就是独立芯片，不参与多单元合并（可重复传入）",
+    ),
     confirm_verified: bool = typer.Option(
         False, "--confirm-verified", help="确认已核对电源/地/芯片引脚与极性"
     ),
@@ -85,6 +96,8 @@ def import_netlist_cmd(
     """导入网表并生成 .perfproj.json 工程文件。"""
     resolved_fmt = _detect_format(source, fmt)
     mated_set = {m.strip() for m in mated_plug if m.strip()}
+    ext_supply_set = {n.strip() for n in external_supply_net if n.strip()}
+    indep_set = {r.strip() for r in independent_refdes if r.strip()}
     if resolved_fmt == "csv":
         if nets_csv is None:
             typer.echo(
@@ -103,6 +116,8 @@ def import_netlist_cmd(
             source,
             split_bare_headers=split_bare_headers,
             mated_plug_refdes=mated_set,
+            external_supply_nets=ext_supply_set,
+            independent_refdes=indep_set,
         )
     elif resolved_fmt == "json":
         ing = import_json_netlist(
@@ -114,8 +129,24 @@ def import_netlist_cmd(
         typer.echo(f"不支持的网表格式: {resolved_fmt}", err=True)
         raise typer.Exit(code=1)
 
+    if resolved_fmt != "kicad":
+        if ext_supply_set:
+            for net in ing.netlist.nets:
+                if (
+                    net.net_status == "single_pin_floating"
+                    and net.net_class in ("power", "ground")
+                    and (net.net_id in ext_supply_set or net.name in ext_supply_set)
+                ):
+                    net.external_supply_confirmed = True
+        if indep_set:
+            for comp in ing.netlist.components:
+                if comp.refdes in indep_set:
+                    comp.independent_refdes = True
+
     if confirm_verified:
-        ing.netlist = apply_confirm_verified(ing.netlist)
+        ing.netlist = apply_confirm_verified(
+            ing.netlist, external_supply_nets=ext_supply_set or None
+        )
 
     board_spec = get_board_preset(board)
     doc = build_project_document(
@@ -131,6 +162,26 @@ def import_netlist_cmd(
     )
     for w in ing.warnings:
         typer.echo(f"  [导入提示] {w}")
+    if confirm_verified:
+        remaining_structural = find_structural_netlist_errors(saved.netlist, saved.parts)
+        if remaining_structural:
+            typer.echo(
+                f"  [告警] 存在 {len(remaining_structural)} 项结构性硬错误，无法通过 --confirm-verified 批量跳过，请修正源网表后再求解/导出："
+            )
+            for err in remaining_structural:
+                typer.echo(f"    - {err}")
+        unconfirmed_floating_pg = [
+            n.net_id
+            for n in saved.netlist.nets
+            if n.net_status == "single_pin_floating"
+            and n.net_class in ("power", "ground")
+            and not n.external_supply_confirmed
+        ]
+        if unconfirmed_floating_pg:
+            typer.echo(
+                f"  [告警] 单脚悬空电源/地网 {unconfirmed_floating_pg} 无法通过 --confirm-verified 批量跳过，"
+                "请补充供电连接或使用 --external-supply-net 显式标记外部供电点。"
+            )
 
 
 @app.command("benchmark")

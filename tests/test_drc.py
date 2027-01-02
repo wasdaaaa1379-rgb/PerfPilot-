@@ -2533,4 +2533,177 @@ def test_scoring_config_linkage_and_unclamped_monotonicity() -> None:
     assert abs(delta_drc - delta_unclamped) <= 0.05
 
 
+def test_electrical_drc_structural_errors_and_floating_power_net() -> None:
+    """Electrical DRC blocks structural netlist errors and flags unconfirmed single-pin power/ground nets."""
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.constraints import DesignConstraints, TestPointReq
+    from perfpilot.models.netlist import (
+        CanonicalNetlist,
+        ComponentInstance,
+        NetDef,
+        NetNode,
+        UncertainItem,
+        VerificationChecklist,
+    )
+    from perfpilot.models.project import ProjectDocument
+    from perfpilot.solver.router import route_board
+
+    # 1. Structural error (missing power pins on active LM358 subunit) -> netlist_structural_error blocking_error
+    nl_struct = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            ComponentInstance(
+                refdes="U1",
+                part_def_id="ic_lm358",
+                footprint_id="dip_8_socket",
+                value="LM358",
+                nc_pins=["5", "6", "7"],
+                polarity_verified=True,
+            ),
+            ComponentInstance(
+                refdes="R1",
+                part_def_id="res_generic",
+                footprint_id="axial_0.25w",
+                value="10k",
+            ),
+        ],
+        nets=[
+            NetDef(
+                net_id="SIG_A",
+                name="SIG_A",
+                net_class="signal",
+                nodes=[
+                    NetNode(refdes="U1", logical_pin="3"),
+                    NetNode(refdes="R1", logical_pin="1"),
+                ],
+            ),
+            NetDef(
+                net_id="SIG_B",
+                name="SIG_B",
+                net_class="signal",
+                nodes=[
+                    NetNode(refdes="U1", logical_pin="1"),
+                    NetNode(refdes="U1", logical_pin="2"),
+                    NetNode(refdes="R1", logical_pin="2"),
+                ],
+            ),
+        ],
+        uncertain_items=[
+            UncertainItem(
+                item_id="unc_missing_power_unit_U1",
+                target_ref="U1",
+                message="missing power pins 4/8",
+                resolved=True,
+                blocking_kind="structural_error",
+            )
+        ],
+        verification_checklist=VerificationChecklist(
+            power_nets_checked=True,
+            ic_pins_checked=True,
+            polarity_checked=True,
+            all_uncertains_resolved=True,
+        ),
+    )
+    parts_s, fps_s = resolve_libraries_for_netlist(nl_struct)
+    board = get_board_preset("perf_5x7cm")
+    proj_struct = ProjectDocument(
+        project_id="test-drc-struct-err",
+        name="DRC Structural Error",
+        created_at="2027-01-02T00:00:00+00:00",
+        updated_at="2027-01-02T00:00:00+00:00",
+        board=board,
+        netlist=nl_struct,
+        parts=parts_s,
+        footprints=fps_s,
+    )
+    pls_s = [
+        _place(proj_struct, "U1", GridPoint(x=4, y=4)),
+        _place(proj_struct, "R1", GridPoint(x=10, y=4)),
+    ]
+    rt_s = route_board(proj_struct, pls_s, strategy_profile="easy_solder")
+    rep_s = evaluate_candidate(proj_struct, pls_s, rt_s)
+    assert rep_s.software_solderable is False
+    assert rep_s.solderability_status == "blocked_invalid"
+    assert any(
+        v.code == "netlist_structural_error"
+        and v.severity == "error"
+        and v.action_level == "blocking_error"
+        for v in rep_s.violations
+    )
+
+    # Even if uncertain_items are stripped, live topology still triggers netlist_structural_error
+    proj_stripped = proj_struct.model_copy(
+        update={"netlist": nl_struct.model_copy(update={"uncertain_items": []})}
+    )
+    rep_stripped = evaluate_candidate(proj_stripped, pls_s, rt_s)
+    assert rep_stripped.software_solderable is False
+    assert any(v.code == "netlist_structural_error" for v in rep_stripped.violations)
+
+    # 2. Single-pin floating power/ground nets -> single_pin_floating_power_net warning/confirm_required
+    nl_float = nl_struct.model_copy(
+        update={
+            "uncertain_items": [],
+            "nets": [
+                *nl_struct.nets,
+                NetDef(
+                    net_id="VCC",
+                    name="VCC",
+                    net_class="power",
+                    nodes=[NetNode(refdes="U1", logical_pin="8")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                    external_supply_confirmed=False,
+                ),
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[NetNode(refdes="U1", logical_pin="4")],
+                    net_status="single_pin_floating",
+                    verified_by_user=True,
+                    external_supply_confirmed=False,
+                ),
+            ],
+        }
+    )
+    proj_float = proj_struct.model_copy(update={"netlist": nl_float})
+    rt_f = route_board(proj_float, pls_s, strategy_profile="easy_solder")
+    rep_f = evaluate_candidate(proj_float, pls_s, rt_f)
+    assert rep_f.drc_passed is True
+    assert rep_f.solderability_status == "pass_with_risk_confirmation"
+    fp_viols = [v for v in rep_f.violations if v.code == "single_pin_floating_power_net"]
+    assert len(fp_viols) == 2
+    assert all(v.severity == "warning" and v.action_level == "confirm_required" for v in fp_viols)
+
+    # Once external_supply_confirmed=True, downgrades back to info/advisory single_pin_floating_net
+    nl_confirmed = nl_float.model_copy(
+        update={
+            "nets": [
+                n.model_copy(update={"external_supply_confirmed": True})
+                if n.net_status == "single_pin_floating"
+                else n
+                for n in nl_float.nets
+            ]
+        }
+    )
+    proj_confirmed = proj_float.model_copy(update={"netlist": nl_confirmed})
+    rep_c = evaluate_candidate(proj_confirmed, pls_s, rt_f)
+    assert not any(v.code == "single_pin_floating_power_net" for v in rep_c.violations)
+    assert sum(1 for v in rep_c.violations if v.code == "single_pin_floating_net") == 2
+
+    # TestPointReq on VCC exempts VCC from single_pin_floating_power_net
+    proj_tp = proj_float.model_copy(
+        update={
+            "constraints": DesignConstraints(
+                test_points=[TestPointReq(net_id="VCC", label="TP_VCC")]
+            )
+        }
+    )
+    rep_tp = evaluate_candidate(proj_tp, pls_s, rt_f)
+    remaining_fp = [
+        v.involved_nets for v in rep_tp.violations if v.code == "single_pin_floating_power_net"
+    ]
+    assert remaining_fp == [["GND"]]
+
+
 

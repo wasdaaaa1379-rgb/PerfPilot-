@@ -137,6 +137,7 @@ from perfpilot.models.project import (
     AuditLogEntry,
     ProjectDocument,
     compute_candidate_content_hash,
+    find_structural_netlist_errors,
     validate_pin_swap_map,
 )
 
@@ -261,6 +262,7 @@ __all__ = [
     "canonical_json_dumps",
     "compute_candidate_content_hash",
     "compute_sha256_jcs",
+    "find_structural_netlist_errors",
     "format_pin_label",
     "is_symmetric_nonpolar_2pin",
     "validate_pin_swap_map",

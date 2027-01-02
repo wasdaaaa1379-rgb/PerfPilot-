@@ -28,6 +28,71 @@ class AuditLogEntry(PerfModel):
     snapshot_id: str | None = None
 
 
+_STRUCTURAL_UNCERTAIN_PREFIXES: tuple[str, ...] = (
+    "unc_multi_unit_conflict_",
+    "unc_missing_power_unit_",
+    "unc_model_conflict_",
+)
+
+
+def find_structural_netlist_errors(
+    netlist: CanonicalNetlist,
+    parts: Mapping[str, PartDefinition],
+) -> list[str]:
+    """Return structural netlist hard errors from uncertain_items and live topology."""
+    errors: list[str] = []
+    reported_missing_pwr_refs: set[str] = set()
+
+    for item in netlist.uncertain_items:
+        if item.blocking_kind == "structural_error" or item.item_id.startswith(
+            _STRUCTURAL_UNCERTAIN_PREFIXES
+        ):
+            errors.append(f"[{item.item_id}] ({item.target_ref}): {item.message}")
+            if item.item_id.startswith("unc_missing_power_unit_"):
+                reported_missing_pwr_refs.add(item.target_ref)
+
+    connected_pins_by_ref: dict[str, set[str]] = {}
+    for net in netlist.nets:
+        for node in net.nodes:
+            connected_pins_by_ref.setdefault(node.refdes, set()).add(node.logical_pin)
+
+    for comp in netlist.components:
+        if comp.refdes in reported_missing_pwr_refs:
+            continue
+        part_def = parts.get(comp.part_def_id)
+        if (
+            part_def is None
+            or not part_def.swappable_subunits
+            or part_def.internal_shorted_pin_groups
+        ):
+            continue
+        conn_pins = connected_pins_by_ref.get(comp.refdes, set())
+        if not conn_pins:
+            continue
+        for group in part_def.swappable_subunits:
+            if not group.shared_fixed_pins:
+                continue
+            has_active_subunit = any(
+                len(set(unit.ordered_pins) & conn_pins) >= 2 for unit in group.units
+            )
+            if not has_active_subunit:
+                continue
+            missing_pwr = [p for p in group.shared_fixed_pins if p not in conn_pins]
+            if missing_pwr:
+                pin_names = {p.logical_pin: p.pin_name for p in part_def.pins}
+                missing_desc = ", ".join(
+                    f"pin {p}({pin_names.get(p, p)})" for p in missing_pwr
+                )
+                errors.append(
+                    f"Multi-unit IC {comp.refdes} ({comp.part_def_id}) has active subunit(s) "
+                    f"but is missing shared power/ground pin(s): {missing_desc}"
+                )
+                reported_missing_pwr_refs.add(comp.refdes)
+                break
+
+    return errors
+
+
 def validate_pin_swap_map(
     part_def: PartDefinition,
     variant: MountingVariant,
@@ -74,19 +139,16 @@ def validate_pin_swap_map(
     disable_pin_swap = instance_overrides.disable_pin_swap if instance_overrides else False
     disable_subunit_swap = instance_overrides.disable_subunit_swap if instance_overrides else False
 
+    pin_groups = [set(g) for g in part_def.swappable_pin_groups]
     accounted_swapped_pins: set[str] = set()
 
     for sg in part_def.swappable_subunits:
         unit_pin_lists = {u.unit_id: tuple(u.ordered_pins) for u in sg.units}
+        unit_pin_sets = {u.unit_id: set(u.ordered_pins) for u in sg.units}
         all_sg_unit_pins = {p for pins in unit_pin_lists.values() for p in pins}
         any_swapped = any(effective_map[p] != p for p in all_sg_unit_pins)
         if not any_swapped:
             continue
-
-        if disable_subunit_swap:
-            raise ValueError(
-                f"Subunit swap in group {sg.group_id!r} is disabled by instance_overrides"
-            )
 
         for fixed_pin in sg.shared_fixed_pins:
             if effective_map[fixed_pin] != fixed_pin:
@@ -95,10 +157,13 @@ def validate_pin_swap_map(
                 )
 
         mapped_targets: list[str] = []
+        any_subunit_moved = False
+        any_intra_pin_swapped = False
         for u in sg.units:
             mapped_tuple = tuple(effective_map[p] for p in u.ordered_pins)
+            mapped_set = set(mapped_tuple)
             matched_unit_id = next(
-                (uid for uid, upins in unit_pin_lists.items() if upins == mapped_tuple),
+                (uid for uid, uset in unit_pin_sets.items() if uset == mapped_set),
                 None,
             )
             if matched_unit_id is None:
@@ -107,13 +172,45 @@ def validate_pin_swap_map(
                     f"mapped pins {mapped_tuple} do not match any complete unit"
                 )
             mapped_targets.append(matched_unit_id)
+            if matched_unit_id != u.unit_id:
+                any_subunit_moved = True
+
+            target_pins = unit_pin_lists[matched_unit_id]
+            for src_pin, expected_target, actual_target in zip(
+                u.ordered_pins, target_pins, mapped_tuple, strict=True
+            ):
+                if actual_target == expected_target:
+                    continue
+                any_intra_pin_swapped = True
+                target_idx = target_pins.index(actual_target)
+                src_counterpart = u.ordered_pins[target_idx]
+                in_target_grp = any(
+                    expected_target in g and actual_target in g for g in pin_groups
+                )
+                in_source_grp = any(
+                    src_pin in g and src_counterpart in g for g in pin_groups
+                )
+                if not (in_target_grp and in_source_grp):
+                    raise ValueError(
+                        f"Illegal intra-unit pin swap {src_pin!r}->{actual_target!r} "
+                        f"in unit {u.unit_id!r} of {sg.group_id!r}: "
+                        "not in any swappable_pin_groups"
+                    )
 
         if len(set(mapped_targets)) != len(sg.units):
             raise ValueError(f"Subunit swap in {sg.group_id!r} is not a bijection")
 
+        if any_subunit_moved and disable_subunit_swap:
+            raise ValueError(
+                f"Subunit swap in group {sg.group_id!r} is disabled by instance_overrides"
+            )
+        if any_intra_pin_swapped and disable_pin_swap:
+            raise ValueError(
+                f"Pin swap in subunit group {sg.group_id!r} is disabled by instance_overrides"
+            )
+
         accounted_swapped_pins.update(p for p in all_sg_unit_pins if effective_map[p] != p)
 
-    pin_groups = [set(g) for g in part_def.swappable_pin_groups]
     for lpin, ppin in effective_map.items():
         if lpin == ppin or lpin in accounted_swapped_pins:
             continue

@@ -9,6 +9,11 @@ from collections.abc import Sequence
 from perfpilot import geometry_kernel as gk
 from perfpilot.drc import evaluate_candidate
 from perfpilot.drc.grid_state import ProjectedBoardState, project_board_state
+from perfpilot.ingestion import (
+    _GENERIC_DIODE_VALUES,
+    _PART_MODEL_CANONICAL_TOKENS,
+    _is_smd_footprint,
+)
 from perfpilot.models.board import BoardSpec, LeadTerminal, WireTerminal
 from perfpilot.models.common import GridPoint
 from perfpilot.models.guide import (
@@ -30,7 +35,11 @@ from perfpilot.models.layout import (
 )
 from perfpilot.models.netlist import ComponentInstance, NetTieDef
 from perfpilot.models.parts import FootprintDef, MountingVariant, PartDefinition
-from perfpilot.models.project import ProjectDocument, compute_candidate_content_hash
+from perfpilot.models.project import (
+    ProjectDocument,
+    compute_candidate_content_hash,
+    find_structural_netlist_errors,
+)
 
 
 class ExportBlockedError(ValueError):
@@ -135,21 +144,44 @@ def _build_bom_summary(
     cand: LayoutCandidate,
 ) -> list[BomItem]:
     """Build BOM summary including components and estimated wire material lengths."""
-    grouped: dict[tuple[str, str, str, str | None], list[str]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str, str | None, str | None], list[str]] = defaultdict(list)
     for comp in project.netlist.components:
-        grouped[(comp.part_def_id, comp.footprint_id, comp.value, comp.part_number)].append(comp.refdes)
+        grouped[
+            (comp.part_def_id, comp.footprint_id, comp.value, comp.part_number, comp.source_footprint)
+        ].append(comp.refdes)
 
     bom: list[BomItem] = []
-    for (part_id, fp_id, value, part_number), refs in sorted(grouped.items()):
+    for (part_id, fp_id, value, part_number, source_fp), refs in sorted(
+        grouped.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3] or "", kv[0][4] or "")
+    ):
         part_def = project.parts.get(part_id)
         fp_def = project.footprints.get(fp_id)
         part_name = part_def.name if part_def else part_id
         fp_name = fp_def.name if fp_def else fp_id
+
+        canonical_tokens = _PART_MODEL_CANONICAL_TOKENS.get(part_id)
+        orig_model = (part_number or "").strip()
+        if not orig_model and part_id.startswith(("ic_", "reg_", "npn_", "pnp_", "nmos_", "diode_")):
+            cand_val = value.strip()
+            if cand_val and cand_val.upper() not in _GENERIC_DIODE_VALUES:
+                orig_model = cand_val
+
+        bom_name = part_name
+        if canonical_tokens and orig_model:
+            upper_orig = orig_model.upper()
+            if upper_orig not in _GENERIC_DIODE_VALUES and not any(
+                tok in upper_orig for tok in canonical_tokens
+            ):
+                bom_name = f"{orig_model} (替代模型: {part_name})"
+
         spec = f"{value} ({fp_name})" + (f" [{part_number}]" if part_number else "")
+        if source_fp and _is_smd_footprint(source_fp) and not _is_smd_footprint(fp_id):
+            spec += f"；源封装 {source_fp} (SMD->直插转接/替代)"
+
         bom.append(
             BomItem(
                 item_type="component",
-                name=part_name,
+                name=bom_name,
                 value_or_spec=spec,
                 quantity=len(refs),
                 refdes_list=sorted(refs),
@@ -395,6 +427,13 @@ def _build_soldering_guide_with_live_eval(
     guide_revision: int | None = None,
 ) -> tuple[SolderingGuide, LayoutCandidate]:
     """Build a dependency-DAG SolderingGuide against live DRC and return (guide, live_candidate)."""
+    structural_errors = find_structural_netlist_errors(project.netlist, project.parts)
+    if structural_errors:
+        raise ExportBlockedError(
+            "Netlist has unresolved structural error(s); export is blocked: "
+            + "; ".join(structural_errors)
+        )
+
     cand = resolve_candidate(project, candidate_id=candidate_id)
     live_eval = evaluate_candidate(
         project,

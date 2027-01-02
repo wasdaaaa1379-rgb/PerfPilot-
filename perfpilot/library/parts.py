@@ -165,6 +165,30 @@ def _build_part_library() -> dict[str, PartDefinition]:
             compatible_footprint_ids=["axial_diode_do35"],
         ),
         PartDefinition(
+            part_def_id="diode_1n4007",
+            name="1N4007 Rectifier Diode",
+            part_family="diode",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="A", electrical_type="passive"),
+                LogicalPinDef(logical_pin="2", pin_name="K", electrical_type="passive"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=1000.0, max_current_ma=1000.0),
+            compatible_footprint_ids=["axial_diode_do41", "axial_diode_do35"],
+        ),
+        PartDefinition(
+            part_def_id="diode_1n5819",
+            name="1N5819 Schottky Barrier Diode",
+            part_family="diode",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="A", electrical_type="passive"),
+                LogicalPinDef(logical_pin="2", pin_name="K", electrical_type="passive"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=40.0, max_current_ma=1000.0),
+            compatible_footprint_ids=["axial_diode_do41", "axial_diode_do35"],
+        ),
+        PartDefinition(
             part_def_id="led_generic",
             name="Generic Indicator LED",
             part_family="led",
@@ -315,6 +339,99 @@ def _build_part_library() -> dict[str, PartDefinition]:
             compatible_footprint_ids=["dip_14_socket", "dip_14_direct"],
         ),
         PartDefinition(
+            part_def_id="ic_tl072",
+            name="TL072 Dual Low-Noise JFET Op-Amp",
+            part_family="opamp",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="OUT1", electrical_type="output"),
+                LogicalPinDef(logical_pin="2", pin_name="IN1-", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="IN1+", electrical_type="input"),
+                LogicalPinDef(logical_pin="4", pin_name="VCC-", electrical_type="power"),
+                LogicalPinDef(logical_pin="5", pin_name="IN2+", electrical_type="input"),
+                LogicalPinDef(logical_pin="6", pin_name="IN2-", electrical_type="input"),
+                LogicalPinDef(logical_pin="7", pin_name="OUT2", electrical_type="output"),
+                LogicalPinDef(logical_pin="8", pin_name="VCC+", electrical_type="power"),
+            ],
+            is_polarized=True,
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="opamp_ab",
+                    shared_fixed_pins=["4", "8"],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2", "3"]),
+                        SubunitDef(unit_id="B", ordered_pins=["7", "6", "5"]),
+                    ],
+                )
+            ],
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=36.0),
+            compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
+        ),
+        PartDefinition(
+            part_def_id="ic_lm393",
+            name="LM393 Dual Differential Comparator",
+            part_family="opamp",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="OUT1", electrical_type="output"),
+                LogicalPinDef(logical_pin="2", pin_name="IN1-", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="IN1+", electrical_type="input"),
+                LogicalPinDef(logical_pin="4", pin_name="GND", electrical_type="ground"),
+                LogicalPinDef(logical_pin="5", pin_name="IN2+", electrical_type="input"),
+                LogicalPinDef(logical_pin="6", pin_name="IN2-", electrical_type="input"),
+                LogicalPinDef(logical_pin="7", pin_name="OUT2", electrical_type="output"),
+                LogicalPinDef(logical_pin="8", pin_name="VCC", electrical_type="power"),
+            ],
+            is_polarized=True,
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="comparator_ab",
+                    shared_fixed_pins=["4", "8"],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2", "3"]),
+                        SubunitDef(unit_id="B", ordered_pins=["7", "6", "5"]),
+                    ],
+                )
+            ],
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=36.0),
+            compatible_footprint_ids=["dip_8_socket", "dip_8_direct"],
+        ),
+        PartDefinition(
+            part_def_id="ic_74hc00",
+            name="74HC00 Quad 2-Input NAND Gate",
+            part_family="logic_ic",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="1A", electrical_type="input"),
+                LogicalPinDef(logical_pin="2", pin_name="1B", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="1Y", electrical_type="output"),
+                LogicalPinDef(logical_pin="4", pin_name="2A", electrical_type="input"),
+                LogicalPinDef(logical_pin="5", pin_name="2B", electrical_type="input"),
+                LogicalPinDef(logical_pin="6", pin_name="2Y", electrical_type="output"),
+                LogicalPinDef(logical_pin="7", pin_name="GND", electrical_type="ground"),
+                LogicalPinDef(logical_pin="8", pin_name="3Y", electrical_type="output"),
+                LogicalPinDef(logical_pin="9", pin_name="3A", electrical_type="input"),
+                LogicalPinDef(logical_pin="10", pin_name="3B", electrical_type="input"),
+                LogicalPinDef(logical_pin="11", pin_name="4Y", electrical_type="output"),
+                LogicalPinDef(logical_pin="12", pin_name="4A", electrical_type="input"),
+                LogicalPinDef(logical_pin="13", pin_name="4B", electrical_type="input"),
+                LogicalPinDef(logical_pin="14", pin_name="VCC", electrical_type="power"),
+            ],
+            is_polarized=True,
+            swappable_pin_groups=[["1", "2"], ["4", "5"], ["9", "10"], ["12", "13"]],
+            swappable_subunits=[
+                SubunitSwapGroup(
+                    group_id="nand_quad",
+                    shared_fixed_pins=["7", "14"],
+                    units=[
+                        SubunitDef(unit_id="A", ordered_pins=["1", "2", "3"]),
+                        SubunitDef(unit_id="B", ordered_pins=["4", "5", "6"]),
+                        SubunitDef(unit_id="C", ordered_pins=["9", "10", "8"]),
+                        SubunitDef(unit_id="D", ordered_pins=["12", "13", "11"]),
+                    ],
+                )
+            ],
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=6.0),
+            compatible_footprint_ids=["dip_14_socket", "dip_14_direct"],
+        ),
+        PartDefinition(
             part_def_id="ic_ne555",
             name="NE555 Precision Timer",
             part_family="timer",
@@ -359,6 +476,19 @@ def _build_part_library() -> dict[str, PartDefinition]:
             compatible_footprint_ids=["to220_vertical"],
         ),
         PartDefinition(
+            part_def_id="reg_lm317",
+            name="LM317 Adjustable Linear Regulator",
+            part_family="regulator",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="ADJ", electrical_type="input"),
+                LogicalPinDef(logical_pin="2", pin_name="VOUT", electrical_type="power"),
+                LogicalPinDef(logical_pin="3", pin_name="VIN", electrical_type="power"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=40.0, max_current_ma=1500.0),
+            compatible_footprint_ids=["to220_vertical"],
+        ),
+        PartDefinition(
             part_def_id="npn_s8050",
             name="S8050 NPN Transistor",
             part_family="transistor",
@@ -383,6 +513,32 @@ def _build_part_library() -> dict[str, PartDefinition]:
             is_polarized=True,
             default_electrical_ratings=ElectricalRatings(max_voltage_v=25.0, max_current_ma=500.0),
             compatible_footprint_ids=["to92_transistor"],
+        ),
+        PartDefinition(
+            part_def_id="nmos_2n7000",
+            name="2N7000 N-Channel MOSFET",
+            part_family="transistor",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="S", electrical_type="passive"),
+                LogicalPinDef(logical_pin="2", pin_name="G", electrical_type="input"),
+                LogicalPinDef(logical_pin="3", pin_name="D", electrical_type="passive"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=60.0, max_current_ma=200.0),
+            compatible_footprint_ids=["to92_transistor"],
+        ),
+        PartDefinition(
+            part_def_id="nmos_irfz44n",
+            name="IRFZ44N Power N-Channel MOSFET",
+            part_family="transistor",
+            pins=[
+                LogicalPinDef(logical_pin="1", pin_name="G", electrical_type="input"),
+                LogicalPinDef(logical_pin="2", pin_name="D", electrical_type="passive"),
+                LogicalPinDef(logical_pin="3", pin_name="S", electrical_type="passive"),
+            ],
+            is_polarized=True,
+            default_electrical_ratings=ElectricalRatings(max_voltage_v=55.0, max_current_ma=49000.0),
+            compatible_footprint_ids=["to220_vertical"],
         ),
         PartDefinition(
             part_def_id="trimmer_pot",

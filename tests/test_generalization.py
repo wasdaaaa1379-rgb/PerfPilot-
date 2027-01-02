@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
+import os
 import statistics
 import time
 from collections import Counter
@@ -26,7 +28,9 @@ from perfpilot.models.layout import PlacementItem
 from perfpilot.solver.engine import solve_project
 from tests.generalization_circuits import GENERALIZATION_CASES, GeneralizationCase
 
-_REPORT_DIR = Path(__file__).resolve().parent.parent / "exports" / "generalization-baseline"
+_EXPORTS_ROOT = Path(__file__).resolve().parent.parent / "exports"
+_BASELINE_REPORT_DIR = _EXPORTS_ROOT / "generalization-baseline"
+_RUNS_REPORT_ROOT = _EXPORTS_ROOT / "generalization-runs"
 _EXPECTED_EXPORT_FILES = {
     "front_top_1to1.svg",
     "back_mirror_1to1.svg",
@@ -34,6 +38,39 @@ _EXPECTED_EXPORT_FILES = {
     "soldering_guide.json",
     "board_3d.html",
 }
+
+
+def _resolve_report_dirs(run_id: str | None = None) -> list[Path]:
+    """Resolve generalization report output dir(s); only update baseline when PERFPILOT_UPDATE_GEN_BASELINE=1."""
+    custom_dir = os.environ.get("PERFPILOT_GEN_REPORT_DIR", "").strip()
+    if custom_dir:
+        primary = Path(custom_dir)
+    else:
+        rid = run_id or f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+        primary = _RUNS_REPORT_ROOT / rid
+
+    dirs = [primary]
+    if os.environ.get("PERFPILOT_UPDATE_GEN_BASELINE", "").strip() == "1":
+        if _BASELINE_REPORT_DIR.resolve() != primary.resolve():
+            dirs.append(_BASELINE_REPORT_DIR)
+    return dirs
+
+
+def test_generalization_report_dir_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Default generalization reports write under generalization-runs/ without clobbering generalization-baseline/."""
+    monkeypatch.delenv("PERFPILOT_GEN_REPORT_DIR", raising=False)
+    monkeypatch.delenv("PERFPILOT_UPDATE_GEN_BASELINE", raising=False)
+    default_dirs = _resolve_report_dirs(run_id="test-run-01")
+    assert default_dirs == [_RUNS_REPORT_ROOT / "test-run-01"]
+    assert _BASELINE_REPORT_DIR not in default_dirs
+
+    custom = tmp_path / "custom-gen-out"
+    monkeypatch.setenv("PERFPILOT_GEN_REPORT_DIR", str(custom))
+    assert _resolve_report_dirs() == [custom]
+
+    monkeypatch.setenv("PERFPILOT_UPDATE_GEN_BASELINE", "1")
+    with_baseline = _resolve_report_dirs()
+    assert with_baseline == [custom, _BASELINE_REPORT_DIR]
 
 
 def test_generalization_suite_structure_and_ingestion() -> None:
@@ -299,6 +336,7 @@ def test_generalization_suite_e2e_baseline(tmp_path: Path) -> None:
                     "reason_summary": f"CRASH: {type(exc).__name__}: {exc}",
                     "failure_reasons": [],
                     "violation_codes": [],
+                    "solder_access_blocked": 0,
                 }
             )
             continue
@@ -374,6 +412,9 @@ def test_generalization_suite_e2e_baseline(tmp_path: Path) -> None:
         for code, cnt in sorted(conf_codes.items()):
             reason_parts.append(f"conf:{code}x{cnt}")
 
+        solder_access_blocked_cnt = sum(
+            1 for v in live_eval.violations if v.code == "solder_access_blocked"
+        )
         rows.append(
             {
                 "case_id": case.case_id,
@@ -409,6 +450,7 @@ def test_generalization_suite_e2e_baseline(tmp_path: Path) -> None:
                     "error": dict(err_codes),
                     "confirm_required": dict(conf_codes),
                 },
+                "solder_access_blocked": solder_access_blocked_cnt,
             }
         )
 
@@ -452,21 +494,31 @@ def test_generalization_suite_e2e_baseline(tmp_path: Path) -> None:
             "dt_mean_s": round(statistics.mean(dom_dts), 4) if dom_dts else 0.0,
         }
 
-    _REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    solder_access_blocked_total = sum(int(r.get("solder_access_blocked", 0)) for r in rows)
+    summary["solder_access_blocked_total"] = solder_access_blocked_total
+
+    report_dirs = _resolve_report_dirs()
     report_payload = {
         "summary": summary,
         "domain_summary": domain_summary,
         "cases": rows,
     }
-    (_REPORT_DIR / "report.json").write_text(
-        json.dumps(report_payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    report_json_text = json.dumps(report_payload, indent=2, ensure_ascii=False) + "\n"
     report_md = _format_markdown_report(rows, summary, domain_summary)
-    (_REPORT_DIR / "report.md").write_text(report_md, encoding="utf-8")
+    for report_dir in report_dirs:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "report.json").write_text(report_json_text, encoding="utf-8")
+        (report_dir / "report.md").write_text(report_md, encoding="utf-8")
 
     print("\n" + report_md)
 
     assert crash_count == 0, f"Solver crashed on {crash_count} circuit(s)"
     assert drc_consistent_count == total, f"DRC consistency {drc_consistent_count}/{total}"
     assert export_gate_consistent_count == total, f"Export gate consistency {export_gate_consistent_count}/{total}"
+    assert solderable_count >= 14, f"Generalization solderable regression: {solderable_count}/{total} < 14"
+    assert pass_clean_count >= 10, f"Generalization pass_clean regression: {pass_clean_count}/{total} < 10"
+    for dom, ds in domain_summary.items():
+        assert ds["solderable"] >= 2, f"Domain {dom!r} solderable regression: {ds['solderable']} < 2"
+    assert solder_access_blocked_total == 0, (
+        f"Generalization solder_access_blocked regression: total={solder_access_blocked_total} != 0"
+    )

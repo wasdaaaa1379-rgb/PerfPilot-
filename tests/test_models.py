@@ -741,3 +741,141 @@ def test_routing_endpoint_and_bent_lead_source_model_invariants() -> None:
             continuity_passed=True,
             power_on_passed=True,
         )
+
+
+def test_74hc00_combined_pin_and_subunit_swaps_and_structural_error_finder() -> None:
+    """74HC00 supports intra-gate and combined gate+input swaps; structural error finder catches tampered/stripped items."""
+    from perfpilot.library import get_footprint, get_part
+    from perfpilot.models import (
+        UncertainItem,
+        find_structural_netlist_errors,
+        validate_pin_swap_map,
+    )
+
+    hc00 = get_part("ic_74hc00")
+    dip14_var = get_footprint("dip_14_socket").mounting_variants[0]
+
+    # Positive: pure Gate A input swap (1<->2)
+    validate_pin_swap_map(hc00, dip14_var, {"1": "2", "2": "1"})
+
+    # Positive: Gate A <-> Gate B subunit swap combined with Gate A input swap
+    validate_pin_swap_map(
+        hc00,
+        dip14_var,
+        {"1": "5", "2": "4", "3": "6", "4": "1", "5": "2", "6": "3"},
+    )
+
+    # Override boundaries: disable_pin_swap blocks 1<->2 but allows pure gate swap; disable_subunit_swap does the reverse
+    with pytest.raises(ValueError, match="disabled"):
+        validate_pin_swap_map(
+            hc00, dip14_var, {"1": "2", "2": "1"}, InstanceOverrides(disable_pin_swap=True)
+        )
+    validate_pin_swap_map(
+        hc00,
+        dip14_var,
+        {"1": "4", "2": "5", "3": "6", "4": "1", "5": "2", "6": "3"},
+        InstanceOverrides(disable_pin_swap=True),
+    )
+    validate_pin_swap_map(
+        hc00, dip14_var, {"1": "2", "2": "1"}, InstanceOverrides(disable_subunit_swap=True)
+    )
+    with pytest.raises(ValueError, match="disabled"):
+        validate_pin_swap_map(
+            hc00,
+            dip14_var,
+            {"1": "5", "2": "4", "3": "6", "4": "1", "5": "2", "6": "3"},
+            InstanceOverrides(disable_subunit_swap=True),
+        )
+
+    # Negative: illegal input<->output swap and partial cross-gate swap must still fail
+    with pytest.raises(ValueError, match="Illegal intra-unit pin swap"):
+        validate_pin_swap_map(hc00, dip14_var, {"1": "3", "3": "1"})
+    with pytest.raises(ValueError, match="Partial or invalid subunit swap"):
+        validate_pin_swap_map(hc00, dip14_var, {"1": "4", "4": "1"})
+    with pytest.raises(ValueError, match="Illegal intra-unit pin swap"):
+        validate_pin_swap_map(
+            _ne5532_part(), _dip8_fp().mounting_variants[0], {"2": "3", "3": "2"}
+        )
+
+    # Backward-compatible field defaults
+    u_item = UncertainItem(item_id="unc_x", target_ref="U1", message="check")
+    assert u_item.blocking_kind == "confirmable"
+    comp = ComponentInstance(
+        refdes="U1", part_def_id="ic_74hc00", footprint_id="dip_14_socket", value="74HC00"
+    )
+    assert comp.independent_refdes is False
+    net_pwr = NetDef(
+        net_id="VCC",
+        name="VCC",
+        net_class="power",
+        nodes=[NetNode(refdes="U1", logical_pin="14")],
+        net_status="single_pin_floating",
+    )
+    assert net_pwr.external_supply_confirmed is False
+
+    # find_structural_netlist_errors catches manually resolved structural_error items AND stripped uncertain_items
+    parts_map = {"ic_74hc00": hc00, "res_generic": _resistor_part()}
+    nl_tampered = CanonicalNetlist(
+        source_type="manual",
+        components=[
+            comp,
+            ComponentInstance(
+                refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k"
+            ),
+        ],
+        nets=[
+            NetDef(
+                net_id="SIG_A",
+                name="SIG_A",
+                net_class="signal",
+                nodes=[
+                    NetNode(refdes="U1", logical_pin="1"),
+                    NetNode(refdes="R1", logical_pin="1"),
+                ],
+            ),
+            NetDef(
+                net_id="SIG_B",
+                name="SIG_B",
+                net_class="signal",
+                nodes=[
+                    NetNode(refdes="U1", logical_pin="2"),
+                    NetNode(refdes="R1", logical_pin="2"),
+                ],
+            ),
+        ],
+        uncertain_items=[
+            UncertainItem(
+                item_id="unc_model_conflict_U1",
+                target_ref="U1",
+                message="conflict",
+                resolved=True,
+                blocking_kind="structural_error",
+            )
+        ],
+    )
+    errs = find_structural_netlist_errors(nl_tampered, parts_map)
+    assert any("unc_model_conflict_U1" in e for e in errs)
+    assert any("missing shared power/ground pin" in e for e in errs)
+
+    # Even after deleting uncertain_items, live topology still detects missing shared power pins on active subunit
+    nl_stripped = nl_tampered.model_copy(update={"uncertain_items": []})
+    errs_stripped = find_structural_netlist_errors(nl_stripped, parts_map)
+    assert any("U1" in e and "missing shared power/ground pin" in e for e in errs_stripped)
+
+    # Minimal 1-signal-pin unit test netlist is not falsely blocked
+    nl_minimal = CanonicalNetlist(
+        source_type="manual",
+        components=nl_tampered.components,
+        nets=[
+            NetDef(
+                net_id="SIG_A",
+                name="SIG_A",
+                net_class="signal",
+                nodes=[
+                    NetNode(refdes="U1", logical_pin="1"),
+                    NetNode(refdes="R1", logical_pin="1"),
+                ],
+            )
+        ],
+    )
+    assert find_structural_netlist_errors(nl_minimal, parts_map) == []

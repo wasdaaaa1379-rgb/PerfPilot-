@@ -79,13 +79,20 @@ def _candidate_pin_swaps(
     variant: MountingVariant,
     max_candidates: int = 64,
 ) -> list[dict[str, str]]:
-    """Enumerate all legal pin_swap_map combinations across all swappable_subunits and swappable_pin_groups."""
+    """Enumerate legal pin_swap_map combinations across swappable_subunits and swappable_pin_groups."""
     ovr = comp.instance_overrides
     disable_pin = ovr.disable_pin_swap if ovr else False
     disable_sub = ovr.disable_subunit_swap if ovr else False
+    nc_set = set(comp.nc_pins)
+
+    subunit_pins_all: set[str] = {
+        p
+        for sg in part.swappable_subunits
+        for u in sg.units
+        for p in u.ordered_pins
+    }
 
     subunit_choices_per_group: list[list[dict[str, str]]] = []
-    subunit_pins_used: set[str] = set()
     if not disable_sub and part.swappable_subunits:
         for sg in part.swappable_subunits:
             group_maps: list[dict[str, str]] = []
@@ -102,47 +109,110 @@ def _candidate_pin_swaps(
                     group_maps.append(cand)
             if group_maps:
                 subunit_choices_per_group.append(group_maps)
-                for u in sg.units:
-                    subunit_pins_used.update(u.ordered_pins)
 
-    pin_choices_per_group: list[list[dict[str, str]]] = []
+    intra_pin_groups: list[list[str]] = []
+    ext_pin_choices_per_group: list[list[dict[str, str]]] = []
     if not disable_pin and part.swappable_pin_groups:
+        active_intra: list[list[str]] = []
+        inactive_intra: list[list[str]] = []
         for grp in part.swappable_pin_groups:
-            if len(grp) < 2 or any(p in subunit_pins_used for p in grp):
+            if len(grp) < 2:
                 continue
-            group_maps = []
-            seen_g = set()
-            for perm in itertools.islice(itertools.permutations(grp), 24):
-                cand = {a: b for a, b in zip(grp, perm, strict=True) if a != b}
-                key = tuple(sorted(cand.items()))
-                if key not in seen_g:
-                    seen_g.add(key)
-                    group_maps.append(cand)
-            if group_maps:
-                pin_choices_per_group.append(group_maps)
+            if any(p in subunit_pins_all for p in grp):
+                if any(p not in nc_set for p in grp):
+                    active_intra.append(list(grp))
+                else:
+                    inactive_intra.append(list(grp))
+            else:
+                group_maps = []
+                seen_g = set()
+                for perm in itertools.islice(itertools.permutations(grp), 24):
+                    cand = {a: b for a, b in zip(grp, perm, strict=True) if a != b}
+                    key = tuple(sorted(cand.items()))
+                    if key not in seen_g:
+                        seen_g.add(key)
+                        group_maps.append(cand)
+                if group_maps:
+                    ext_pin_choices_per_group.append(group_maps)
+        intra_pin_groups = [*active_intra, *inactive_intra]
 
-    all_group_choices = [*subunit_choices_per_group, *pin_choices_per_group]
-    if not all_group_choices:
+    if not subunit_choices_per_group and not ext_pin_choices_per_group and not intra_pin_groups:
         return [{}]
 
     swaps: list[dict[str, str]] = [{}]
     seen_all: set[tuple[tuple[str, str], ...]] = {()}
 
-    for combo in itertools.islice(itertools.product(*all_group_choices), max_candidates * 2):
-        merged: dict[str, str] = {}
-        for part_map in combo:
-            merged.update(part_map)
-        key = tuple(sorted(merged.items()))
-        if key in seen_all:
-            continue
-        try:
-            validate_pin_swap_map(part, variant, merged, ovr)
-        except ValueError:
-            continue
-        seen_all.add(key)
-        swaps.append(merged)
+    def _try_add(cand: dict[str, str]) -> bool:
         if len(swaps) >= max_candidates:
-            break
+            return False
+        cleaned = {k: v for k, v in cand.items() if k != v}
+        key = tuple(sorted(cleaned.items()))
+        if key in seen_all:
+            return True
+        try:
+            validate_pin_swap_map(part, variant, cleaned, ovr)
+        except ValueError:
+            return True
+        seen_all.add(key)
+        swaps.append(cleaned)
+        return len(swaps) < max_candidates
+
+    def _compose_maps(outer: Mapping[str, str], inner: Mapping[str, str]) -> dict[str, str]:
+        keys = set(outer.keys()) | set(inner.keys())
+        out: dict[str, str] = {}
+        for k in keys:
+            mid = inner.get(k, k)
+            dst = outer.get(mid, mid)
+            if dst != k:
+                out[k] = dst
+        return out
+
+    # 1. Single intra-unit pin-group swaps first (e.g. 74HC00 gate input swaps 1<->2, 4<->5, ...)
+    single_intra_maps: list[dict[str, str]] = []
+    for grp in intra_pin_groups:
+        for perm in itertools.islice(itertools.permutations(grp), 24):
+            cand = {a: b for a, b in zip(grp, perm, strict=True) if a != b}
+            if cand:
+                single_intra_maps.append(cand)
+                if not _try_add(cand):
+                    return swaps
+
+    # 2. Pure subunit permutations + external pin-group combinations
+    pure_subunit_maps: list[dict[str, str]] = []
+    base_choices = [*subunit_choices_per_group, *ext_pin_choices_per_group]
+    if base_choices:
+        for combo in itertools.islice(itertools.product(*base_choices), max_candidates * 2):
+            merged: dict[str, str] = {}
+            for part_map in combo:
+                merged.update(part_map)
+            if merged:
+                pure_subunit_maps.append(merged)
+            if not _try_add(merged):
+                return swaps
+
+    # 3. Combined subunit permutation + active intra-unit pin swap
+    if subunit_choices_per_group and single_intra_maps:
+        for sub_map in pure_subunit_maps:
+            for intra_map in single_intra_maps:
+                if not _try_add(_compose_maps(sub_map, intra_map)):
+                    return swaps
+
+    # 4. Multi-group intra-unit pin swaps (e.g. swapping inputs on 2+ gates simultaneously)
+    if len(intra_pin_groups) >= 2:
+        intra_choices_per_group: list[list[dict[str, str]]] = []
+        for grp in intra_pin_groups[:6]:
+            g_maps: list[dict[str, str]] = [{}]
+            for perm in itertools.islice(itertools.permutations(grp), 6):
+                cand = {a: b for a, b in zip(grp, perm, strict=True) if a != b}
+                if cand and cand not in g_maps:
+                    g_maps.append(cand)
+            intra_choices_per_group.append(g_maps)
+        for combo in itertools.islice(itertools.product(*intra_choices_per_group), max_candidates * 2):
+            merged = {}
+            for part_map in combo:
+                merged.update(part_map)
+            if not _try_add(merged):
+                return swaps
 
     return swaps
 

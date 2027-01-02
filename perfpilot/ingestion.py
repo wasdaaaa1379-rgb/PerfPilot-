@@ -8,7 +8,7 @@ import io
 import json
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +28,11 @@ from perfpilot.models.netlist import (
     VerificationChecklist,
 )
 from perfpilot.models.parts import FootprintDef, PartDefinition
-from perfpilot.models.project import ProjectDocument
+from perfpilot.models.project import (
+    _STRUCTURAL_UNCERTAIN_PREFIXES,
+    ProjectDocument,
+    find_structural_netlist_errors,
+)
 
 
 @dataclass
@@ -654,6 +658,7 @@ _SMD_FOOTPRINT_RE = re.compile(
     r"|(?<![A-Z0-9])(?:SOIC|SOP|SSOP|TSSOP|HTSSOP|MSOP|VSSOP|QSOP|"
     r"QFN|VQFN|WQFN|TQFN|QFP|LQFP|TQFP|PQFP|DFN|WSON|USON|BGA|WLCSP|CSP|SMD)(?:-?\d+)?(?![A-Z0-9])"
     r"|(?<![A-Z0-9])(?:SOT(?:-?\d+)?(?![A-Z0-9]|_THT)|SO-\d+(?![A-Z0-9])|SC-?70(?![A-Z0-9]))"
+    r"|(?<![A-Z0-9])(?:D_SMA|D_SMB|D_SMC|SOD-(?:123|128|323|523|923)[A-Z]?|DO-214(?:AA|AB|AC)?)(?![A-Z0-9])"
     r"|(?<![A-Z0-9])(?:[RC])?(?:0201|0402|0603|0805|1206|1210|2010|2512)(?![A-Z0-9])",
     re.IGNORECASE,
 )
@@ -664,28 +669,77 @@ _PART_MODEL_CANONICAL_TOKENS: dict[str, tuple[str, ...]] = {
     "ic_lm358": ("LM358",),
     "ic_opa2140": ("OPA2140",),
     "ic_lm324": ("LM324",),
+    "ic_tl072": ("TL072",),
+    "ic_lm393": ("LM393",),
+    "ic_74hc00": ("74HC00", "SN74HC00", "CD74HC00"),
     "ic_ne555": ("NE555",),
     "reg_ams1117": ("AMS1117",),
     "reg_7805": ("7805", "LM7805", "L7805"),
+    "reg_lm317": ("LM317",),
     "npn_s8050": ("S8050",),
     "pnp_s8550": ("S8550",),
+    "nmos_2n7000": ("2N7000",),
+    "nmos_irfz44n": ("IRFZ44N",),
+    "diode_1n4007": ("1N4007",),
+    "diode_1n5819": ("1N5819",),
+    "diode_1n4148": ("1N4148",),
 }
+
+_GENERIC_DIODE_VALUES: frozenset[str] = frozenset(
+    {
+        "D",
+        "DIODE",
+        "D_SMALL",
+        "D_SCHOTTKY",
+        "D_SCHOTTKY_SMALL",
+        "D_ALT",
+        "D_FILL",
+        "D_ZENER",
+        "D_ZENER_SMALL",
+        "UNKNOWN",
+    }
+)
+
+_MULTI_UNIT_REF_RE = re.compile(r"^([A-Za-z]+\d+)(?:([A-Za-z])|\.(\d+))$")
+_PASSIVE_VALUE_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?\s*(?:[PNU\u03bcUMKG]?[\u03a9RFH]?|OHM|OHMS|KOHM|MOHM|NF|UF|PF|MF)?|\d+[RKM]\d+)$",
+    re.IGNORECASE,
+)
+_SMA_TOKEN_RE = re.compile(r"(?<![A-Z0-9])SMA(?![A-Z0-9])")
+_WORD_7400_RE = re.compile(r"(?<![A-Z0-9])7400(?![A-Z0-9])")
+_WORD_7805_RE = re.compile(r"(?<![A-Z0-9])7805(?![A-Z0-9])")
+_FOUR_PIN_SWITCH_PART_RE = re.compile(
+    r"(?:4PIN|4_PIN|DUAL|MEC|DPST|DPDT|SPDT|2X2|TACT|3PIN)",
+    re.IGNORECASE,
+)
+_FOUR_PIN_SWITCH_FP_RE = re.compile(
+    r"(?:4PIN|4_PIN|4P(?![A-Z0-9])|TACT.*6X6|SW_PUSH_6MM|SW_TACT|DUAL|MEC)",
+    re.IGNORECASE,
+)
 
 
 def _is_smd_footprint(footprint_name: str) -> bool:
     """Return True if a source footprint string matches common surface-mount (SMD) markers."""
     if not footprint_name:
         return False
+    upper = footprint_name.upper()
+    if ("_THT" in upper or "THT:" in upper) and "_SMD" not in upper and "SMD:" not in upper:
+        return False
     return _SMD_FOOTPRINT_RE.search(footprint_name) is not None
 
 
-def _detect_reused_part_alias(refdes: str, value: str, part_def_id: str) -> str | None:
-    """Return a confirmation message when a source IC value reuses another IC's pinout model."""
+def _detect_reused_part_alias(
+    refdes: str, value: str, part_def_id: str, kicad_part: str = ""
+) -> str | None:
+    """Return a confirmation message when a source part value reuses another part's pinout model."""
     canonical_tokens = _PART_MODEL_CANONICAL_TOKENS.get(part_def_id)
     if not canonical_tokens:
         return None
-    upper_val = value.upper()
-    if any(tok in upper_val for tok in canonical_tokens):
+    upper_val = value.strip().upper()
+    upper_part = kicad_part.strip().upper()
+    if part_def_id.startswith("diode_") and upper_val in _GENERIC_DIODE_VALUES:
+        return None
+    if any(tok in upper_val or tok in upper_part for tok in canonical_tokens):
         return None
     return (
         f"Component {refdes} ({value}) reused shared pinout model {part_def_id!r} "
@@ -693,54 +747,200 @@ def _detect_reused_part_alias(refdes: str, value: str, part_def_id: str) -> str 
     )
 
 
-def _infer_part_and_footprint(
-    refdes: str, value: str, kicad_fp: str
-) -> tuple[str, str, str | None]:
-    """Infer (part_def_id, footprint_id, uncertainty_message) from KiCad/EasyEDA fields."""
-    v = value.upper()
-    fp = kicad_fp.upper()
-    r = refdes.upper()
+def _resolve_component_categories(
+    refdes: str,
+    kicad_fp: str,
+    kicad_lib: str,
+    kicad_part: str,
+) -> tuple[str | None, str | None]:
+    """Independently resolve (symbol_or_fp_category, refdes_category)."""
+    r = refdes.strip().upper()
+    fp = kicad_fp.strip().upper()
+    lib = kicad_lib.strip().upper()
+    kp = kicad_part.strip().upper()
 
-    if "NE5532" in v:
-        return "ic_ne5532", "dip_8_socket", None
-    if "LM311" in v:
-        return "ic_lm311", "dip_8_socket", None
-    if "LM358" in v:
-        return "ic_lm358", "dip_8_socket", None
-    if any(tok in v for tok in ("OPA2140", "TL082", "OPA2134")):
-        return "ic_opa2140", "dip_8_socket", None
-    if "LM324" in v:
-        return "ic_lm324", "dip_14_socket", None
-    if "NE555" in v:
-        return "ic_ne555", "dip_8_socket", None
-    if "STM32" in v or "BLUEPILL" in fp:
-        return "mod_stm32_bluepill", "mod_stm32_bluepill", None
-    if "OLED" in v or "SSD1306" in v:
-        return "mod_oled_i2c", "mod_oled_096_4p", None
-    if "ADS1115" in v:
-        return "mod_ads1115", "mod_adc_ads1115", None
-    if "AMS1117" in v:
-        return "reg_ams1117", "mod_buck_ams1117", None
-    if "7805" in v:
-        return "reg_7805", "to220_vertical", None
-    if "SMA" in v or "SMA" in fp:
-        return "conn_sma", "sma_edge_th", None
-    if r.startswith("D") or "LED" in v or "LED" in fp:
-        if "LED" in v or "LED" in fp:
-            return "led_generic", "led_5mm", None
-        return "diode_1n4148", "axial_diode_do35", None
+    symbol_cat: str | None = None
     if (
-        r.startswith("Q")
-        or any(
-            tok in v
-            for tok in ("S8050", "S8550", "2N2222", "2N3904", "2N3906", "2N2905", "BC547", "BC557")
-        )
-        or "TO-92" in fp
-        or "TO92" in fp
+        "3296" in fp
+        or "POTENTIOMETER" in fp
+        or "POTENTIOMETER" in kp
+        or kp.startswith("R_POTENTIOMETER")
     ):
-        if any(tok in v for tok in ("S8550", "2N3906", "2N2905", "BC557", "PNP")):
+        symbol_cat = "potentiometer"
+    elif (
+        kp in ("R", "R_SMALL", "R_US", "R_SMALL_US")
+        or kp.startswith(("R_NETWORK", "R_PACK"))
+        or any(tok in fp for tok in ("RESISTOR_THT", "RESISTOR_SMD", "R_AXIAL"))
+    ):
+        symbol_cat = "resistor"
+    elif (
+        kp in ("C", "C_SMALL", "CP", "CP1", "C_POLARIZED", "C_POLARIZED_SMALL", "C_POLARIZED_US", "C_POLARIZED_SMALL_US")
+        or kp.startswith(("C_POLARIZED", "CP_", "CP1"))
+        or any(tok in fp for tok in ("CAPACITOR_THT", "CAPACITOR_SMD", "CP_RADIAL", "C_DISC", "C_RADIAL", "C_AXIAL"))
+    ):
+        symbol_cat = "capacitor"
+    elif "LED" in kp or "LED" in fp or lib == "LED":
+        symbol_cat = "led"
+    elif (
+        kp in ("D", "D_SMALL", "D_SCHOTTKY", "D_SCHOTTKY_SMALL", "D_ZENER", "D_ZENER_SMALL", "D_ALT", "D_FILL", "D_TVS")
+        or kp.startswith(("D_", "DIODE"))
+        or any(tok in fp for tok in ("DIODE_THT", "DIODE_SMD", "D_DO-", "D_SMA", "D_SMB", "D_SMC", "D_SOD"))
+        or lib.startswith("DIODE")
+    ):
+        symbol_cat = "diode"
+    elif lib == "SWITCH" or kp.startswith(("SW_", "SWITCH")) or "BUTTON_SWITCH" in fp or "TACT" in fp:
+        symbol_cat = "switch"
+    elif (
+        "CONNECTOR" in lib
+        or "CONNECTOR" in fp
+        or "RF_CONNECTOR" in lib
+        or "RF_CONNECTOR" in fp
+        or "PINHEADER" in fp
+        or "PINSOCKET" in fp
+        or "TERMINALBLOCK" in fp
+        or "COAXIAL" in fp
+        or kp.startswith(("CONN_", "CON_"))
+    ):
+        symbol_cat = "connector"
+    elif lib.startswith("TRANSISTOR") or kp.startswith(("Q_NPN", "Q_PNP", "Q_NMOS", "Q_PMOS")):
+        symbol_cat = "transistor"
+    elif lib.startswith("REGULATOR"):
+        symbol_cat = "regulator"
+    elif "BLUEPILL" in fp or "OLED" in fp or "ADS1115" in fp:
+        symbol_cat = "module"
+    elif (
+        lib in ("74XX", "4XXX", "AMPLIFIER_OPERATIONAL", "COMPARATOR", "TIMER", "ANALOG_ADC", "INTERFACE", "LOGIC_LEVELTRANSLATOR")
+        or lib.startswith(("AMPLIFIER_", "MCU_", "TIMER", "COMPARATOR", "74", "ANALOG_", "LOGIC_"))
+        or any(tok in fp for tok in ("PACKAGE_DIP", "DIP-", "PACKAGE_SO", "SOIC", "TSSOP", "SSOP", "QFP", "QFN"))
+    ):
+        symbol_cat = "ic"
+
+    ref_cat: str | None = None
+    if r.startswith("RV"):
+        ref_cat = "potentiometer"
+    elif r.startswith(("SW", "BTN")):
+        ref_cat = "switch"
+    elif r.startswith("R"):
+        ref_cat = "resistor"
+    elif r.startswith("C"):
+        ref_cat = "capacitor"
+    elif r.startswith(("LD", "LED")):
+        ref_cat = "led"
+    elif r.startswith("D"):
+        ref_cat = "diode"
+    elif r.startswith("Q"):
+        ref_cat = "transistor"
+    elif r.startswith(("J", "P", "H", "CN", "CON")):
+        ref_cat = "connector"
+    elif r.startswith(("U", "IC")):
+        ref_cat = "ic"
+
+    return symbol_cat, ref_cat
+
+
+def _parse_specific_model(
+    text: str,
+    *,
+    is_ic_context: bool,
+    is_connector_context: bool,
+    is_passive_category: bool,
+) -> tuple[str, str, str] | None:
+    """Parse a single field (value OR kicad_part) into (part_def_id, footprint_id, model_category)."""
+    t = text.strip().upper()
+    if not t:
+        return None
+    if is_passive_category and _PASSIVE_VALUE_RE.match(t):
+        return None
+
+    if "NE5532" in t:
+        return "ic_ne5532", "dip_8_socket", "ic"
+    if "LM311" in t:
+        return "ic_lm311", "dip_8_socket", "ic"
+    if "LM358" in t:
+        return "ic_lm358", "dip_8_socket", "ic"
+    if "TL072" in t:
+        return "ic_tl072", "dip_8_socket", "ic"
+    if "LM393" in t:
+        return "ic_lm393", "dip_8_socket", "ic"
+    if any(tok in t for tok in ("OPA2140", "TL082", "OPA2134")):
+        return "ic_opa2140", "dip_8_socket", "ic"
+    if "LM324" in t:
+        return "ic_lm324", "dip_14_socket", "ic"
+    if any(tok in t for tok in ("74HC00", "74LS00", "74HCT00")):
+        return "ic_74hc00", "dip_14_socket", "ic"
+    if _WORD_7400_RE.search(t) and is_ic_context:
+        return "ic_74hc00", "dip_14_socket", "ic"
+    if "NE555" in t:
+        return "ic_ne555", "dip_8_socket", "ic"
+    if "STM32" in t:
+        return "mod_stm32_bluepill", "mod_stm32_bluepill", "module"
+    if "OLED" in t or "SSD1306" in t:
+        return "mod_oled_i2c", "mod_oled_096_4p", "module"
+    if "ADS1115" in t:
+        return "mod_ads1115", "mod_adc_ads1115", "module"
+    if "AMS1117" in t:
+        return "reg_ams1117", "mod_buck_ams1117", "regulator"
+    if any(tok in t for tok in ("LM7805", "L7805", "MC7805")) or (
+        _WORD_7805_RE.search(t) and not is_passive_category
+    ):
+        return "reg_7805", "to220_vertical", "regulator"
+    if "LM317" in t:
+        return "reg_lm317", "to220_vertical", "regulator"
+    if _SMA_TOKEN_RE.search(t) and is_connector_context:
+        return "conn_sma", "sma_edge_th", "connector"
+    if "LED" in t:
+        return "led_generic", "led_5mm", "led"
+    if any(tok in t for tok in ("1N5819", "SS14", "1N5817", "1N5818")):
+        return "diode_1n5819", "axial_diode_do41", "diode"
+    if any(
+        tok in t
+        for tok in ("1N4001", "1N4002", "1N4003", "1N4004", "1N4005", "1N4006", "1N4007")
+    ):
+        return "diode_1n4007", "axial_diode_do41", "diode"
+    if any(tok in t for tok in ("1N4148", "1N914")):
+        return "diode_1n4148", "axial_diode_do35", "diode"
+    if any(tok in t for tok in ("2N7000", "BS170")):
+        return "nmos_2n7000", "to92_transistor", "transistor"
+    if any(tok in t for tok in ("IRFZ44N", "IRF540", "IRLZ44N")):
+        return "nmos_irfz44n", "to220_vertical", "transistor"
+    if any(tok in t for tok in ("S8550", "2N3906", "2N2905", "BC557")):
+        return "pnp_s8550", "to92_transistor", "transistor"
+    if any(tok in t for tok in ("S8050", "2N2222", "2N3904", "BC547")):
+        return "npn_s8050", "to92_transistor", "transistor"
+    return None
+
+
+def _categories_compatible(symbol_cat: str, model_cat: str) -> bool:
+    if symbol_cat == model_cat:
+        return True
+    if symbol_cat == "ic" and model_cat in ("ic", "regulator", "module"):
+        return True
+    if symbol_cat == "module" and model_cat in ("module", "regulator", "ic"):
+        return True
+    return False
+
+
+def _fallback_for_category(
+    cat: str | None,
+    refdes: str,
+    value: str,
+    kicad_fp: str,
+    kicad_part: str,
+) -> tuple[str, str, str | None]:
+    v = value.strip().upper()
+    fp = kicad_fp.strip().upper()
+    kp = kicad_part.strip().upper()
+    vp = f"{v} {kp}".strip()
+    fp_kp = f"{fp} {kp}".strip()
+
+    if cat == "led":
+        return "led_generic", "led_5mm", None
+    if cat == "diode":
+        return "diode_1n4148", "axial_diode_do35", None
+    if cat == "transistor" or "TO-92" in fp or "TO92" in fp:
+        if "PNP" in vp:
             return "pnp_s8550", "to92_transistor", None
-        if any(tok in v for tok in ("S8050", "2N2222", "2N3904", "BC547", "NPN")):
+        if "NPN" in vp:
             return "npn_s8050", "to92_transistor", None
         return (
             "npn_s8050",
@@ -748,43 +948,139 @@ def _infer_part_and_footprint(
             f"Unrecognized transistor {refdes} ({value}, {kicad_fp}); "
             "defaulted to npn_s8050/to92_transistor and requires manual NPN/PNP and EBC pinout confirmation",
         )
-    if r.startswith("RV") or "3296" in fp or "POTENTIOMETER" in fp:
+    if cat == "potentiometer":
         return "trimmer_pot", "trimmer_3296", None
-    if r.startswith("R"):
-        if v in ("0", "0R", "0OHM", "0Ω"):
+    if cat == "switch":
+        return "switch_tact", "tact_switch_6x6", None
+    if cat == "resistor":
+        if v in ("0", "0R", "0OHM", "0\u03a9"):
             return "res_zero_ohm_bridge", "axial_0.25w", None
         return "res_generic", "axial_0.25w", None
-    if r.startswith("C"):
-        if "ELEC" in fp or "UF" in v or "CP" in fp:
+    if cat == "capacitor":
+        if "ELEC" in fp or "UF" in v or "CP" in fp or kp.startswith(("C_POLARIZED", "CP")):
             return "cap_electrolytic", "radial_cap_elec_5mm", None
         return "cap_ceramic", "radial_cap_ceramic", None
-    if r.startswith("J") or r.startswith("P") or r.startswith("H"):
-        if "1X01" in fp or "1X1" in fp:
-            return "conn_header_1p", "header_1x1", None
-        if "1X02" in fp or "1X2" in fp:
-            return "conn_header_2p", "header_1x2", None
-        if "1X03" in fp or "1X3" in fp:
-            return "conn_header_3p", "header_1x3", None
-        if "1X04" in fp or "1X4" in fp:
-            return "conn_header_4p", "header_1x4", None
-        if "1X06" in fp or "1X6" in fp:
-            return "conn_header_6p", "header_1x6", None
-        if "TERMINAL" in fp or "KF301" in fp:
+    if cat == "connector":
+        for n_pins in (1, 2, 3, 4, 5, 6, 8):
+            if re.search(rf"1X0?{n_pins}(?![0-9])", fp_kp):
+                return f"conn_header_{n_pins}p", f"header_1x{n_pins}", None
+        if "TERMINAL" in fp_kp or "KF301" in fp_kp:
             return "conn_terminal_2p", "terminal_2p_5mm", None
         return (
             "conn_header_2p",
             "header_1x2",
             f"Connector {refdes} ({value}, {kicad_fp}) defaulted to conn_header_2p/header_1x2; please verify pin count",
         )
-    if r.startswith("SW"):
-        return "switch_tact", "tact_switch_6x6", None
-
     return (
         "res_generic",
         "axial_0.25w",
         f"Unrecognized component {refdes} (value={value!r}, footprint={kicad_fp!r}); "
         "defaulted to res_generic/axial_0.25w and requires manual confirmation",
     )
+
+
+def _analyze_kicad_component(
+    refdes: str,
+    value: str,
+    kicad_fp: str,
+    kicad_lib: str = "",
+    kicad_part: str = "",
+) -> tuple[str, str, str | None, str | None, str | None]:
+    """Independently resolve symbol category, value model, libsource model, and footprint; cross-check consistency.
+
+    Returns (part_def_id, footprint_id, uncertain_msg, model_conflict_msg, model_source).
+    """
+    fp = kicad_fp.strip().upper()
+    lib = kicad_lib.strip().upper()
+    symbol_cat, ref_cat = _resolve_component_categories(refdes, kicad_fp, kicad_lib, kicad_part)
+    eff_cat = symbol_cat or ref_cat
+
+    is_passive_category = eff_cat in ("resistor", "capacitor", "potentiometer")
+    is_ic_context = (
+        symbol_cat == "ic"
+        or ref_cat == "ic"
+        or lib in ("74XX", "4XXX")
+        or any(tok in fp for tok in ("DIP-14", "SOIC-14", "SO-14", "TSSOP-14"))
+    ) and not is_passive_category and symbol_cat not in ("diode", "led", "switch", "connector")
+    is_connector_context = (
+        symbol_cat == "connector"
+        or (symbol_cat is None and ref_cat == "connector")
+        or (symbol_cat is None and ref_cat is None)
+        or any(tok in fp for tok in ("COAX", "RF_", "CONNECTOR_COAXIAL", "SMA_AMP", "SMA_EDGE", "SMA_SAMTEC"))
+    ) and symbol_cat not in (
+        "diode",
+        "led",
+        "resistor",
+        "capacitor",
+        "potentiometer",
+        "switch",
+        "ic",
+        "transistor",
+        "regulator",
+    )
+
+    kp_model = _parse_specific_model(
+        kicad_part,
+        is_ic_context=is_ic_context or (symbol_cat == "ic"),
+        is_connector_context=is_connector_context,
+        is_passive_category=False,
+    )
+    value_model = _parse_specific_model(
+        value,
+        is_ic_context=is_ic_context,
+        is_connector_context=is_connector_context,
+        is_passive_category=is_passive_category,
+    )
+
+    # Cross-check 1: concrete value model vs concrete symbol model conflict
+    if value_model is not None and kp_model is not None and value_model[0] != kp_model[0]:
+        sym_desc = f"{kicad_lib}:{kicad_part}" if kicad_lib else kicad_part
+        conflict_msg = (
+            f"Component {refdes} has conflicting value {value!r} ({value_model[0]}) and "
+            f"symbol {sym_desc!r} ({kp_model[0]}); fix the schematic value or symbol before routing"
+        )
+        return kp_model[0], kp_model[1], None, conflict_msg, "kp"
+
+    # Cross-check 2: explicit symbol/footprint category vs concrete value model conflict
+    if (
+        symbol_cat is not None
+        and value_model is not None
+        and not _categories_compatible(symbol_cat, value_model[2])
+    ):
+        sym_desc = f"{kicad_lib}:{kicad_part}" if (kicad_lib or kicad_part) else kicad_fp
+        conflict_msg = (
+            f"Component {refdes} has conflicting value {value!r} ({value_model[0]}, category={value_model[2]}) "
+            f"and symbol/footprint {sym_desc!r} (category={symbol_cat}); fix the schematic before routing"
+        )
+        fb_part, fb_fp, _ = _fallback_for_category(symbol_cat, refdes, value, kicad_fp, kicad_part)
+        return fb_part, fb_fp, None, conflict_msg, "symbol_fallback"
+
+    if kp_model is not None:
+        return kp_model[0], kp_model[1], None, None, "kp"
+    if value_model is not None:
+        return value_model[0], value_model[1], None, None, "value"
+
+    if "BLUEPILL" in fp:
+        return "mod_stm32_bluepill", "mod_stm32_bluepill", None, None, "fp"
+    if is_connector_context and _SMA_TOKEN_RE.search(fp):
+        return "conn_sma", "sma_edge_th", None, None, "fp"
+
+    fb_part, fb_fp, fb_unc = _fallback_for_category(eff_cat, refdes, value, kicad_fp, kicad_part)
+    return fb_part, fb_fp, fb_unc, None, None
+
+
+def _infer_part_and_footprint(
+    refdes: str,
+    value: str,
+    kicad_fp: str,
+    kicad_lib: str = "",
+    kicad_part: str = "",
+) -> tuple[str, str, str | None]:
+    """Infer (part_def_id, footprint_id, uncertainty_message) from KiCad/EasyEDA fields."""
+    part_id, fp_id, unc_msg, conflict_msg, _ = _analyze_kicad_component(
+        refdes, value, kicad_fp, kicad_lib=kicad_lib, kicad_part=kicad_part
+    )
+    return part_id, fp_id, conflict_msg or unc_msg
 
 
 def import_kicad_netlist(
@@ -796,6 +1092,8 @@ def import_kicad_netlist(
     *,
     split_bare_headers: bool = False,
     mated_plug_refdes: set[str] | None = None,
+    external_supply_nets: Iterable[str] | None = None,
+    independent_refdes: Iterable[str] | None = None,
 ) -> IngestionResult:
     """Import a KiCad .net (or EasyEDA-exported KiCad .net) S-expression file."""
     text = _read_text_or_path(source)
@@ -811,7 +1109,10 @@ def import_kicad_netlist(
 
     p_ovr = part_overrides or {}
     f_ovr = footprint_overrides or {}
+    ext_supply_set = {s.strip() for s in (external_supply_nets or ()) if s and s.strip()}
+    indep_set = {r.strip() for r in (independent_refdes or ()) if r and r.strip()}
     components: list[ComponentInstance] = []
+    kicad_meta: dict[str, tuple[str, str, str]] = {}
     uncertains: list[UncertainItem] = []
     warnings: list[str] = []
 
@@ -819,18 +1120,45 @@ def import_kicad_netlist(
         ref_n = _find_child(comp_node, "ref")
         val_n = _find_child(comp_node, "value")
         fp_n = _find_child(comp_node, "footprint")
+        libsrc_n = _find_child(comp_node, "libsource")
         if ref_n is None or len(ref_n) < 2:
             raise ValueError("KiCad (comp ...) missing (ref ...)")
 
         refdes = str(ref_n[1])
         value = str(val_n[1]) if val_n and len(val_n) > 1 else "UNKNOWN"
         kicad_fp = str(fp_n[1]) if fp_n and len(fp_n) > 1 else ""
+        kicad_lib = ""
+        kicad_part = ""
+        if libsrc_n is not None:
+            lib_n = _find_child(libsrc_n, "lib")
+            part_n = _find_child(libsrc_n, "part")
+            if lib_n and len(lib_n) > 1:
+                kicad_lib = str(lib_n[1])
+            if part_n and len(part_n) > 1:
+                kicad_part = str(part_n[1])
 
-        inferred_part, inferred_fp, uncertain_msg = _infer_part_and_footprint(refdes, value, kicad_fp)
+        kicad_meta[refdes] = (kicad_lib, kicad_part, kicad_fp)
+
+        inferred_part, inferred_fp, uncertain_msg, conflict_msg, model_source = (
+            _analyze_kicad_component(
+                refdes, value, kicad_fp, kicad_lib=kicad_lib, kicad_part=kicad_part
+            )
+        )
         part_def_id = p_ovr.get(refdes, inferred_part)
         footprint_id = f_ovr.get(refdes, inferred_fp)
 
-        if uncertain_msg and refdes not in p_ovr:
+        if conflict_msg and refdes not in p_ovr:
+            uncertains.append(
+                UncertainItem(
+                    item_id=f"unc_model_conflict_{refdes}",
+                    target_ref=refdes,
+                    message=conflict_msg,
+                    resolved=False,
+                    blocking_kind="structural_error",
+                )
+            )
+            warnings.append(conflict_msg)
+        elif uncertain_msg and refdes not in p_ovr:
             uncertains.append(
                 UncertainItem(
                     item_id=f"unc_{refdes}",
@@ -840,8 +1168,8 @@ def import_kicad_netlist(
                 )
             )
 
-        if refdes not in p_ovr:
-            alias_msg = _detect_reused_part_alias(refdes, value, part_def_id)
+        if refdes not in p_ovr and not conflict_msg:
+            alias_msg = _detect_reused_part_alias(refdes, value, part_def_id, kicad_part=kicad_part)
             if alias_msg:
                 uncertains.append(
                     UncertainItem(
@@ -875,8 +1203,16 @@ def import_kicad_netlist(
             warnings.append(smd_msg)
 
         inferred_part_number: str | None = None
-        if value and value.upper() != "UNKNOWN" and part_def_id.startswith(("ic_", "reg_", "npn_", "pnp_")):
-            inferred_part_number = value
+        upper_val_clean = value.strip().upper()
+        if upper_val_clean and upper_val_clean != "UNKNOWN":
+            if part_def_id.startswith(("ic_", "reg_", "npn_", "pnp_", "nmos_")):
+                if model_source == "kp" and kicad_part and not conflict_msg:
+                    # Value is a business alias (e.g. OpAmp_Stage1) while kicad_part holds the concrete model
+                    inferred_part_number = kicad_part
+                else:
+                    inferred_part_number = value
+            elif part_def_id.startswith("diode_") and upper_val_clean not in _GENERIC_DIODE_VALUES:
+                inferred_part_number = value
 
         components.append(
             ComponentInstance(
@@ -886,6 +1222,7 @@ def import_kicad_netlist(
                 value=value,
                 part_number=inferred_part_number,
                 source_footprint=kicad_fp or None,
+                independent_refdes=(refdes in indep_set),
             )
         )
 
@@ -897,11 +1234,15 @@ def import_kicad_netlist(
     _CAP_POS_TOKENS = {"+", "POS", "POSITIVE", "P", "A", "ANODE"}
     _CAP_NEG_TOKENS = {"-", "NEG", "NEGATIVE", "N", "K", "CATHODE"}
     _REG_IN_TOKENS = {"VI", "VIN", "IN", "INPUT", "V_IN"}
+    _REG_ADJ_TOKENS = {"ADJ", "ADJUST"}
     _REG_GND_TOKENS = {"GND", "GROUND", "ADJ", "ADJ/GND", "GND/ADJ", "COM", "COMMON"}
     _REG_OUT_TOKENS = {"VO", "VOUT", "OUT", "OUTPUT", "V_OUT"}
     _BJT_EMITTER_TOKENS = {"E", "EMITTER"}
     _BJT_BASE_TOKENS = {"B", "BASE"}
     _BJT_COLLECTOR_TOKENS = {"C", "COLLECTOR"}
+    _MOSFET_GATE_TOKENS = {"G", "GATE"}
+    _MOSFET_DRAIN_TOKENS = {"D", "DRAIN"}
+    _MOSFET_SOURCE_TOKENS = {"S", "SOURCE"}
 
     def _resolve_polarized_pin_from_func(part_def: PartDefinition, pin_func: str) -> str | None:
         tok = pin_func.strip().upper()
@@ -919,19 +1260,35 @@ def import_kicad_netlist(
             if tok in _CAP_NEG_TOKENS:
                 return pin_by_name.get("NEG", "2")
         elif part_def.part_family == "regulator":
-            if tok in _REG_IN_TOKENS:
-                return pin_by_name.get("VIN", pin_by_name.get("IN", "1"))
-            if tok in _REG_GND_TOKENS:
-                return pin_by_name.get("GND", "2")
-            if tok in _REG_OUT_TOKENS:
-                return pin_by_name.get("VOUT", pin_by_name.get("OUT", "3"))
+            if "ADJ" in pin_by_name:
+                if tok in _REG_ADJ_TOKENS:
+                    return pin_by_name["ADJ"]
+                if tok in _REG_OUT_TOKENS:
+                    return pin_by_name.get("VOUT", pin_by_name.get("OUT", "2"))
+                if tok in _REG_IN_TOKENS:
+                    return pin_by_name.get("VIN", pin_by_name.get("IN", "3"))
+            else:
+                if tok in _REG_IN_TOKENS:
+                    return pin_by_name.get("VIN", pin_by_name.get("IN", "1"))
+                if tok in _REG_GND_TOKENS:
+                    return pin_by_name.get("GND", "2")
+                if tok in _REG_OUT_TOKENS:
+                    return pin_by_name.get("VOUT", pin_by_name.get("OUT", "3"))
         elif part_def.part_family == "transistor":
-            if tok in _BJT_EMITTER_TOKENS:
-                return pin_by_name.get("E", "1")
-            if tok in _BJT_BASE_TOKENS:
-                return pin_by_name.get("B", "2")
-            if tok in _BJT_COLLECTOR_TOKENS:
-                return pin_by_name.get("C", "3")
+            if {"G", "D", "S"}.issubset(pin_by_name):
+                if tok in _MOSFET_GATE_TOKENS:
+                    return pin_by_name["G"]
+                if tok in _MOSFET_DRAIN_TOKENS:
+                    return pin_by_name["D"]
+                if tok in _MOSFET_SOURCE_TOKENS:
+                    return pin_by_name["S"]
+            else:
+                if tok in _BJT_EMITTER_TOKENS:
+                    return pin_by_name.get("E", "1")
+                if tok in _BJT_BASE_TOKENS:
+                    return pin_by_name.get("B", "2")
+                if tok in _BJT_COLLECTOR_TOKENS:
+                    return pin_by_name.get("C", "3")
         return None
 
     # Pass 1: collect raw KiCad nodes including optional (pinfunction ...) metadata
@@ -1002,11 +1359,7 @@ def import_kicad_netlist(
                 or (proposed and len(set(proposed.values())) < len(proposed))
             ):
                 if part_def.part_family in ("regulator", "transistor"):
-                    expected_desc = (
-                        "1=VIN/IN, 2=GND, 3=VOUT/OUT"
-                        if part_def.part_family == "regulator"
-                        else "1=E, 2=B, 3=C"
-                    )
+                    expected_desc = ", ".join(f"{p.logical_pin}={p.pin_name}" for p in part_def.pins)
                     pol_msg = (
                         f"Polarized 3-pin {part_def.part_family} {comp.refdes} ({comp.part_def_id}) in KiCad .net has "
                         f"missing, unknown, or conflicting pinfunction ({', '.join(missing_or_unknown) or seen_raw}); "
@@ -1028,6 +1381,72 @@ def import_kicad_netlist(
                 )
                 warnings.append(pol_msg)
 
+    # Pass 2b: 2-terminal vs 4-pin tactile switch pinout mapping check
+    for comp in components:
+        if comp.part_def_id != "switch_tact":
+            continue
+        pin_to_nets: dict[str, set[str]] = {}
+        for entry in raw_nets_with_fn:
+            upper_net = str(entry["name"]).upper()
+            if upper_net.startswith("UNCONNECTED-(") or upper_net == "NC":
+                continue
+            for ref_s, pin_s, _ in entry["nodes_fn"]:
+                if ref_s == comp.refdes:
+                    pin_to_nets.setdefault(pin_s, set()).add(str(entry["net_id"]))
+
+        used_pins = set(pin_to_nets.keys())
+        if used_pins != {"1", "2"} or pin_to_nets["1"] == pin_to_nets["2"]:
+            continue
+
+        _klib, kpart, kfp = kicad_meta.get(comp.refdes, ("", "", ""))
+        kp_u = kpart.strip().upper()
+        fp_u = kfp.strip().upper()
+
+        is_explicit_2pin = bool(
+            kp_u
+            and (
+                kp_u in ("SW_PUSH", "SW_SPST", "SW_PUSH_OPEN", "SW_PUSH_SMALL", "SW_SPST_SMALL")
+                or (
+                    kp_u.startswith(("SW_PUSH", "SW_SPST"))
+                    and _FOUR_PIN_SWITCH_PART_RE.search(kp_u) is None
+                )
+            )
+        )
+        is_explicit_4pin = (
+            bool(kp_u and _FOUR_PIN_SWITCH_PART_RE.search(kp_u) is not None)
+            or (not is_explicit_2pin and bool(fp_u and _FOUR_PIN_SWITCH_FP_RE.search(fp_u) is not None))
+        )
+
+        if is_explicit_2pin:
+            kicad_pin_remap[(comp.refdes, "2")] = "3"
+            comp.pin_aliases["3"] = "kicad_pin_2"
+            for unused_p in ("2", "4"):
+                if unused_p not in comp.nc_pins:
+                    comp.nc_pins.append(unused_p)
+            warnings.append(
+                f"Mapped 2-terminal switch {comp.refdes} ({kpart}) KiCad pin 2 -> logical pin 3 "
+                "(pole B) on 4-pin tact_switch_6x6; unused duplicate pins ['2', '4'] marked as nc_pins"
+            )
+        elif is_explicit_4pin:
+            # Explicit 4-pin tactile switch with pins 1 & 2 on different nets: preserve true short for DRC
+            continue
+        else:
+            sw_msg = (
+                f"Switch {comp.refdes} ({comp.value}) connects pins 1 and 2 to different nets without "
+                "explicit 2-pin/4-pin libsource metadata; confirm whether it is a 2-terminal switch or "
+                "a 4-pin tactile switch miswired across internally shorted pins 1-2"
+            )
+            uncertains.append(
+                UncertainItem(
+                    item_id=f"unc_switch_pinout_{comp.refdes}",
+                    target_ref=comp.refdes,
+                    message=sw_msg,
+                    resolved=False,
+                    blocking_kind="confirmable",
+                )
+            )
+            warnings.append(sw_msg)
+
     raw_nets: list[dict[str, Any]] = []
     for entry in raw_nets_with_fn:
         nodes = [
@@ -1039,7 +1458,241 @@ def import_kicad_netlist(
         ]
         raw_nets.append({"net_id": entry["net_id"], "name": entry["name"], "nodes": nodes})
 
+    # Pass 3: collect ALL split-refdes components per base_ref (excluding independent_refdes), then validate/merge
+    unit_groups: dict[str, list[ComponentInstance]] = {}
+    for comp in components:
+        if comp.independent_refdes:
+            continue
+        m = _MULTI_UNIT_REF_RE.match(comp.refdes)
+        if m:
+            unit_groups.setdefault(m.group(1), []).append(comp)
+
+    merged_multi_unit_refs: set[str] = set()
+    ref_rewrite: dict[str, str] = {}
+    merged_components_by_first: dict[str, ComponentInstance] = {}
+    dropped_member_refs: set[str] = set()
+
+    for base_ref, group_comps in unit_groups.items():
+        if len(group_comps) < 2:
+            continue
+        has_multi_unit_member = any(
+            (pdef := eff_parts_lib.get(c.part_def_id)) is not None
+            and bool(pdef.swappable_subunits)
+            and not pdef.internal_shorted_pin_groups
+            for c in group_comps
+        )
+        if not has_multi_unit_member:
+            continue
+
+        member_refs = [c.refdes for c in group_comps]
+        member_set = set(member_refs)
+        conflict_reasons: list[str] = []
+
+        if base_ref in comp_map:
+            conflict_reasons.append(f"base refdes {base_ref!r} already exists alongside split units {member_refs}")
+        part_ids = sorted({c.part_def_id for c in group_comps})
+        fp_ids = sorted({c.footprint_id for c in group_comps})
+        if len(part_ids) > 1:
+            conflict_reasons.append(f"mismatched part_def_id across units: {part_ids}")
+        if len(fp_ids) > 1:
+            conflict_reasons.append(f"mismatched footprint_id across units: {fp_ids}")
+
+        pin_nets: dict[str, set[str]] = {}
+        for raw_net in raw_nets:
+            upper_name = str(raw_net["name"]).upper()
+            if upper_name.startswith("UNCONNECTED-(") or upper_name == "NC":
+                continue
+            for node in raw_net["nodes"]:
+                if node["refdes"] in member_set:
+                    pin_nets.setdefault(str(node["logical_pin"]), set()).add(str(raw_net["net_id"]))
+        conflicting_pins = {p: sorted(ns) for p, ns in pin_nets.items() if len(ns) > 1}
+        if conflicting_pins:
+            conflict_reasons.append(f"same pin connected to different nets: {conflicting_pins}")
+
+        if conflict_reasons:
+            conflict_msg = (
+                f"Cannot merge multi-unit symbols {member_refs} into {base_ref}: "
+                + "; ".join(conflict_reasons)
+            )
+            uncertains.append(
+                UncertainItem(
+                    item_id=f"unc_multi_unit_conflict_{base_ref}",
+                    target_ref=base_ref,
+                    message=conflict_msg,
+                    resolved=False,
+                    blocking_kind="structural_error",
+                )
+            )
+            warnings.append(conflict_msg)
+            continue
+
+        primary = group_comps[0]
+        merged_nc: list[str] = []
+        merged_aliases: dict[str, str] = {}
+        for mc in group_comps:
+            for p in mc.nc_pins:
+                if p not in merged_nc:
+                    merged_nc.append(p)
+            merged_aliases.update(mc.pin_aliases)
+
+        merged_comp = primary.model_copy(
+            update={
+                "refdes": base_ref,
+                "nc_pins": merged_nc,
+                "pin_aliases": merged_aliases,
+            }
+        )
+        merged_multi_unit_refs.add(base_ref)
+        merged_components_by_first[primary.refdes] = merged_comp
+        for r_old in member_refs:
+            ref_rewrite[r_old] = base_ref
+            if r_old != primary.refdes:
+                dropped_member_refs.add(r_old)
+        warnings.append(
+            f"Merged multi-unit KiCad symbols {', '.join(member_refs)} into single physical component "
+            f"{base_ref} ({merged_comp.part_def_id})"
+        )
+
+    if ref_rewrite:
+        new_components: list[ComponentInstance] = []
+        for comp in components:
+            if comp.refdes in dropped_member_refs:
+                continue
+            if comp.refdes in merged_components_by_first:
+                new_components.append(merged_components_by_first[comp.refdes])
+            else:
+                new_components.append(comp)
+        components = new_components
+        comp_map = {c.refdes: c for c in components}
+
+        for raw_net in raw_nets:
+            deduped_nodes: list[dict[str, str]] = []
+            seen_pairs: set[tuple[str, str]] = set()
+            for node in raw_net["nodes"]:
+                mapped_ref = ref_rewrite.get(node["refdes"], node["refdes"])
+                pair = (mapped_ref, str(node["logical_pin"]))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    deduped_nodes.append({"refdes": mapped_ref, "logical_pin": pair[1]})
+            raw_net["nodes"] = deduped_nodes
+
+        remapped_uncertains: list[UncertainItem] = []
+        seen_unc_ids: set[str] = set()
+        for item in uncertains:
+            if item.target_ref in ref_rewrite:
+                new_ref = ref_rewrite[item.target_ref]
+                new_id = item.item_id
+                if new_id.endswith(f"_{item.target_ref}"):
+                    new_id = f"{new_id[: -len(item.target_ref)]}{new_ref}"
+                if new_id not in seen_unc_ids:
+                    seen_unc_ids.add(new_id)
+                    remapped_uncertains.append(
+                        item.model_copy(update={"item_id": new_id, "target_ref": new_ref})
+                    )
+            else:
+                if item.item_id not in seen_unc_ids:
+                    seen_unc_ids.add(item.item_id)
+                    remapped_uncertains.append(item)
+        uncertains = remapped_uncertains
+
     nets = _finalize_nets_and_nc(raw_nets, comp_map, warnings)
+
+    # Pass 4: auto-mark unused subunits as nc_pins, guard missing power units, and check single-pin floating supplies
+    connected_pins_by_ref: dict[str, set[str]] = {}
+    for net in nets:
+        for node in net.nodes:
+            connected_pins_by_ref.setdefault(node.refdes, set()).add(node.logical_pin)
+
+    existing_unc_ids = {u.item_id for u in uncertains}
+
+    for net in nets:
+        if net.net_status == "single_pin_floating" and net.net_class in ("power", "ground"):
+            if net.net_id in ext_supply_set or net.name in ext_supply_set:
+                net.external_supply_confirmed = True
+            else:
+                node = net.nodes[0]
+                comp = comp_map.get(node.refdes)
+                part_def = eff_parts_lib.get(comp.part_def_id) if comp is not None else None
+                if part_def is not None and len(part_def.pins) >= 4:
+                    pin_def = next((p for p in part_def.pins if p.logical_pin == node.logical_pin), None)
+                    is_pwr_pin = (
+                        pin_def is not None and pin_def.electrical_type in ("power", "ground")
+                    ) or any(node.logical_pin in sg.shared_fixed_pins for sg in part_def.swappable_subunits)
+                    if is_pwr_pin and len(connected_pins_by_ref.get(node.refdes, set())) >= 2:
+                        unc_id = f"unc_floating_supply_{node.refdes}_{net.net_id}"
+                        if unc_id not in existing_unc_ids:
+                            existing_unc_ids.add(unc_id)
+                            fl_msg = (
+                                f"Active IC {node.refdes} ({comp.part_def_id}) power/ground pin "
+                                f"{node.logical_pin} connects only to single-pin floating net {net.net_id!r}; "
+                                "connect a power header/source or explicitly mark it with --external-supply-net"
+                            )
+                            uncertains.append(
+                                UncertainItem(
+                                    item_id=unc_id,
+                                    target_ref=node.refdes,
+                                    message=fl_msg,
+                                    resolved=False,
+                                    blocking_kind="confirmable",
+                                )
+                            )
+                            warnings.append(fl_msg)
+
+    for comp in components:
+        part_def = eff_parts_lib.get(comp.part_def_id)
+        if part_def is None or not part_def.swappable_subunits or part_def.internal_shorted_pin_groups:
+            continue
+        conn_pins = connected_pins_by_ref.get(comp.refdes, set())
+        if not conn_pins:
+            continue
+        for group in part_def.swappable_subunits:
+            has_active_subunit = any(
+                len(set(unit.ordered_pins) & conn_pins) >= 2 for unit in group.units
+            )
+            if not (has_active_subunit or comp.refdes in merged_multi_unit_refs):
+                continue
+
+            unused_unit_ids: list[str] = []
+            added_nc: list[str] = []
+            for unit in group.units:
+                if not (set(unit.ordered_pins) & conn_pins):
+                    newly_marked = [p for p in unit.ordered_pins if p not in comp.nc_pins]
+                    if newly_marked:
+                        comp.nc_pins.extend(newly_marked)
+                        unused_unit_ids.append(unit.unit_id)
+                        added_nc.extend(newly_marked)
+            if added_nc:
+                warnings.append(
+                    f"Auto-marked unused subunit(s) {', '.join(unused_unit_ids)} of "
+                    f"{comp.refdes} ({comp.part_def_id}) as nc_pins: {added_nc}"
+                )
+
+            if group.shared_fixed_pins:
+                missing_pwr = [p for p in group.shared_fixed_pins if p not in conn_pins]
+                if missing_pwr:
+                    unc_id = f"unc_missing_power_unit_{comp.refdes}"
+                    if unc_id not in existing_unc_ids:
+                        existing_unc_ids.add(unc_id)
+                        pin_names = {p.logical_pin: p.pin_name for p in part_def.pins}
+                        missing_desc = ", ".join(
+                            f"pin {p}({pin_names.get(p, p)})" for p in missing_pwr
+                        )
+                        pwr_msg = (
+                            f"Multi-unit IC {comp.refdes} ({comp.part_def_id}) is missing shared "
+                            f"power/ground pin(s) {missing_desc}; check whether the KiCad power unit "
+                            "(e.g. Unit C/E) was omitted from the schematic"
+                        )
+                        uncertains.append(
+                            UncertainItem(
+                                item_id=unc_id,
+                                target_ref=comp.refdes,
+                                message=pwr_msg,
+                                resolved=False,
+                                blocking_kind="structural_error",
+                            )
+                        )
+                        warnings.append(pwr_msg)
+
     netlist = CanonicalNetlist(
         source_type="kicad_net",
         components=components,
@@ -1066,11 +1719,50 @@ def check_verification_gate(
     parts: Mapping[str, PartDefinition],
     confirm_verified: bool = False,
 ) -> VerificationGateReport:
-    """Enforce mandatory verification of power/ground nets, multi-pin ICs, polarity, and uncertains."""
-    if confirm_verified:
-        return VerificationGateReport(passed=True, blocking_reasons=[])
-
+    """Enforce mandatory verification of structural errors, floating supply nets, power/ground, ICs, polarity, and uncertains."""
     reasons: list[str] = []
+
+    structural_errors = find_structural_netlist_errors(netlist, parts)
+    for err in structural_errors:
+        reasons.append(f"Structural error: {err}")
+
+    comp_by_ref = {c.refdes: c for c in netlist.components}
+    unresolved_floating_supply_nets: set[str] = set()
+    for item in netlist.uncertain_items:
+        if not item.resolved and item.item_id.startswith("unc_floating_supply_"):
+            prefix = f"unc_floating_supply_{item.target_ref}_"
+            if item.item_id.startswith(prefix):
+                unresolved_floating_supply_nets.add(item.item_id[len(prefix) :])
+
+    unconfirmed_floating_pg: list[str] = []
+    for n in netlist.nets:
+        if (
+            n.net_status == "single_pin_floating"
+            and n.net_class in ("power", "ground")
+            and not n.external_supply_confirmed
+        ):
+            node = n.nodes[0]
+            comp = comp_by_ref.get(node.refdes)
+            part_def = parts.get(comp.part_def_id) if comp is not None else None
+            pin_def = (
+                next((p for p in part_def.pins if p.logical_pin == node.logical_pin), None)
+                if part_def is not None
+                else None
+            )
+            is_power_ground_pin = (
+                pin_def is not None and pin_def.electrical_type in ("power", "ground")
+            )
+            if is_power_ground_pin or n.net_id in unresolved_floating_supply_nets:
+                unconfirmed_floating_pg.append(n.net_id)
+    if unconfirmed_floating_pg:
+        reasons.append(
+            "Single-pin floating power/ground net(s) require explicit external supply confirmation "
+            f"(external_supply_confirmed=True or --external-supply-net): {unconfirmed_floating_pg}"
+        )
+
+    if confirm_verified:
+        return VerificationGateReport(passed=len(reasons) == 0, blocking_reasons=reasons)
+
     pg_nets = [n for n in netlist.nets if n.net_class in ("power", "ground")]
     if pg_nets:
         if not netlist.verification_checklist.power_nets_checked:
@@ -1100,21 +1792,61 @@ def check_verification_gate(
     return VerificationGateReport(passed=len(reasons) == 0, blocking_reasons=reasons)
 
 
-def apply_confirm_verified(netlist: CanonicalNetlist) -> CanonicalNetlist:
-    """Return a copy of netlist with all mandatory verification flags confirmed."""
+def apply_confirm_verified(
+    netlist: CanonicalNetlist,
+    external_supply_nets: Iterable[str] | None = None,
+) -> CanonicalNetlist:
+    """Return a copy of netlist with confirmable verification flags confirmed (never bypassing structural errors)."""
     updated = netlist.model_copy(deep=True)
+    ext_supply_set = {s.strip() for s in (external_supply_nets or ()) if s and s.strip()}
+
     for comp in updated.components:
         comp.polarity_verified = True
     for net in updated.nets:
         if net.net_class in ("power", "ground"):
             net.verified_by_user = True
+            if net.net_status == "single_pin_floating" and (
+                net.net_id in ext_supply_set or net.name in ext_supply_set
+            ):
+                net.external_supply_confirmed = True
+
+    confirmed_ext_supply_ids = {
+        n.net_id
+        for n in updated.nets
+        if n.net_status == "single_pin_floating"
+        and n.net_class in ("power", "ground")
+        and n.external_supply_confirmed
+    }
+    unconfirmed_floating_supply_ids = {
+        n.net_id
+        for n in updated.nets
+        if n.net_status == "single_pin_floating"
+        and n.net_class in ("power", "ground")
+        and not n.external_supply_confirmed
+    }
+
     for item in updated.uncertain_items:
+        if item.blocking_kind == "structural_error" or item.item_id.startswith(
+            _STRUCTURAL_UNCERTAIN_PREFIXES
+        ):
+            item.resolved = False
+            continue
+        if item.item_id.startswith("unc_floating_supply_"):
+            prefix = f"unc_floating_supply_{item.target_ref}_"
+            if item.item_id.startswith(prefix):
+                target_net = item.item_id[len(prefix) :]
+                if target_net in confirmed_ext_supply_ids:
+                    item.resolved = True
+            elif not unconfirmed_floating_supply_ids:
+                item.resolved = True
+            continue
         item.resolved = True
+
     updated.verification_checklist = VerificationChecklist(
         power_nets_checked=True,
         ic_pins_checked=True,
         polarity_checked=True,
-        all_uncertains_resolved=True,
+        all_uncertains_resolved=all(u.resolved for u in updated.uncertain_items),
     )
     return updated
 

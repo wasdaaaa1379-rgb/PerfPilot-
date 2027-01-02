@@ -30,6 +30,7 @@ from perfpilot.models.parts import (
     PartDefinition,
     is_symmetric_nonpolar_2pin,
 )
+from perfpilot.models.project import find_structural_netlist_errors
 
 
 BARE_HEADER_MIN_CHEBYSHEV_GRIDS = 3  # >= 2 empty holes (7.62mm center-to-center on 2.54mm pitch)
@@ -914,6 +915,19 @@ def run_electrical_drc(
     vf = _ViolationFactory()
     violations: list[DrcViolation] = []
 
+    for err_msg in find_structural_netlist_errors(netlist, parts):
+        violations.append(
+            vf.make(
+                code="netlist_structural_error",
+                severity="error",
+                action_level="blocking_error",
+                drc_layer="electrical",
+                risk_origin="actual_contact",
+                category="netlist_integrity",
+                message=err_msg,
+            )
+        )
+
     conductive_graph = nx.Graph()
     for grp in board.preconnected_groups:
         for i in range(len(grp) - 1):
@@ -1082,6 +1096,9 @@ def run_electrical_drc(
                     )
 
     # Open-circuit check for all normal nets + unrouted_nets
+    tp_net_ids = (
+        {tp.net_id for tp in constraints.test_points} if constraints is not None else set()
+    )
     open_nets_reported: set[str] = set()
     for net in netlist.nets:
         if net.net_status == "single_pin_floating":
@@ -1091,19 +1108,41 @@ def run_electrical_drc(
                 if node.refdes in state.placement_by_refdes
                 and node.logical_pin in state.placement_by_refdes[node.refdes].pin_grid_map
             ]
-            violations.append(
-                vf.make(
-                    code="single_pin_floating_net",
-                    severity="info",
-                    action_level="advisory",
-                    drc_layer="electrical",
-                    risk_origin="package_inherent",
-                    category="floating_net",
-                    message=f"Net {net.net_id} is a single-pin floating/test net",
-                    coords=pin_pts,
-                    involved_nets=[net.net_id],
+            if (
+                net.net_class in ("power", "ground")
+                and not net.external_supply_confirmed
+                and net.net_id not in tp_net_ids
+            ):
+                violations.append(
+                    vf.make(
+                        code="single_pin_floating_power_net",
+                        severity="warning",
+                        action_level="confirm_required",
+                        drc_layer="electrical",
+                        risk_origin="process_congestion",
+                        category="floating_net",
+                        message=(
+                            f"Power/ground net {net.net_id} has only 1 connected pin and no confirmed "
+                            "external supply (set external_supply_confirmed=True or add a power header/TestPointReq)"
+                        ),
+                        coords=pin_pts,
+                        involved_nets=[net.net_id],
+                    )
                 )
-            )
+            else:
+                violations.append(
+                    vf.make(
+                        code="single_pin_floating_net",
+                        severity="info",
+                        action_level="advisory",
+                        drc_layer="electrical",
+                        risk_origin="package_inherent",
+                        category="floating_net",
+                        message=f"Net {net.net_id} is a single-pin floating/test net",
+                        coords=pin_pts,
+                        involved_nets=[net.net_id],
+                    )
+                )
             continue
 
         pin_pts: list[GridPoint] = []

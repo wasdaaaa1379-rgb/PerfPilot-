@@ -45,6 +45,26 @@ def _make_axial_variant(variant_id: str, span_grids: int, upright: bool = False)
     )
 
 
+def _make_axial_do41_variant(variant_id: str, span_grids: int) -> MountingVariant:
+    span_mm = span_grids * _PITCH
+    return MountingVariant(
+        variant_id=variant_id,
+        mounting_style="axial_flat",
+        span_grids=span_grids,
+        pins=[
+            PhysicalPinSpec(physical_pin="1", dx=0, dy=0, lead_diameter_mm=0.8),
+            PhysicalPinSpec(physical_pin="2", dx=span_grids, dy=0, lead_diameter_mm=0.8),
+        ],
+        body_rects_mm=[RectMM(x_min=1.2, y_min=-1.5, x_max=span_mm - 1.2, y_max=1.5)],
+        courtyard_mm=RectMM(x_min=-1.0, y_min=-1.8, x_max=span_mm + 1.0, y_max=1.8),
+        height_mm=3.2,
+        solder_access_zones=[
+            SolderAccessZone(pad_offset=GridPoint(x=0, y=0), min_clear_radius_mm=1.2),
+            SolderAccessZone(pad_offset=GridPoint(x=span_grids, y=0), min_clear_radius_mm=1.2),
+        ],
+    )
+
+
 def _make_dip_variants(n_pins: int, row_span_grids: int, height_mm: float) -> list[MountingVariant]:
     if n_pins < 4 or n_pins % 2 != 0:
         raise ValueError(f"DIP n_pins must be an even integer >= 4, got {n_pins}")
@@ -273,6 +293,21 @@ def _build_footprint_library() -> dict[str, FootprintDef]:
                 _make_axial_variant("axial_flat_3", 3),
                 _make_axial_variant("axial_flat_4", 4),
                 _make_axial_variant("axial_upright_2", 2, upright=True),
+            ],
+        ),
+        FootprintDef(
+            footprint_id="axial_diode_do41",
+            name="Axial DO-41 Diode",
+            category="axial",
+            orientation_sensitive=True,
+            polarity_marker=PolarityMarker(type="cathode_band", physical_pin="2", local_side="east"),
+            is_flush_mounted=False,
+            allow_bent_lead=True,
+            max_bent_lead_grids=6,
+            is_adjustable=False,
+            mounting_variants=[
+                _make_axial_do41_variant("axial_flat_4", 4),
+                _make_axial_do41_variant("axial_flat_5", 5),
             ],
         ),
         FootprintDef(
