@@ -74,13 +74,53 @@ def _candidate_variants(
     return list(fp.mounting_variants)
 
 
+def _build_effective_pin_nets(
+    part: PartDefinition,
+    pin_net_map: Mapping[str, str],
+) -> dict[str, frozenset[str]]:
+    """Build logical-pin effective net sets, propagating along internal_shorted_pin_groups."""
+    eff: dict[str, set[str]] = {
+        p.logical_pin: ({pin_net_map[p.logical_pin]} if p.logical_pin in pin_net_map else set())
+        for p in part.pins
+    }
+    for grp in part.internal_shorted_pin_groups:
+        grp_nets: set[str] = set()
+        for lp in grp:
+            grp_nets.update(eff.get(lp, set()))
+        if grp_nets:
+            for lp in grp:
+                if lp in eff:
+                    eff[lp] = set(grp_nets)
+    return {lp: frozenset(nids) for lp, nids in eff.items()}
+
+
+def _pin_swap_net_signature(
+    eff_pin_nets: Mapping[str, frozenset[str]],
+    swap_map: Mapping[str, str],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Canonical physical-pin -> net-set signature for active pins under swap_map."""
+    phys_nets: dict[str, set[str]] = {}
+    for lp, nets in eff_pin_nets.items():
+        if not nets:
+            continue
+        pp = swap_map.get(lp, lp)
+        phys_nets.setdefault(pp, set()).update(nets)
+    return tuple(sorted((pp, tuple(sorted(nids))) for pp, nids in phys_nets.items()))
+
+
 def _candidate_pin_swaps(
     comp: ComponentInstance,
     part: PartDefinition,
     variant: MountingVariant,
     max_candidates: int = 64,
+    *,
+    pin_net_map: Mapping[str, str] | None = None,
 ) -> list[dict[str, str]]:
-    """Enumerate legal pin_swap_map combinations across swappable_subunits and swappable_pin_groups."""
+    """Enumerate legal pin_swap_map combinations across swappable_subunits and swappable_pin_groups.
+
+    When pin_net_map is provided, inline-deduplicates swaps that produce identical physical-pin
+    effective net mappings (propagating across part.internal_shorted_pin_groups).
+    """
     ovr = comp.instance_overrides
     disable_pin = ovr.disable_pin_swap if ovr else False
     disable_sub = ovr.disable_subunit_swap if ovr else False
@@ -140,23 +180,38 @@ def _candidate_pin_swaps(
     if not subunit_choices_per_group and not ext_pin_choices_per_group and not intra_pin_groups:
         return [{}]
 
+    eff_pin_nets: dict[str, frozenset[str]] | None = (
+        _build_effective_pin_nets(part, pin_net_map) if pin_net_map is not None else None
+    )
+
     swaps: list[dict[str, str]] = [{}]
     seen_all: set[tuple[tuple[str, str], ...]] = {()}
+    seen_sigs: set[tuple[tuple[str, tuple[str, ...]], ...]] = (
+        {_pin_swap_net_signature(eff_pin_nets, {})} if eff_pin_nets is not None else set()
+    )
 
-    def _try_add(cand: dict[str, str]) -> bool:
+    def _try_add(cand: dict[str, str]) -> tuple[bool, bool]:
+        """Try adding cand. Returns (added, has_room_for_more)."""
         if len(swaps) >= max_candidates:
-            return False
+            return False, False
         cleaned = {k: v for k, v in cand.items() if k != v}
         key = tuple(sorted(cleaned.items()))
         if key in seen_all:
-            return True
+            return False, True
+        sig: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+        if eff_pin_nets is not None:
+            sig = _pin_swap_net_signature(eff_pin_nets, cleaned)
+            if sig in seen_sigs:
+                return False, True
         try:
             validate_pin_swap_map(part, variant, cleaned, ovr)
         except ValueError:
-            return True
+            return False, True
         seen_all.add(key)
+        if sig is not None:
+            seen_sigs.add(sig)
         swaps.append(cleaned)
-        return len(swaps) < max_candidates
+        return True, len(swaps) < max_candidates
 
     def _compose_maps(outer: Mapping[str, str], inner: Mapping[str, str]) -> dict[str, str]:
         keys = set(outer.keys()) | set(inner.keys())
@@ -174,8 +229,10 @@ def _candidate_pin_swaps(
         for perm in itertools.islice(itertools.permutations(grp), 24):
             cand = {a: b for a, b in zip(grp, perm, strict=True) if a != b}
             if cand:
-                single_intra_maps.append(cand)
-                if not _try_add(cand):
+                added, has_room = _try_add(cand)
+                if added:
+                    single_intra_maps.append(cand)
+                if not has_room:
                     return swaps
 
     # 2. Pure subunit permutations + external pin-group combinations
@@ -186,16 +243,18 @@ def _candidate_pin_swaps(
             merged: dict[str, str] = {}
             for part_map in combo:
                 merged.update(part_map)
-            if merged:
+            added, has_room = _try_add(merged)
+            if added and merged:
                 pure_subunit_maps.append(merged)
-            if not _try_add(merged):
+            if not has_room:
                 return swaps
 
     # 3. Combined subunit permutation + active intra-unit pin swap
     if subunit_choices_per_group and single_intra_maps:
         for sub_map in pure_subunit_maps:
             for intra_map in single_intra_maps:
-                if not _try_add(_compose_maps(sub_map, intra_map)):
+                _, has_room = _try_add(_compose_maps(sub_map, intra_map))
+                if not has_room:
                     return swaps
 
     # 4. Multi-group intra-unit pin swaps (e.g. swapping inputs on 2+ gates simultaneously)
@@ -212,7 +271,8 @@ def _candidate_pin_swaps(
             merged = {}
             for part_map in combo:
                 merged.update(part_map)
-            if not _try_add(merged):
+            _, has_room = _try_add(merged)
+            if not has_room:
                 return swaps
 
     return swaps
@@ -277,6 +337,7 @@ def _build_comp_meta(
     locked_variant_id: str | None = None,
     locked_pin_swap_map: Mapping[str, str] | None = None,
     allow_long_axial_bridge: bool = False,
+    pin_net_map: Mapping[str, str] | None = None,
 ) -> _CompMeta:
     if is_locked and locked_variant_id is not None:
         variants = [v for v in fp.mounting_variants if v.variant_id == locked_variant_id]
@@ -298,7 +359,9 @@ def _build_comp_meta(
 
     for var in variants:
         swaps_per_var.append(
-            [dict(norm_locked_swap)] if is_locked else _candidate_pin_swaps(comp, part, var)
+            [dict(norm_locked_swap)]
+            if is_locked
+            else _candidate_pin_swaps(comp, part, var, pin_net_map=pin_net_map)
         )
         var_rots: list[_RotData] = []
         for rot in rotations:
@@ -1235,6 +1298,10 @@ def place_components(
     metas: list[_CompMeta] = []
     meta_by_refdes: dict[str, _CompMeta] = {}
     allow_upright = constraints.craft_preferences.allow_upright_axial
+    pin_nets_by_ref: dict[str, dict[str, str]] = {}
+    for net in netlist.nets:
+        for node in net.nodes:
+            pin_nets_by_ref.setdefault(node.refdes, {})[node.logical_pin] = net.net_id
 
     for idx, comp in enumerate(netlist.components):
         part = project.parts[comp.part_def_id]
@@ -1252,6 +1319,7 @@ def place_components(
             locked_variant_id=lp.variant_id if lp is not None else None,
             locked_pin_swap_map=lp.pin_swap_map if lp is not None else None,
             allow_long_axial_bridge=(len(netlist.components) <= 18 and strategy_profile != "compact"),
+            pin_net_map=pin_nets_by_ref.get(comp.refdes, {}),
         )
         metas.append(meta)
         meta_by_refdes[comp.refdes] = meta
@@ -2152,10 +2220,24 @@ def place_components(
                 break
             v_idx = next((i for i, v in enumerate(m.variants) if v.variant_id == pl.variant_id), 0)
             r_idx = next((i for i, rd in enumerate(m.rot_data[v_idx]) if rd.rot == pl.rotation), 0)
+            norm_pl_swap = normalize_pin_swap_map(pl.pin_swap_map)
             s_idx = next(
-                (i for i, sm in enumerate(m.swaps_per_var[v_idx]) if sm == pl.pin_swap_map),
-                0,
+                (i for i, sm in enumerate(m.swaps_per_var[v_idx]) if sm == norm_pl_swap),
+                None,
             )
+            if s_idx is None:
+                eff_nets = _build_effective_pin_nets(
+                    m.part, pin_nets_by_ref.get(m.comp.refdes, {})
+                )
+                target_sig = _pin_swap_net_signature(eff_nets, norm_pl_swap)
+                s_idx = next(
+                    (
+                        i
+                        for i, sm in enumerate(m.swaps_per_var[v_idx])
+                        if _pin_swap_net_signature(eff_nets, sm) == target_sig
+                    ),
+                    0,
+                )
             rdata = m.rot_data[v_idx][r_idx]
             chk = _check_slot_geometry(
                 pl.origin.x,

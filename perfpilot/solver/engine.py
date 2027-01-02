@@ -28,8 +28,10 @@ from perfpilot.models.layout import (
 )
 from perfpilot.models.project import ProjectDocument, compute_candidate_content_hash
 from perfpilot.solver.placement import (
+    _build_effective_pin_nets,
     _candidate_pin_swaps,
     _candidate_variants,
+    _pin_swap_net_signature,
     place_components,
 )
 from perfpilot.solver.router import route_board
@@ -1628,6 +1630,10 @@ def _polish_placement_by_routing(
     board = project.board
     netlist = project.netlist
     comp_by_refdes = {c.refdes: c for c in netlist.components}
+    pin_net_lookup: dict[tuple[str, str], str] = {}
+    for net_p in netlist.nets:
+        for node_p in net_p.nodes:
+            pin_net_lookup[(node_p.refdes, node_p.logical_pin)] = net_p.net_id
     locked_set = {lp.refdes for lp in project.constraints.locked_placements}
     allow_upright = project.constraints.craft_preferences.allow_upright_axial
     routable_nets = [n for n in netlist.nets if n.net_status != "single_pin_floating" and len(n.nodes) >= 2]
@@ -1935,11 +1941,6 @@ def _polish_placement_by_routing(
             other_bodies: list[RectMM] = []
             other_keepouts: list[RectMM] = []
             other_header_pins: list[tuple[bool, int, int, str]] = []
-            pin_net_lookup: dict[tuple[str, str], str] = {}
-            if fp.category == "header":
-                for net_h in netlist.nets:
-                    for node_h in net_h.nodes:
-                        pin_net_lookup[(node_h.refdes, node_h.logical_pin)] = net_h.net_id
             pin_by_ref_lp: dict[tuple[str, str], tuple[int, int]] = {}
             for j, opl in enumerate(cur_pls):
                 for olp, opt in opl.pin_grid_map.items():
@@ -2029,10 +2030,19 @@ def _polish_placement_by_routing(
                     0.5 * (min(dy for _, dy in offs) + max(dy for _, dy in offs)),
                 )
             old_cx, old_cy = _var_rot_center(cur_var, pl_old.rotation)
-            cand_swaps = _candidate_pin_swaps(comp, part, cur_var)
+            comp_pin_nets = {
+                lp: pin_net_lookup[(ref, lp)]
+                for lp in logical_pins
+                if (ref, lp) in pin_net_lookup
+            }
+            eff_pin_nets = _build_effective_pin_nets(part, comp_pin_nets)
+            old_swap_sig = _pin_swap_net_signature(eff_pin_nets, pl_old.pin_swap_map)
+            cand_swaps = _candidate_pin_swaps(
+                comp, part, cur_var, pin_net_map=comp_pin_nets
+            )
             # 1. Alternative legal pin_swap_map (e.g., 2-pin flip or DIP-8 subunit swap)
             for sm in cand_swaps:
-                if sm != pl_old.pin_swap_map:
+                if _pin_swap_net_signature(eff_pin_nets, sm) != old_swap_sig:
                     cand_it = _try_build_item(pl_old.variant_id, pl_old.origin.x, pl_old.origin.y, pl_old.rotation, sm)
                     if cand_it is not None:
                         proposals.append(cand_it)
@@ -2045,7 +2055,10 @@ def _polish_placement_by_routing(
                 and len(non_locked_dip_refs) >= 2
                 and _dip_orient_consistent(project, cur_pls)
             )
-            alt_swap = next((sm for sm in cand_swaps if sm != pl_old.pin_swap_map), None)
+            alt_swap = next(
+                (sm for sm in cand_swaps if _pin_swap_net_signature(eff_pin_nets, sm) != old_swap_sig),
+                None,
+            )
             if not preserve_dip_rot:
                 for dr in (180, 90, 270):
                     nrot: RotationDeg = ((pl_old.rotation + dr) % 360)  # type: ignore[assignment]

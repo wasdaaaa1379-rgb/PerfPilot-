@@ -2613,6 +2613,284 @@ def test_74hc00_candidate_pin_swaps_includes_input_and_combined_swaps() -> None:
         validate_pin_swap_map(part, variant, m, comp_no_pin.instance_overrides)
 
 
+def test_candidate_pin_swaps_internal_shorted_group_dedup_and_backward_compat() -> None:
+    """Parts with internal_shorted_pin_groups deduplicate redundant intra-shorted swaps when pin_net_map is given."""
+    from perfpilot.library import get_footprint, get_part
+    from perfpilot.models.netlist import ComponentInstance
+    from perfpilot.models.project import validate_pin_swap_map
+    from perfpilot.solver.placement import (
+        _build_effective_pin_nets,
+        _candidate_pin_swaps,
+        _pin_swap_net_signature,
+    )
+
+    part = get_part("switch_tact")
+    variant = get_footprint("tact_switch_6x6").mounting_variants[0]
+
+    # Partial connection (2 NC pins) with netlist: collapses 7 raw swaps -> 2 physically distinct pole mappings
+    comp_partial = ComponentInstance(
+        refdes="SW1",
+        part_def_id=part.part_def_id,
+        footprint_id="tact_switch_6x6",
+        value="KEY",
+        nc_pins=["2", "3"],
+    )
+    net_map_partial = {"1": "KEY_N", "4": "GND"}
+    swaps_partial = _candidate_pin_swaps(
+        comp_partial, part, variant, max_candidates=64, pin_net_map=net_map_partial
+    )
+    assert len(swaps_partial) == 2
+    eff_partial = _build_effective_pin_nets(part, net_map_partial)
+    sigs_partial = [_pin_swap_net_signature(eff_partial, m) for m in swaps_partial]
+    assert len(set(sigs_partial)) == 2
+    for m in swaps_partial:
+        validate_pin_swap_map(part, variant, m)
+
+    # Full 4-pin connection with shorted poles: also collapses to 2 distinct pole mappings
+    comp_full = ComponentInstance(
+        refdes="SW2",
+        part_def_id=part.part_def_id,
+        footprint_id="tact_switch_6x6",
+        value="KEY",
+    )
+    net_map_full = {"1": "NET_A", "2": "NET_A", "3": "NET_B", "4": "NET_B"}
+    swaps_full = _candidate_pin_swaps(
+        comp_full, part, variant, max_candidates=64, pin_net_map=net_map_full
+    )
+    assert len(swaps_full) == 2
+    eff_full = _build_effective_pin_nets(part, net_map_full)
+    assert len({_pin_swap_net_signature(eff_full, m) for m in swaps_full}) == 2
+    for m in swaps_full:
+        validate_pin_swap_map(part, variant, m)
+
+    # Backward compatibility: pin_net_map=None keeps full legal enumeration (used by web inspector / standalone callers)
+    swaps_no_net = _candidate_pin_swaps(comp_partial, part, variant, max_candidates=64)
+    assert len(swaps_no_net) == 7
+    for m in swaps_no_net:
+        validate_pin_swap_map(part, variant, m)
+
+
+def test_candidate_pin_swaps_multi_subunit_inline_net_dedup() -> None:
+    """Inline net-signature deduplication collapses unused subunit/same-net permutations without wasting max_candidates."""
+    from perfpilot.library import get_footprint, get_part
+    from perfpilot.models.netlist import ComponentInstance
+    from perfpilot.models.project import validate_pin_swap_map
+    from perfpilot.solver.placement import (
+        _build_effective_pin_nets,
+        _candidate_pin_swaps,
+        _pin_swap_net_signature,
+    )
+
+    # 1. 74HC00 with 1 active gate, distinct inputs -> 4 gate slots x 2 input orders = 8 distinct valid swaps
+    part_74 = get_part("ic_74hc00")
+    var_14 = get_footprint("dip_14_socket").mounting_variants[0]
+    comp_1g = ComponentInstance(
+        refdes="U1",
+        part_def_id=part_74.part_def_id,
+        footprint_id="dip_14_socket",
+        value="74HC00",
+        nc_pins=["4", "5", "6", "8", "9", "10", "11", "12", "13"],
+    )
+    p2n_1g_diff = {"1": "IN_A", "2": "IN_B", "3": "OUT_Y", "7": "GND", "14": "VCC"}
+    swaps_1g_diff = _candidate_pin_swaps(
+        comp_1g, part_74, var_14, max_candidates=64, pin_net_map=p2n_1g_diff
+    )
+    assert len(swaps_1g_diff) == 8
+    eff_1g_diff = _build_effective_pin_nets(part_74, p2n_1g_diff)
+    sigs_1g_diff = [_pin_swap_net_signature(eff_1g_diff, m) for m in swaps_1g_diff]
+    assert len(set(sigs_1g_diff)) == 8
+    # Verify all 4 gate output physical pins (3, 6, 8, 11) appear with both input orders
+    out_pin_counts: dict[str, int] = {}
+    for m in swaps_1g_diff:
+        validate_pin_swap_map(part_74, var_14, m)
+        out_pp = m.get("3", "3")
+        out_pin_counts[out_pp] = out_pin_counts.get(out_pp, 0) + 1
+    assert out_pin_counts == {"3": 2, "6": 2, "8": 2, "11": 2}
+
+    # 2. 74HC00 with 1 active gate, tied same-net inputs (inverter) -> 4 distinct swaps
+    p2n_1g_same = {"1": "IN_A", "2": "IN_A", "3": "OUT_Y", "7": "GND", "14": "VCC"}
+    swaps_1g_same = _candidate_pin_swaps(
+        comp_1g, part_74, var_14, max_candidates=64, pin_net_map=p2n_1g_same
+    )
+    assert len(swaps_1g_same) == 4
+    eff_1g_same = _build_effective_pin_nets(part_74, p2n_1g_same)
+    assert len({_pin_swap_net_signature(eff_1g_same, m) for m in swaps_1g_same}) == 4
+    for m in swaps_1g_same:
+        validate_pin_swap_map(part_74, var_14, m)
+
+    # 3. 74HC00 with all 4 gates active & distinct nets -> retains full 64 candidates
+    comp_4g = ComponentInstance(
+        refdes="U2",
+        part_def_id=part_74.part_def_id,
+        footprint_id="dip_14_socket",
+        value="74HC00",
+    )
+    p2n_4g = {
+        "1": "A1", "2": "A2", "3": "Y1",
+        "4": "B1", "5": "B2", "6": "Y2",
+        "9": "C1", "10": "C2", "8": "Y3",
+        "12": "D1", "13": "D2", "11": "Y4",
+        "7": "GND", "14": "VCC",
+    }
+    swaps_4g = _candidate_pin_swaps(
+        comp_4g, part_74, var_14, max_candidates=64, pin_net_map=p2n_4g
+    )
+    assert len(swaps_4g) == 64
+    eff_4g = _build_effective_pin_nets(part_74, p2n_4g)
+    assert len({_pin_swap_net_signature(eff_4g, m) for m in swaps_4g}) == 64
+    for m in swaps_4g:
+        validate_pin_swap_map(part_74, var_14, m)
+
+    # 4. LM324 with 2 of 4 op-amp units active -> 24 permutations deduplicated to 12
+    part_324 = get_part("ic_lm324")
+    comp_324 = ComponentInstance(
+        refdes="U3",
+        part_def_id=part_324.part_def_id,
+        footprint_id="dip_14_socket",
+        value="LM324",
+        nc_pins=["8", "9", "10", "12", "13", "14"],
+    )
+    p2n_324 = {
+        "1": "O1", "2": "M1", "3": "P1",
+        "5": "P2", "6": "M2", "7": "O2",
+        "4": "VCC", "11": "GND",
+    }
+    swaps_324 = _candidate_pin_swaps(
+        comp_324, part_324, var_14, max_candidates=64, pin_net_map=p2n_324
+    )
+    assert len(swaps_324) == 12
+    eff_324 = _build_effective_pin_nets(part_324, p2n_324)
+    assert len({_pin_swap_net_signature(eff_324, m) for m in swaps_324}) == 12
+    for m in swaps_324:
+        validate_pin_swap_map(part_324, var_14, m)
+
+
+def test_candidate_pin_swaps_passive_regression_and_warm_start_signature_match() -> None:
+    """Preserves 2-pin resistor/trimmer swaps and matches physically equivalent warm-start pin_swap_map."""
+    import time
+
+    from perfpilot import geometry_kernel as gk
+    from perfpilot.library import get_board_preset, get_footprint, get_part, resolve_libraries_for_netlist
+    from perfpilot.models.common import GridPoint
+    from perfpilot.models.layout import PlacementItem
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode, VerificationChecklist
+    from perfpilot.models.project import ProjectDocument
+    from perfpilot.solver.placement import (
+        _build_effective_pin_nets,
+        _candidate_pin_swaps,
+        _pin_swap_net_signature,
+        place_components,
+    )
+
+    # 1. 2-pin resistor: distinct nets -> 2 swaps; same net -> 1 swap
+    part_r = get_part("res_generic")
+    var_r = get_footprint("axial_0.25w").mounting_variants[0]
+    comp_r = ComponentInstance(
+        refdes="R1", part_def_id="res_generic", footprint_id="axial_0.25w", value="10k"
+    )
+    assert len(_candidate_pin_swaps(comp_r, part_r, var_r, pin_net_map={"1": "N1", "2": "N2"})) == 2
+    assert len(_candidate_pin_swaps(comp_r, part_r, var_r, pin_net_map={"1": "N1", "2": "N1"})) == 1
+
+    # 2. Trimmer potentiometer: 3 pins connected & 1 pin NC rheostat both keep 2 swaps
+    part_rv = get_part("trimmer_pot")
+    var_rv = get_footprint("trimmer_3296").mounting_variants[0]
+    comp_rv = ComponentInstance(
+        refdes="RV1", part_def_id="trimmer_pot", footprint_id="trimmer_3296", value="10k"
+    )
+    assert len(_candidate_pin_swaps(comp_rv, part_rv, var_rv, pin_net_map={"1": "VCC", "2": "W", "3": "GND"})) == 2
+    comp_rv_nc = comp_rv.model_copy(update={"nc_pins": ["3"]})
+    assert len(_candidate_pin_swaps(comp_rv_nc, part_rv, var_rv, pin_net_map={"1": "VCC", "2": "W"})) == 2
+
+    # 3. Warm-start signature matching: external physically-equivalent pole-swapped map does not fall back to {}
+    board = get_board_preset("perf_5x7cm")
+    sw_comp = ComponentInstance(
+        refdes="SW1",
+        part_def_id="switch_tact",
+        footprint_id="tact_switch_6x6",
+        value="BTN",
+        nc_pins=["2", "3"],
+    )
+    r_comp = ComponentInstance(
+        refdes="R1",
+        part_def_id="res_generic",
+        footprint_id="axial_0.25w",
+        value="10k",
+    )
+    netlist = CanonicalNetlist(
+        source_type="csv_json",
+        components=[sw_comp, r_comp],
+        nets=[
+            NetDef(
+                net_id="NET_A",
+                name="NET_A",
+                net_class="digital",
+                nodes=[NetNode(refdes="SW1", logical_pin="1"), NetNode(refdes="R1", logical_pin="1")],
+                verified_by_user=True,
+            ),
+            NetDef(
+                net_id="NET_B",
+                name="NET_B",
+                net_class="ground",
+                nodes=[NetNode(refdes="SW1", logical_pin="4"), NetNode(refdes="R1", logical_pin="2")],
+                verified_by_user=True,
+            ),
+        ],
+        verification_checklist=VerificationChecklist(
+            power_nets_checked=True,
+            ic_pins_checked=True,
+            polarity_checked=True,
+            all_uncertains_resolved=True,
+        ),
+    )
+    parts, fps = resolve_libraries_for_netlist(netlist)
+    proj = ProjectDocument(
+        project_id="test_warm_start_sig",
+        name="Warm Start Swap Signature Test",
+        created_at="2027-01-02T00:00:00Z",
+        updated_at="2027-01-02T00:00:00Z",
+        board=board,
+        netlist=netlist,
+        parts=parts,
+        footprints=fps,
+    )
+
+    def _build_item(comp: ComponentInstance, ox: int, oy: int, swap_map: dict[str, str]) -> PlacementItem:
+        fp = fps[comp.footprint_id]
+        part = parts[comp.part_def_id]
+        var = fp.mounting_variants[0]
+        orig = GridPoint(x=ox, y=oy)
+        phys_pts = {p.physical_pin: gk.place_local_pin_to_grid(orig, p.dx, p.dy, 0) for p in var.pins}
+        return PlacementItem(
+            refdes=comp.refdes,
+            variant_id=var.variant_id,
+            origin=orig,
+            rotation=0,
+            pin_swap_map=dict(swap_map),
+            pin_grid_map={p.logical_pin: phys_pts[swap_map.get(p.logical_pin, p.logical_pin)] for p in part.pins},
+            occupied_body_rects_mm=[gk.transform_local_rect_to_board_mm(r, orig, 0, board) for r in var.body_rects_mm],
+            occupied_courtyard_mm=gk.transform_local_rect_to_board_mm(var.courtyard_mm, orig, 0, board),
+        )
+
+    # External swap_map is pole-swapped + intra-shorted-swapped; canonical deduped set holds {1:3,2:4,3:1,4:2}, not this exact dict
+    ext_equiv_swap = {"1": "4", "2": "3", "3": "1", "4": "2"}
+    init_pls = [
+        _build_item(sw_comp, 5, 5, ext_equiv_swap),
+        _build_item(r_comp, 10, 5, {}),
+    ]
+    res = place_components(
+        proj,
+        initial_placements=init_pls,
+        sa_max_steps=0,
+        deadline=time.monotonic() - 1.0,
+        seed=42,
+    )
+    assert not res.failure_reasons
+    sw_pl = next(pl for pl in res.placements if pl.refdes == "SW1")
+    eff_sw = _build_effective_pin_nets(parts["switch_tact"], {"1": "NET_A", "4": "NET_B"})
+    assert _pin_swap_net_signature(eff_sw, sw_pl.pin_swap_map) == _pin_swap_net_signature(eff_sw, ext_equiv_swap)
+    assert sw_pl.pin_swap_map != {}
+
+
 
 
 
