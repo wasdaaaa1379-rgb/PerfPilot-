@@ -1,13 +1,13 @@
 # PerfPilot 开发进度
 
-> 状态记录日期为 2027-01-01。当天已完成 `TestPointPad` 占孔冲突与 Phase 10 测试点混合/直测指引修复、CLI `--nets-csv`、KiCad 2/3 脚极性器件（二极管/LED/电解电容/稳压器/三极管）`(pinfunction ...)` 导入防错、器件库补齐 `ic_lm358` / `pnp_s8550` 与 `LM324` 识别、拆分裸排针同源接口 3～5 格软成对约束（`CMD-036`）、布线后打磨与选优阶段 `header_group_id` 感知补齐（`CMD-038`）、`T6` 正式定性为超板/禁 2.5D 叠放负面基准（`CMD-039`）、DRC/求解器/快速估值评分体系与候选排序统一收口至 `perfpilot/drc/scoring.py`（`CMD-040`），以及 MIT `LICENSE` 补齐，并在最新基线上实跑全量默认回归（121 项）与 `-m slow` 专项压测（2 项），结果见“当前验证状态”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
+> 状态记录日期为 2027-01-02。本轮在 `CMD-040`（统一评分单一真相源）与 `CMD-041` 检查点之后，已完成阶段 8A（`CMD-042` 已有 3 块真实工程兼容性复核与 `peak_detector_v24_v2` 非破坏重求解达成 `pass_clean / 85.44`）、阶段 8B（`CMD-043` 零改生产代码建成 15 块独立陌生电路泛化评测集与盲测摸底），以及 `CMD-044`（为 `placement.py` 与 `engine.py` 补齐通用 `solder_access_zones` 器件本体遮挡感知与增量惩罚、追加 2 项确定性合成单测），并在最新代码上实跑全量默认回归（124 项）、15 块泛化基准（1 项 `-m generalization`）与 `-m slow` 专项压测（2 项），全部 127 项测试通过，结果见“当前验证状态”。本次没有进行打印或实焊，`prototype_verified` 仍为 `false`，自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过。带有“历史记录”标注的数据早于本轮实测，仅作对照参考。
 
 ## 三维度状态总览（实现 / 软件验证 / 实物验证）
 
 | 维度 | 当前状态 | 证据与边界说明 |
 | --- | --- | --- |
-| **实现** | 本地 CLI 原型核心链路、首块实焊前可信度修复、全局裸排针防短路规则与同源软成对约束（含布线后打磨与全终选分支感知）、`T1..T4` 可解与 `T5/T6` 负面基准矩阵、DRC/求解器/快速估值统一评分单一真相源及确定性工程 Bug/导入防错修复已实现 | 覆盖网表导入与人工核对门禁（含 CLI `--nets-csv`、KiCad 2/3 脚极性器件（二极管/LED/电解电容/稳压器/三极管）`(pinfunction ...)` 脚序映射与缺失/冲突拦截、`LM358`/`LM324`/常见三极管识别与复用模型提示、混网裸排针按网自动拆分并标记同源 `header_group_id` 与 `--mated-plug` 显式豁免）、模拟/数字常用器件库（含 `ic_lm358` / `pnp_s8550` / `header_1x1` / `conn_header_1p`）、SA 布局与 PathFinder 布线（强制异网裸排针至少间隔 2 空孔 / 中心距 >= 7.62mm，并通过贪心、SA、布线后局部打磨与终选分支 MST 软成对感知使同源拆分裸排针保持在 3～5 格配对带及共边对齐）、四层 DRC 与统一评分体系（`ScoreMetrics` 补齐多弯正面跨线/背面裸线拐弯与微折/引脚包围盒格面积 4 项向后兼容字段，`drc/scoring.py` 收口 `compute_metrics` / `compute_fast_metrics` / `compute_sub_scores_raw` / `compute_unclamped_overall_score` / `compute_craft_tiebreak_score` 单一真相源，严禁依赖过期 `physical_segments`，并联动 `ScoringConfig`、`bare_header_*`、`TestPointPad` 校验）、`BENCHMARK_ROLES` 基准角色元数据（`T1..T4` 可解 + `T5` 锁件冲突负例 / `T6` 超板禁 2.5D 叠放负例）、纸模与指南统一行列坐标、全端点导通万用表检查、`verify` 无默认通过与哈希/DRC 绑定、离线 3D 视图 `board_3d.html` 及 MIT `LICENSE` |
-| **软件验证** | 全量 123 项自动化测试全部实测通过（默认回归 121 项 + slow 压测 2 项） | 2027-01-01 实测默认回归 `121 passed, 2 deselected`（`271.32s`）；同日实跑 `-m slow` 压测 `2 passed, 121 deselected`（`143.12s`）；其中 50 组随机压测为固定种子（`20261214..+49`）随机回归样本，不代表独立真实 EDA 泛化证明 |
+| **实现** | 本地 CLI 原型核心链路、首块实焊前可信度修复、全局裸排针防短路规则与同源软成对约束（含布线后打磨与全终选分支感知）、通用 `solder_access_zones` 烙铁可达区本体遮挡感知（贪心/SA/局部打磨/终选排序）、`T1..T4` 可解与 `T5/T6` 负面基准矩阵、15 块陌生电路泛化评测集、DRC/求解器/快速估值统一评分单一真相源及确定性工程 Bug/导入防错修复已实现 | 覆盖网表导入与人工核对门禁（含 CLI `--nets-csv`、KiCad 2/3 脚极性器件（二极管/LED/电解电容/稳压器/三极管）`(pinfunction ...)` 脚序映射与缺失/冲突拦截、`LM358`/`LM324`/常见三极管识别与复用模型提示、混网裸排针按网自动拆分并标记同源 `header_group_id` 与 `--mated-plug` 显式豁免）、模拟/数字常用器件库（含 `ic_lm311`/`ic_lm358`/`ic_opa2140`/`ic_lm324`/`pnp_s8550`/`header_1x1`/`conn_header_1p`）、SA 布局与 PathFinder 布线（强制异网裸排针至少间隔 2 空孔 / 中心距 >= 7.62mm，同源拆分裸排针 3～5 格软成对与共边对齐，以及基于 `solder_access_zone_blocked_by_rect_mm` 的通用器件本体遮挡感知与打磨消除）、四层 DRC 与统一评分体系（`drc/scoring.py` 单一真相源，严禁依赖过期 `physical_segments`）、`BENCHMARK_ROLES` 基准矩阵与 15 块独立陌生电路泛化评测集（`tests/generalization_circuits.py`、`tests/test_generalization.py`）、纸模与指南统一行列坐标、全端点导通万用表检查、`verify` 无默认通过与哈希/DRC 绑定、离线 3D 视图 `board_3d.html` 及 MIT `LICENSE` |
+| **软件验证** | 全量 127 项自动化测试全部实测通过（默认回归 124 项 + `-m generalization` 1 项 + `-m slow` 压测 2 项） | 2027-01-02 实测默认回归 `124 passed, 3 deselected`（`317.64s`）；15 块独立陌生电路泛化测试 `-m generalization` `1 passed, 126 deselected`（`188.33s`，`software_solderable = 15/15 (100.0%)`、`pass_clean = 12/15 (80.0%)`、`solder_access_blocked` 由 `3 → 0`）；`-m slow` 压测 `2 passed, 125 deselected`（`151.19s`，30×40 `partial / unrouted=6 / 14.475s`，50 组固定种子随机 `96.0% (48/50)`）；阶段 8A（`CMD-042`）另完成既有 3 块真实工程兼容性复核与 `peak_detector_v24_v2` 重求解（`pass_clean / 85.44`）。其中 50 组随机压测为固定种子（`20261214..+49`）随机回归样本，不代表独立真实 EDA 泛化证明 |
 | **实物验证** | `prototype_verified = false`（未完成） | 1:1 纸模打印比例校准、实焊样机（优先使用未手工改线且 4 颗 `header_1x1` 排针已按 >= 7.62mm 隔孔生成的 `exports/ne555-pwm-auto/`）、通断与上电验收及同学独立试用均尚未开展（3D 视图保留 3D 杜邦胶壳示意外观，并在 3D 界面与文档中注明实物、BOM 与 DRC 按 30AWG OK 细线 0.55 mm 执行）；自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过 |
 
 ## 当前阶段
@@ -29,7 +29,7 @@
 - 常用洞洞板、器件和封装模型（含模拟器件库 `ic_lm311` 比较器、`ic_lm358` 双运放、`ic_opa2140` 精密运放、`ic_lm324` 四运放，以及 `npn_s8050` / `pnp_s8550` 三极管等）
 - 导入器防错增强：KiCad `.net` 中 SMD 封装与复用模型映射强制进入人工核对门禁，支持 2/3 脚极性器件（二极管/LED/电解电容/稳压器/三极管）`(pinfunction ...)` 脚序映射与缺失/冲突阻断、`LM358`/`LM324`/常见三极管识别及 `RV` 电位器前缀识别
 - 四层 DRC 和基于规则的统一候选评分（`CMD-040` 将 DRC 正式评分、求解器快速估值与候选排序统一收口至 `perfpilot/drc/scoring.py` 单一真相源，`ScoreMetrics` 补齐多弯正面跨线/裸线弯折与微折/包围盒格面积 4 项向后兼容字段并接入 `ScoringConfig` 联动）；正式导出阶段启用实时 DRC 门禁，并以 4 类原始走线作为几何单一真相源（DRC、评分与导出均忽略过期 `physical_segments`）；`CMD-027` 精细化手焊桥连物理模型区分未上锡 0.5mm 银线短直穿与真实焊点/拖锡/3 格长并行风险
-- 模拟退火布局、PathFinder 协商拥塞布线以及相关启发式优化（2026-12-26/27 增强：多级模拟电路方向一致/单向信号流布局、背面直轨与防 1 格楼梯微折布线、30×40 高密度布线能力恢复及压测能力/预算防线；`CMD-027` 增强：中小板紧凑占板面积与卧式阻容搭桥优化、安全 1 格 `solder_bridge` 拖锡连接；`CMD-036` 增强：拆分裸排针按 `header_group_id` 引入 3～5 格 MST 软成对约束与同边对齐，在不削弱异网 >= 7.62mm 防短路底线的前提下便于示波器探头与电源鳄鱼夹成对夹持；`CMD-038` 增强：`_polish_placement_by_routing` 与 `solve_project` 衔接处补齐 `header_group_id` 感知，防拉散并可主动拉回起始间距 > 5 格的同源拆分裸排针）
+- 模拟退火布局、PathFinder 协商拥塞布线以及相关启发式优化（2026-12-26/27 增强：多级模拟电路方向一致/单向信号流布局、背面直轨与防 1 格楼梯微折布线、30×40 高密度布线能力恢复及压测能力/预算防线；`CMD-027` 增强：中小板紧凑占板面积与卧式阻容搭桥优化、安全 1 格 `solder_bridge` 拖锡连接；`CMD-036` 增强：拆分裸排针按 `header_group_id` 引入 3～5 格 MST 软成对约束与同边对齐，在不削弱异网 >= 7.62mm 防短路底线的前提下便于示波器探头与电源鳄鱼夹成对夹持；`CMD-038` 增强：`_polish_placement_by_routing` 与 `solve_project` 衔接处补齐 `header_group_id` 感知，防拉散并可主动拉回起始间距 > 5 格的同源拆分裸排针；`CMD-044` 增强：在 `placement.py`（贪心 2D bitboard 空间索引、SA 增量更新与末尾局部打磨）和 `engine.py`（候选排序键、打磨触发、故障排序、防退化护栏与豁免预跳过）补齐基于 `solder_access_zone_blocked_by_rect_mm` 的通用器件本体遮挡感知，零电路/位号特例）
 - .perfproj.json 工程保存、revision 检查、快照、迁移和回滚
 - 正面/镜像背面 1:1 SVG、Markdown 焊接指南、JSON 指南数据（`CMD-027` BOM 拆分统计「背面镀锡铜线」与「背面 1 格拖锡连接」），以及 100% 离线单文件 Three.js + ArcballControls 3D 视图 `board_3d.html`（含哑光黑胶壳「杜邦飞线」与背面银包铜线/背面弯脚/正面跨线四类线材展示、多弯/微折正面跨线自动呈现为正面杜邦飞线、顶栏 X 光透视滑块、默认 2.4× 旋转速度与 1.4×/2.4×/3.4× 三档灵敏度、球面轨道翻转动画与严格排除 advisory/info 的 3D DRC 风险锥过滤；注：已定案保留 3D 杜邦胶壳醒目示意外观，并在 3D 界面与文档中显式注明实物焊接、物料表与 DRC 均按 30AWG OK 细线（0.55 mm，无胶壳）执行）
 - 平面高墙物理布线约束（正面跨线不得跨越任何器件本体与焊盘，禁止 2.5D 叠放/模块下穿线；正面跨线写实化：优先直线与规整大直角，多弯/微折自动呈现为正面杜邦飞线）
@@ -50,24 +50,35 @@
 ### 后续开发计划（暂不与实物验证混做）
 
 1. **输入与导入可靠性（剩余项）**：继续补齐更复杂 KiCad 符号/多单元器件的导入兼容性（2/3 脚极性器件 `(pinfunction ...)` 映射与缺失/冲突拦截、`LM358`/`LM324`/三极管识别及 CLI `--nets-csv` 已完成）。
-2. **基准与评估体系（剩余项）**：开展未参与调参电路的求解器泛化与过拟合对照验证（`T6` 已于 `CMD-039` 正式定性为超板/禁 2.5D 叠放负面基准；DRC、求解器与快速估算评分体系及候选排序键已于 `CMD-040` 统一收口至 `perfpilot/drc/scoring.py`）。
+2. **基准与评估体系（阶段 8A/8B 已落地，持续完善）**：已完成阶段 8A 既有 3 块真实工程兼容性复核（`CMD-042`）、阶段 8B 15 块独立陌生电路泛化评测集建设与盲测（`CMD-043`）及 `solder_access_zones` 通用本体遮挡感知收口（`CMD-044`）；后续可针对泛化评测中剩余的 `solder_joint_at_limit`（3 附件临界焊点）做进一步通用路由/打磨评估。
 3. **代码维护与扩展功能**：拆分大型模块（`pathfinder.py`、`placement.py`、`engine.py`、`viewer_3d.py`），在实物反馈后再评估交互焊台、草图输入、`.tel` 导入和图形界面的优先级（`TestPointPad` 占孔冲突与 MIT `LICENSE` 已完成）。
 
 ## 当前验证状态
 
-2027-01-01 在完成 `CMD-040`（统一 DRC 正式评分、求解器快速估值与候选排序至 `perfpilot/drc/scoring.py` 单一真相源，`ScoreMetrics` 新增 4 项向后兼容工艺字段并并入正式评分，消除 `engine.py` 重复估值公式与过期 `physical_segments` 读取，收拢候选排序键并在 `routable_cnt <= 8` / `19 <= n_comp <= 24` / 兜底终选分支补齐 `header_group_id` 感知）后完成以下自动化验证（自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过，也不代表桌面浏览器实机操作或实焊验收通过）：
+2027-01-02 在完成阶段 8A（`CMD-042`）、阶段 8B（`CMD-043`）及本轮 `CMD-044`（为 `perfpilot/solver/placement.py` 与 `perfpilot/solver/engine.py` 补齐通用 `solder_access_zones` 器件本体遮挡感知，追加 `test_placement_avoids_solder_access_body_obstruction` 与 `test_polish_eliminates_solder_access_body_obstruction` 2 项确定性合成单测，未放宽任何 DRC 规则）后，完成以下自动化验证（自动化测试通过 ≠ 软件 DRC 通过 ≠ 实物打印焊接上电通过，也不代表桌面浏览器实机操作或实焊验收通过）：
 
-1. **全量默认回归**：
+1. **阶段 8A 已有 3 块真实工程兼容性复核（`CMD-042`，2027-01-01）**：
+   - `ne555_pwm_auto`（`pass_clean / 92.55`）与 `lm358_3stage_comp`（`pass_clean / 89.75`）在新版 `f4ad441` 实时 DRC 下均保持 `pass_clean`；
+   - `peak_detector_v24`（旧方案 `blocked_invalid`，含 6 项 `error` 与 3 项 `confirm_required`）经原始网表非破坏完整 CLI 重求解为 `peak_detector_v24_v2`，达成 `pass_clean / 85.44`（`0` 错误、`0` 确认项、`ok=0`、`jp=3`、`max_attach=2`、`bbox 378→315`，7 颗拆分裸排针异网距 `3` 且同源三组 MST 均 `=3`，`board_3d.html` 0 外链且内联 JS 通过 `node --check`；同步记录客观权衡点：`C_p0a/C_p1b` 退耦距 `2→3`、`C_H` `2→4`、`multi_jp 0→2`、`bare_micro 0→2`）。
+2. **阶段 8B 15 块独立陌生电路泛化评测前后对照（`CMD-043` → `CMD-044`）**：
+   - 命令：`uv run pytest -m generalization -v -s --tb=short`（退出码：`0`）
+   - 结果：`1 passed, 0 failed, 126 deselected`，耗时 `188.33s`（0:03:08）。
+   - `CMD-043` 基线（`exports/generalization-baseline/report.md`）：`software_solderable = 15/15 (100.0%)`、`pass_clean = 12/15 (80.0%)`、`pass_with_risk_confirmation = 3/15 (20.0%)`（`G03`: `solder_joint_at_limit×1`，`G09`: `solder_access_blocked×1`，`G12`: `solder_access_blocked×2`）、`solder_access_blocked` 合计 `3` 处、平均耗时 `12.56s`（median `13.00s`、p95 `13.72s`）。
+   - `CMD-044` 复测：`software_solderable = 15/15 (100.0%)`、`pass_clean = 12/15 (80.0%)`、`pass_with_risk_confirmation = 3/15 (20.0%)`、`0` 崩溃、`0` 阻断、`0` 桥连风险、DRC/导出门禁一致性 `15/15 (100.0%)`、平均耗时 `12.20s`（median `12.88s`、p95 `13.92s`）。
+   - 关键变化：全套 15 块电路 `solder_access_blocked` 由 **`3 → 0`**（100% 消除）；其中 `G12` 由 `pass_with_risk_confirmation / 70.48`（`solder_access_blocked×2`、`ok_wire=1`、`bbox=660`）提升为 `pass_clean / 76.06`（`0` 错误 `0` 确认、`ok_wire=0`、`bbox=540`）；`G09` 消除全部 `solder_access_blocked`（`1 → 0`），但本次落点带出 1 处 `solder_joint_at_limit`（`89.62`）；`G03`（`84.39`）与 `G14`（`84.43`）亦仅余 1 处 `solder_joint_at_limit`（3 附件临界焊点，非本体遮挡）。
+3. **全量默认回归**：
    - 命令：`uv run pytest -v --tb=short`（退出码：`0`）
-   - 结果：`121 passed, 0 failed, 2 deselected`，耗时 `271.32s`（0:04:31）。
-   - 说明：当前测试集共 123 项（较 `CMD-039` 新增 `tests/test_drc.py::test_score_metrics_backward_compat_and_craft_metric_sensitivity`、`tests/test_drc.py::test_scoring_config_linkage_and_unclamped_monotonicity` 与 `tests/test_solver.py::test_fast_metrics_and_estimate_match_drc_and_ignore_stale_physical_segments` 3 项测试），默认选择 121 项，跳过 2 项 `slow` 压测。
-2. **专项压测（`-m slow`，本轮实跑）**：
+   - 结果：`124 passed, 0 failed, 3 deselected`，耗时 `317.64s`（0:05:17）。
+   - 说明：当前测试集共 127 项（在 `CMD-040` 123 项基础上，由 `CMD-043` 新增 2 项泛化测试（1 项默认结构单测 + 1 项 `-m generalization`）与 `CMD-044` 在 `tests/test_solver.py` 追加 2 项 `solder_access` 确定性合成单测构成），默认选择 124 项，跳过 2 项 `slow` 压测与 1 项 `generalization` 长跑基线。
+4. **专项压测（`-m slow`，本轮实跑）**：
    - 命令：`uv run pytest -m slow -v -s --tb=short`（退出码：`0`）
-   - 结果：`2 passed, 0 failed, 121 deselected`，耗时 `143.12s`（0:02:23）。
-   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`[Cat2 30x40] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | status=partial time=13.443s drc=False unrouted=6 score=None`。
-   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`[Cat7 50-Random] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | success_rate=100.0% (50/50) partial_rate=0.0% (0/50) failed=0/50 crash_rate=0.0% p50=2.315s p95=3.060s drc_consistency=100.0%`。该统计为固定种子（`20261214..+49`）随机回归样本下的合成网表结果，不作为独立真实 EDA 泛化证明或用户采用意愿依据。
+   - 结果：`2 passed, 0 failed, 125 deselected`，耗时 `151.19s`（0:02:31）。
+   - `tests/test_matrix_stress.py::test_cat2_high_density_30x40_stress`：PASSED，`[Cat2 30x40] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | status=partial time=14.475s drc=False unrouted=6 score=None`。
+   - `tests/test_matrix_stress.py::test_cat7_random_50_circuits_stability`：PASSED，`[Cat7 50-Random] env=(cpu=AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD (16 cores), ram=13.9 GB) | success_rate=96.0% (48/50) partial_rate=4.0% (2/50) failed=0/50 crash_rate=0.0% p50=2.369s p95=3.213s drc_consistency=100.0%`。该统计为固定种子（`20261214..+49`）随机回归样本下的合成网表结果，不作为独立真实 EDA 泛化证明或用户采用意愿依据。
 
 ### 历史记录（旧测试记录）
+
+- **2027-01-01 `CMD-040` 基线**：默认回归 `121 passed, 0 failed, 2 deselected`（`271.32s`，总计 123 项）；`-m slow` 压测 `2 passed, 0 failed, 121 deselected`（`143.12s`，30×40 `partial unrouted=6 13.443s`，50 组随机 `100.0% (50/50)`、`p50=2.315s`、`p95=3.060s`、`drc_consistency=100.0%`）。
 
 - **2027-01-01 `CMD-039` 基线**：默认回归 `118 passed, 0 failed, 2 deselected`（`267.75s`，总计 120 项）；`-m slow` 压测沿用同日记录 `2 passed, 0 failed, 110 deselected`（`139.56s`，30×40 `partial unrouted=8 14.112s`，50 组随机 `100.0% (50/50)`、`p50=2.215s`、`p95=3.016s`）。
 

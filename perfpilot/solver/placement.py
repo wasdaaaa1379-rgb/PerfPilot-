@@ -14,10 +14,10 @@ import numpy as np
 
 from perfpilot import geometry_kernel as gk
 from perfpilot.models.board import BoardSpec
-from perfpilot.models.common import GridPoint, LocalSide, RectMM, RotationDeg
+from perfpilot.models.common import GridPoint, LocalSide, PointMM, RectMM, RotationDeg
 from perfpilot.models.layout import FailureReason, PlacementItem, StrategyProfile
 from perfpilot.models.netlist import ComponentInstance
-from perfpilot.models.parts import FootprintDef, MountingVariant, PartDefinition
+from perfpilot.models.parts import ApproachConeSide, FootprintDef, MountingVariant, PartDefinition
 from perfpilot.models.project import ProjectDocument, validate_pin_swap_map
 
 
@@ -147,7 +147,7 @@ def _candidate_pin_swaps(
     return swaps
 
 
-@dataclass
+@dataclass(slots=True)
 class _RotData:
     rot: RotationDeg
     rot_offsets: list[tuple[str, int, int]]
@@ -160,6 +160,7 @@ class _RotData:
     rot_body_local: list[tuple[float, float, float, float]]
     rot_court_local: tuple[float, float, float, float]
     rot_keepout_local: tuple[float, float, float, float] | None
+    rot_solder_zones_local: list[tuple[int, int, ApproachConeSide, float]]
     center_dx: float
     center_dy: float
 
@@ -177,7 +178,7 @@ class _CompMeta:
     rot_data: list[list[_RotData]]
 
 
-@dataclass
+@dataclass(slots=True)
 class _PlacedSlot:
     comp_idx: int
     var_idx: int
@@ -190,6 +191,7 @@ class _PlacedSlot:
     body_tuples: list[tuple[float, float, float, float]]
     court_tuple: tuple[float, float, float, float]
     keepout_tuple: tuple[float, float, float, float] | None
+    solder_zones_mm: tuple[tuple[float, float, ApproachConeSide, float], ...] = ()
 
 
 def _build_comp_meta(
@@ -247,6 +249,14 @@ def _build_comp_meta(
                 if var.clearance_keepout_mm is not None
                 else None
             )
+            rot_solder_zones_local = [
+                (
+                    *gk.rotate_grid_offset(z.pad_offset.x, z.pad_offset.y, rot),
+                    gk.rotate_approach_cone_side(z.approach_cone_side, rot),
+                    z.min_clear_radius_mm,
+                )
+                for z in var.solder_access_zones
+            ]
             var_rots.append(
                 _RotData(
                     rot=rot,
@@ -260,6 +270,7 @@ def _build_comp_meta(
                     rot_body_local=rot_body_local,
                     rot_court_local=rot_court_local,
                     rot_keepout_local=rot_keepout_local,
+                    rot_solder_zones_local=rot_solder_zones_local,
                     center_dx=0.5 * (min_dx + max_dx),
                     center_dy=0.5 * (min_dy + max_dy),
                 )
@@ -332,6 +343,381 @@ def _resolve_pin_coords(
     swap_map: Mapping[str, str],
 ) -> dict[str, tuple[int, int]]:
     return {lpin: phys_pts_xy[swap_map.get(lpin, lpin)] for lpin in logical_pins}
+
+
+def _translate_solder_zones_mm(
+    ox: int,
+    oy: int,
+    rdata: _RotData,
+    board: BoardSpec,
+    x_axes_mm: np.ndarray,
+    y_axes_mm: np.ndarray,
+) -> tuple[tuple[float, float, ApproachConeSide, float], ...]:
+    if not rdata.rot_solder_zones_local:
+        return ()
+    cols = board.cols
+    rows = board.rows
+    x_off = board.edge_margin_mm.left
+    y_off = board.edge_margin_mm.top
+    pitch = board.pitch_mm
+    out: list[tuple[float, float, ApproachConeSide, float]] = []
+    for dx, dy, rot_side, min_r in rdata.rot_solder_zones_local:
+        px = ox + dx
+        py = oy + dy
+        px_mm = float(x_axes_mm[px]) if 0 <= px < cols else (x_off + px * pitch)
+        py_mm = float(y_axes_mm[py]) if 0 <= py < rows else (y_off + py * pitch)
+        out.append((px_mm, py_mm, rot_side, min_r))
+    return tuple(out)
+
+
+def _count_directed_solder_blocks(
+    zones_mm: Sequence[tuple[float, float, ApproachConeSide, float]],
+    other_body_tuples: Sequence[tuple[float, float, float, float]],
+) -> int:
+    if not zones_mm or not other_body_tuples:
+        return 0
+    blocks = 0
+    for px_mm, py_mm, rot_side, min_r in zones_mm:
+        pad_r = min_r + 0.2
+        pad_pt_mm: PointMM | None = None
+        for x0, y0, x1, y1 in other_body_tuples:
+            if px_mm < x0 - pad_r or px_mm > x1 + pad_r or py_mm < y0 - pad_r or py_mm > y1 + pad_r:
+                continue
+            if pad_pt_mm is None:
+                pad_pt_mm = PointMM(x_mm=px_mm, y_mm=py_mm)
+            if gk.solder_access_zone_blocked_by_rect_mm(
+                pad_pt_mm,
+                rot_side,
+                min_r,
+                RectMM(x_min=x0, y_min=y0, x_max=x1, y_max=y1),
+            ):
+                blocks += 1
+                break
+    return blocks
+
+
+def _count_pair_solder_blocks(
+    zones_a: Sequence[tuple[float, float, ApproachConeSide, float]],
+    bodies_a: Sequence[tuple[float, float, float, float]],
+    zones_b: Sequence[tuple[float, float, ApproachConeSide, float]],
+    bodies_b: Sequence[tuple[float, float, float, float]],
+) -> int:
+    return (
+        _count_directed_solder_blocks(zones_a, bodies_b)
+        + _count_directed_solder_blocks(zones_b, bodies_a)
+    )
+
+
+def _count_slot_solder_blocks_fast(
+    sl: _PlacedSlot,
+    sl_list: Sequence[_PlacedSlot],
+    zoned_indices: Sequence[int],
+    max_zone_pad_r: float,
+    exclude_b: int = -1,
+) -> int:
+    if not zoned_indices:
+        return 0
+    ci_s = sl.comp_idx
+    my_zones = sl.solder_zones_mm
+    my_bodies = sl.body_tuples
+    total = 0
+    if my_zones:
+        for px_m, py_m, rot_side, min_r in my_zones:
+            pr = min_r + 0.2
+            px_lo = px_m - pr
+            px_hi = px_m + pr
+            py_lo = py_m - pr
+            py_hi = py_m + pr
+            pad_pt_mm: PointMM | None = None
+            for other in sl_list:
+                oi = other.comp_idx
+                if oi == ci_s or oi == exclude_b:
+                    continue
+                for bx0, by0, bx1, by1 in other.body_tuples:
+                    if bx1 < px_lo or bx0 > px_hi or by1 < py_lo or by0 > py_hi:
+                        continue
+                    if pad_pt_mm is None:
+                        pad_pt_mm = PointMM(x_mm=px_m, y_mm=py_m)
+                    if gk.solder_access_zone_blocked_by_rect_mm(
+                        pad_pt_mm,
+                        rot_side,
+                        min_r,
+                        RectMM(x_min=bx0, y_min=by0, x_max=bx1, y_max=by1),
+                    ):
+                        total += 1
+                        break
+    if my_bodies:
+        if len(my_bodies) == 1:
+            mbx0, mby0, mbx1, mby1 = my_bodies[0]
+        else:
+            mbx0 = my_bodies[0][0]
+            mby0 = my_bodies[0][1]
+            mbx1 = my_bodies[0][2]
+            mby1 = my_bodies[0][3]
+            for r_b in my_bodies[1:]:
+                if r_b[0] < mbx0:
+                    mbx0 = r_b[0]
+                if r_b[1] < mby0:
+                    mby0 = r_b[1]
+                if r_b[2] > mbx1:
+                    mbx1 = r_b[2]
+                if r_b[3] > mby1:
+                    mby1 = r_b[3]
+        eb_x0 = mbx0 - max_zone_pad_r
+        eb_y0 = mby0 - max_zone_pad_r
+        eb_x1 = mbx1 + max_zone_pad_r
+        eb_y1 = mby1 + max_zone_pad_r
+        for zi in zoned_indices:
+            if zi == ci_s or zi == exclude_b:
+                continue
+            oz = sl_list[zi].solder_zones_mm
+            if not oz:
+                continue
+            for px_z, py_z, rot_side, min_r in oz:
+                if eb_x0 <= px_z <= eb_x1 and eb_y0 <= py_z <= eb_y1:
+                    pr = min_r + 0.2
+                    pad_pt_mm = None
+                    for bx0, by0, bx1, by1 in my_bodies:
+                        if px_z < bx0 - pr or px_z > bx1 + pr or py_z < by0 - pr or py_z > by1 + pr:
+                            continue
+                        if pad_pt_mm is None:
+                            pad_pt_mm = PointMM(x_mm=px_z, y_mm=py_z)
+                        if gk.solder_access_zone_blocked_by_rect_mm(
+                            pad_pt_mm,
+                            rot_side,
+                            min_r,
+                            RectMM(x_min=bx0, y_min=by0, x_max=bx1, y_max=by1),
+                        ):
+                            total += 1
+                            break
+    return total
+
+
+def _total_solder_blocks_fast(
+    sl_list: Sequence[_PlacedSlot],
+    zoned_indices: Sequence[int],
+) -> int:
+    if not zoned_indices:
+        return 0
+    tot = 0
+    for zi in zoned_indices:
+        sl_z = sl_list[zi]
+        if not sl_z.solder_zones_mm:
+            continue
+        for oi, sl_o in enumerate(sl_list):
+            if oi == zi:
+                continue
+            tot += _count_directed_solder_blocks(sl_z.solder_zones_mm, sl_o.body_tuples)
+    return tot
+
+
+class _GreedySolderHalo:
+    """Compact 2D-bitboard spatial index for fast bidirectional solder_access_zones checking in greedy placement."""
+
+    __slots__ = (
+        "board",
+        "x_axes_mm",
+        "y_axes_mm",
+        "max_zone_pad_r",
+        "weight",
+        "x_off",
+        "y_off",
+        "inv_pitch",
+        "pad_x",
+        "pad_y",
+        "stride",
+        "body_halo_grid",
+        "zone_cell_grid",
+        "body_halo_bb",
+        "zone_bb",
+        "comp_masks",
+    )
+
+    def __init__(
+        self,
+        board: BoardSpec,
+        x_axes_mm: np.ndarray,
+        y_axes_mm: np.ndarray,
+        metas: Sequence[_CompMeta],
+        max_zone_pad_r: float,
+        weight: float,
+    ) -> None:
+        self.board = board
+        self.x_axes_mm = x_axes_mm
+        self.y_axes_mm = y_axes_mm
+        self.max_zone_pad_r = max_zone_pad_r
+        self.weight = weight
+        self.x_off = board.edge_margin_mm.left
+        self.y_off = board.edge_margin_mm.top
+        self.inv_pitch = 1.0 / max(1e-6, board.pitch_mm)
+        self.body_halo_grid: list[list[list[int]]] = [
+            [[] for _ in range(board.cols)] for _ in range(board.rows)
+        ]
+        self.zone_cell_grid: list[list[list[int]]] = [
+            [[] for _ in range(board.cols)] for _ in range(board.rows)
+        ]
+        self.body_halo_bb: int = 0
+        self.zone_bb: int = 0
+
+        inv_p = self.inv_pitch
+        raw_bounds: list[list[list[tuple[int, int, int, int]]]] = []
+        min_dx = 0
+        max_dx = 0
+        min_dy = 0
+        for m_b in metas:
+            v_b: list[list[tuple[int, int, int, int]]] = []
+            for v_rots in m_b.rot_data:
+                r_b: list[tuple[int, int, int, int]] = []
+                for rd_b in v_rots:
+                    min_rx0 = min(r[0] for r in rd_b.rot_body_local)
+                    min_ry0 = min(r[1] for r in rd_b.rot_body_local)
+                    max_rx1 = max(r[2] for r in rd_b.rot_body_local)
+                    max_ry1 = max(r[3] for r in rd_b.rot_body_local)
+                    bdx0 = math.floor((min_rx0 - max_zone_pad_r) * inv_p)
+                    bdx1 = math.ceil((max_rx1 + max_zone_pad_r) * inv_p)
+                    bdy0 = math.floor((min_ry0 - max_zone_pad_r) * inv_p)
+                    bdy1 = math.ceil((max_ry1 + max_zone_pad_r) * inv_p)
+                    if bdx0 < min_dx:
+                        min_dx = bdx0
+                    if bdx1 > max_dx:
+                        max_dx = bdx1
+                    if bdy0 < min_dy:
+                        min_dy = bdy0
+                    for zdx, zdy, _, _ in rd_b.rot_solder_zones_local:
+                        if zdx < min_dx:
+                            min_dx = zdx
+                        if zdx > max_dx:
+                            max_dx = zdx
+                        if zdy < min_dy:
+                            min_dy = zdy
+                    r_b.append((bdx0, bdx1, bdy0, bdy1))
+                v_b.append(r_b)
+            raw_bounds.append(v_b)
+
+        pad_x = max(1, -min_dx)
+        pad_y = max(1, -min_dy)
+        stride = board.cols + pad_x + max(0, max_dx) + 1
+        self.pad_x = pad_x
+        self.pad_y = pad_y
+        self.stride = stride
+
+        comp_masks: list[list[list[tuple[int, int]]]] = []
+        for mi, m_b in enumerate(metas):
+            v_masks: list[list[tuple[int, int]]] = []
+            for vi, v_rots in enumerate(m_b.rot_data):
+                r_masks: list[tuple[int, int]] = []
+                for ri, rd_b in enumerate(v_rots):
+                    z_mask = 0
+                    for zdx, zdy, _, _ in rd_b.rot_solder_zones_local:
+                        z_mask |= 1 << ((zdy + pad_y) * stride + (zdx + pad_x))
+                    bdx0, bdx1, bdy0, bdy1 = raw_bounds[mi][vi][ri]
+                    row_span = ((1 << (bdx1 - bdx0 + 1)) - 1) << (bdx0 + pad_x)
+                    b_mask = 0
+                    for bdy in range(bdy0, bdy1 + 1):
+                        b_mask |= row_span << ((bdy + pad_y) * stride)
+                    r_masks.append((z_mask, b_mask))
+                v_masks.append(r_masks)
+            comp_masks.append(v_masks)
+        self.comp_masks = comp_masks
+
+    def stamp(self, ci: int, sl: _PlacedSlot, rdata: _RotData) -> None:
+        cols = self.board.cols
+        rows = self.board.rows
+        pad_r = self.max_zone_pad_r
+        x_off = self.x_off
+        y_off = self.y_off
+        inv_p = self.inv_pitch
+        pad_x = self.pad_x
+        pad_y = self.pad_y
+        stride = self.stride
+        body_bb = self.body_halo_bb
+        for bx0, by0, bx1, by1 in sl.body_tuples:
+            gx0 = max(0, math.floor((bx0 - pad_r - x_off) * inv_p))
+            gx1 = min(cols - 1, math.ceil((bx1 + pad_r - x_off) * inv_p))
+            gy0 = max(0, math.floor((by0 - pad_r - y_off) * inv_p))
+            gy1 = min(rows - 1, math.ceil((by1 + pad_r - y_off) * inv_p))
+            if gx0 <= gx1 and gy0 <= gy1:
+                row_bits = ((1 << (gx1 - gx0 + 1)) - 1) << (gx0 + pad_x)
+                for gy in range(gy0, gy1 + 1):
+                    body_bb |= row_bits << ((gy + pad_y) * stride)
+                    row_h = self.body_halo_grid[gy]
+                    for gx in range(gx0, gx1 + 1):
+                        if ci not in row_h[gx]:
+                            row_h[gx].append(ci)
+        self.body_halo_bb = body_bb
+        if rdata.rot_solder_zones_local:
+            zone_bb = self.zone_bb
+            for dx, dy, _, _ in rdata.rot_solder_zones_local:
+                zx = sl.ox + dx
+                zy = sl.oy + dy
+                if 0 <= zx < cols and 0 <= zy < rows:
+                    zone_bb |= 1 << ((zy + pad_y) * stride + (zx + pad_x))
+                    if ci not in self.zone_cell_grid[zy][zx]:
+                        self.zone_cell_grid[zy][zx].append(ci)
+            self.zone_bb = zone_bb
+
+    def eval_penalty(
+        self,
+        comp_idx: int,
+        v_idx: int,
+        r_idx: int,
+        ox: int,
+        oy: int,
+        rdata: _RotData,
+        body_tuples: Sequence[tuple[float, float, float, float]],
+        slots: Sequence[_PlacedSlot | None],
+    ) -> float:
+        z_mask, b_mask = self.comp_masks[comp_idx][v_idx][r_idx]
+        stride = self.stride
+        shift = oy * stride + ox
+        if shift >= 0:
+            hit_a = ((self.body_halo_bb >> shift) & z_mask) if z_mask else 0
+            hit_b = ((self.zone_bb >> shift) & b_mask) if self.zone_bb else 0
+        else:
+            lsh = -shift
+            hit_a = ((self.body_halo_bb << lsh) & z_mask) if z_mask else 0
+            hit_b = ((self.zone_bb << lsh) & b_mask) if self.zone_bb else 0
+        if not (hit_a | hit_b):
+            return 0.0
+
+        sb_cnt = 0
+        pad_x = self.pad_x
+        pad_y = self.pad_y
+        if hit_a:
+            near_bodies: set[int] = set()
+            bhg = self.body_halo_grid
+            h = hit_a
+            while h:
+                lsb = h & -h
+                bpos = lsb.bit_length() - 1
+                gy = (bpos // stride) - pad_y + oy
+                gx = (bpos % stride) - pad_x + ox
+                near_bodies.update(bhg[gy][gx])
+                h ^= lsb
+            if near_bodies:
+                zones_mm = _translate_solder_zones_mm(
+                    ox, oy, rdata, self.board, self.x_axes_mm, self.y_axes_mm
+                )
+                for pi in near_bodies:
+                    osl = slots[pi]
+                    if osl is not None:
+                        sb_cnt += _count_directed_solder_blocks(zones_mm, osl.body_tuples)
+        if hit_b:
+            near_zones: set[int] = set()
+            zcg = self.zone_cell_grid
+            h = hit_b
+            while h:
+                lsb = h & -h
+                bpos = lsb.bit_length() - 1
+                gy = (bpos // stride) - pad_y + oy
+                gx = (bpos % stride) - pad_x + ox
+                near_zones.update(zcg[gy][gx])
+                h ^= lsb
+            for pi in near_zones:
+                osl = slots[pi]
+                if osl is not None:
+                    sb_cnt += _count_directed_solder_blocks(osl.solder_zones_mm, body_tuples)
+        return self.weight * sb_cnt if sb_cnt else 0.0
 
 
 def _slot_to_placement_item(meta: _CompMeta, slot: _PlacedSlot) -> PlacementItem:
@@ -413,6 +799,37 @@ def _slot_corner_escape_cells(
     return esc
 
 
+def _empty_cell_clean_fast(
+    cx: int,
+    cy: int,
+    my_n: int,
+    pin_net_list: list[list[int]],
+    hole_occ_list: list[list[int]],
+    cols: int,
+    rows: int,
+) -> bool:
+    if hole_occ_list[cy][cx] >= 0:
+        return False
+    row_n = pin_net_list[cy]
+    if cx > 0:
+        on = row_n[cx - 1]
+        if on >= 0 and on != my_n:
+            return False
+    if cx + 1 < cols:
+        on = row_n[cx + 1]
+        if on >= 0 and on != my_n:
+            return False
+    if cy > 0:
+        on = pin_net_list[cy - 1][cx]
+        if on >= 0 and on != my_n:
+            return False
+    if cy + 1 < rows:
+        on = pin_net_list[cy + 1][cx]
+        if on >= 0 and on != my_n:
+            return False
+    return True
+
+
 def _count_clean_pin_escapes(
     px: int,
     py: int,
@@ -427,13 +844,76 @@ def _count_clean_pin_escapes(
     require_empty_escape: bool = False,
 ) -> int:
     """Count clean zero-risk 2-step bare-wire escapes for a pin at (px, py) on net my_n."""
+    if my_pin_nets is None:
+        clean = 0
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nx_, ny_ = px + dx, py + dy
+            if not (0 <= nx_ < cols and 0 <= ny_ < rows):
+                continue
+            if hole_occ_list[ny_][nx_] >= 0:
+                if pin_net_list[ny_][nx_] == my_n:
+                    if not require_empty_escape:
+                        clean += 1
+                        if clean >= stop_at:
+                            return clean
+                    else:
+                        has_2nd_occ = False
+                        for bdx, bdy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                            bx, by = nx_ + bdx, ny_ + bdy
+                            if (bx, by) == (px, py) or not (0 <= bx < cols and 0 <= by < rows):
+                                continue
+                            if hole_occ_list[by][bx] >= 0:
+                                if pin_net_list[by][bx] == my_n:
+                                    has_2nd_occ = True
+                                    break
+                            elif _empty_cell_clean_fast(bx, by, my_n, pin_net_list, hole_occ_list, cols, rows):
+                                for cdx, cdy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                                    cx_, cy_ = bx + cdx, by + cdy
+                                    if (cx_, cy_) == (nx_, ny_) or (cx_, cy_) == (px, py):
+                                        continue
+                                    if not (0 <= cx_ < cols and 0 <= cy_ < rows):
+                                        continue
+                                    if hole_occ_list[cy_][cx_] >= 0:
+                                        if pin_net_list[cy_][cx_] == my_n:
+                                            has_2nd_occ = True
+                                            break
+                                    elif _empty_cell_clean_fast(cx_, cy_, my_n, pin_net_list, hole_occ_list, cols, rows):
+                                        has_2nd_occ = True
+                                        break
+                                if has_2nd_occ:
+                                    break
+                        if has_2nd_occ:
+                            clean += 1
+                            if clean >= stop_at:
+                                return clean
+                continue
+            if not _empty_cell_clean_fast(nx_, ny_, my_n, pin_net_list, hole_occ_list, cols, rows):
+                continue
+            has_2nd = False
+            for bdx, bdy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                bx, by = nx_ + bdx, ny_ + bdy
+                if (bx, by) == (px, py) or not (0 <= bx < cols and 0 <= by < rows):
+                    continue
+                if hole_occ_list[by][bx] >= 0:
+                    if pin_net_list[by][bx] == my_n:
+                        has_2nd = True
+                        break
+                elif _empty_cell_clean_fast(bx, by, my_n, pin_net_list, hole_occ_list, cols, rows):
+                    has_2nd = True
+                    break
+            if has_2nd:
+                clean += 1
+                if clean >= stop_at:
+                    return clean
+        return clean
+
     def _cell_net(x: int, y: int) -> int:
-        if my_pin_nets is not None and (x, y) in my_pin_nets:
+        if (x, y) in my_pin_nets:
             return my_pin_nets[(x, y)]
         return pin_net_list[y][x]
 
     def _cell_occ(x: int, y: int) -> bool:
-        if my_pin_nets is not None and (x, y) in my_pin_nets:
+        if (x, y) in my_pin_nets:
             return True
         return hole_occ_list[y][x] >= 0
 
@@ -762,6 +1242,9 @@ def place_components(
             body_tuples=body_tuples,
             court_tuple=court_tuple,
             keepout_tuple=keepout_tuple,
+            solder_zones_mm=_translate_solder_zones_mm(
+                lp.origin.x, lp.origin.y, rdata, board, x_axes_mm, y_axes_mm
+            ),
         )
         locked_slots_by_refdes[lp.refdes] = (meta, slot)
         for px, py in phys_pts_xy.values():
@@ -1544,6 +2027,16 @@ def place_components(
 
     channel_weight = 1.5 if strategy_profile == "easy_solder" else (0.4 if strategy_profile == "compact" else 1.0)
     adj_weight = 220.0 if strategy_profile == "easy_solder" else 140.0
+    solder_access_weight = 320.0
+    max_zone_pad_r = max(
+        (
+            z.min_clear_radius_mm + 0.2
+            for m in metas
+            for v in m.variants
+            for z in v.solder_access_zones
+        ),
+        default=0.0,
+    )
     is_multipin = [len(m.part.pins) >= 3 for m in metas]
     routable_net_idx_set = {n_idx for n_idx, _, _, _, _ in routable_nets}
     bare_only_multi_net_set = {
@@ -1617,6 +2110,9 @@ def place_components(
                 body_tuples=body_tuples,
                 court_tuple=court_tuple,
                 keepout_tuple=keepout_tuple,
+                solder_zones_mm=_translate_solder_zones_mm(
+                    pl.origin.x, pl.origin.y, rdata, board, x_axes_mm, y_axes_mm
+                ),
             )
             slots[m.idx] = slot
             for xy in phys_pts_xy.values():
@@ -1938,6 +2434,18 @@ def place_components(
         # Dynamic connectivity-aware ordering
         unplaced = {m.idx for m in metas if slots[m.idx] is None}
         placed_set = {m.idx for m in metas if slots[m.idx] is not None}
+        solder_halo: _GreedySolderHalo | None = (
+            _GreedySolderHalo(board, x_axes_mm, y_axes_mm, metas, max_zone_pad_r, solder_access_weight)
+            if max_zone_pad_r > 0.0
+            else None
+        )
+        if solder_halo is not None:
+            for pi_init in placed_set:
+                sl_init = slots[pi_init]
+                if sl_init is not None:
+                    solder_halo.stamp(
+                        pi_init, sl_init, metas[pi_init].rot_data[sl_init.var_idx][sl_init.rot_idx]
+                    )
         placed_courtyard_tuples: list[tuple[float, float, float, float]] = [
             slots[i].court_tuple for i in placed_set if slots[i] is not None
         ]
@@ -2049,6 +2557,10 @@ def place_components(
                 phys_pts_xy, body_tuples, court_tuple, keepout_tuple = chk
                 court_hits = gk.count_rect_overlaps_array(court_tuple, placed_courtyard_arr)
                 base_cost = channel_weight * rep_factor * (18.0 if spacious_large else 12.0) * court_hits
+                if solder_halo is not None:
+                    base_cost += solder_halo.eval_penalty(
+                        comp_idx, v_idx, r_idx, ox, oy, rdata, body_tuples, slots
+                    )
                 if spacious_large and breathing_pad_mm > 0.0 and placed_courtyard_arr.size:
                     exp_court = (
                         court_tuple[0] - breathing_pad_mm,
@@ -2627,8 +3139,15 @@ def place_components(
                     ],
                 )
 
+            best_rd = meta.rot_data[best_slot.var_idx][best_slot.rot_idx]
+            if best_rd.rot_solder_zones_local:
+                best_slot.solder_zones_mm = _translate_solder_zones_mm(
+                    best_slot.ox, best_slot.oy, best_rd, board, x_axes_mm, y_axes_mm
+                )
             slots[comp_idx] = best_slot
             placed_set.add(comp_idx)
+            if solder_halo is not None:
+                solder_halo.stamp(comp_idx, best_slot, best_rd)
             for xy in best_slot.phys_pts_xy.values():
                 hole_occ_grid[xy[1], xy[0]] = comp_idx
                 hole_occ_list_g[xy[1]][xy[0]] = comp_idx
@@ -2804,8 +3323,10 @@ def place_components(
                     if ba[0] < bb[2] and bb[0] < ba[2] and ba[1] < bb[3] and bb[1] < ba[3]:
                         energy += 2.5
 
-            # 3.3 Incremental O(k)-maintained foreign-net pin 4-adjacency & split dist-2 breathing
+            # 3.3 Incremental O(k)-maintained foreign-net pin 4-adjacency, split dist-2 breathing & solder_access_zones
             energy += adj_weight * cur_adj_pairs + cur_d2_cost
+            if cur_solder_blocks:
+                energy += solder_access_weight * cur_solder_blocks
 
             # 3.3a Corner-escape, anchor-adjacency & trapped-pin guards
             for sl in sl_list:
@@ -2820,10 +3341,10 @@ def place_components(
                             energy += 30.0
                 if len(sl.pin_coords) >= 4:
                     for (ex, ey), lpin_c in _slot_corner_escape_cells(sl.pin_coords, board.cols, board.rows):
-                        occ_e = int(hole_occ_grid[ey, ex])
+                        occ_e = hole_occ_list_sa[ey][ex]
                         if occ_e >= 0 and occ_e != sl.comp_idx:
                             c_net = pin_net_idx.get((sl.comp_idx, lpin_c), -1)
-                            o_net = int(pin_net_grid[ey, ex])
+                            o_net = pin_net_list_sa[ey][ex]
                             if c_net < 0 or o_net < 0 or o_net != c_net:
                                 energy += 65.0
                 if len(sl.pin_coords) <= 10:
@@ -3423,6 +3944,12 @@ def place_components(
                             d2_c += rm * w_o
             return adj_c, d2_c
 
+        zoned_possible_indices = [
+            m.idx
+            for m in metas
+            if any(bool(rd.rot_solder_zones_local) for v_rots in m.rot_data for rd in v_rots)
+        ]
+
         cur_adj_pairs = 0
         cur_d2_cost = 0.0
         for sl in cur_slots:
@@ -3431,6 +3958,7 @@ def place_components(
             cur_d2_cost += d_c
         cur_adj_pairs //= 2
         cur_d2_cost *= 0.5
+        cur_solder_blocks = _total_solder_blocks_fast(cur_slots, zoned_possible_indices)
 
         pin_net_list_sa = pin_net_grid.tolist()
         hole_occ_list_sa = hole_occ_grid.tolist()
@@ -3663,7 +4191,26 @@ def place_components(
                     body_tuples=body_tuples,
                     court_tuple=court_tuple,
                     keepout_tuple=keepout_tuple,
+                    solder_zones_mm=_translate_solder_zones_mm(
+                        new_ox, new_oy, rdata, board, x_axes_mm, y_axes_mm
+                    ),
                 )
+                old_solder_blocks = cur_solder_blocks
+                if zoned_possible_indices:
+                    old_sb_one = (
+                        _count_slot_solder_blocks_fast(
+                            old_sl, cur_slots, zoned_possible_indices, max_zone_pad_r
+                        )
+                        if old_solder_blocks > 0
+                        else 0
+                    )
+                    cur_solder_blocks = (
+                        old_solder_blocks
+                        - old_sb_one
+                        + _count_slot_solder_blocks_fast(
+                            new_sl, cur_slots, zoned_possible_indices, max_zone_pad_r
+                        )
+                    )
                 _set_grid_slot(new_sl, True)
                 cur_slots[ci] = new_sl
                 old_court_row = court_arr_cache[ci].copy()
@@ -3681,6 +4228,7 @@ def place_components(
                     _set_grid_slot(old_sl, True)
                     cur_slots[ci] = old_sl
                     court_arr_cache[ci] = old_court_row
+                    cur_solder_blocks = old_solder_blocks
 
             else:
                 # Two-component swap move
@@ -3743,6 +4291,9 @@ def place_components(
                     body_tuples=body_a,
                     court_tuple=court_a,
                     keepout_tuple=ko_a,
+                    solder_zones_mm=_translate_solder_zones_mm(
+                        nudge_ox, nudge_oy, ra, board, x_axes_mm, y_axes_mm
+                    ),
                 )
                 _set_grid_slot(new_a, True)
 
@@ -3804,7 +4355,45 @@ def place_components(
                     body_tuples=body_b,
                     court_tuple=court_b,
                     keepout_tuple=ko_b,
+                    solder_zones_mm=_translate_solder_zones_mm(
+                        nudge_bx, nudge_by, rb, board, x_axes_mm, y_axes_mm
+                    ),
                 )
+                old_solder_blocks = cur_solder_blocks
+                if zoned_possible_indices:
+                    old_ab_sb = (
+                        (
+                            _count_slot_solder_blocks_fast(
+                                old_a, cur_slots, zoned_possible_indices, max_zone_pad_r, exclude_b=cb
+                            )
+                            + _count_slot_solder_blocks_fast(
+                                old_b, cur_slots, zoned_possible_indices, max_zone_pad_r, exclude_b=ca
+                            )
+                            + _count_pair_solder_blocks(
+                                old_a.solder_zones_mm,
+                                old_a.body_tuples,
+                                old_b.solder_zones_mm,
+                                old_b.body_tuples,
+                            )
+                        )
+                        if old_solder_blocks > 0
+                        else 0
+                    )
+                    new_ab_sb = (
+                        _count_slot_solder_blocks_fast(
+                            new_a, cur_slots, zoned_possible_indices, max_zone_pad_r, exclude_b=cb
+                        )
+                        + _count_slot_solder_blocks_fast(
+                            new_b, cur_slots, zoned_possible_indices, max_zone_pad_r, exclude_b=ca
+                        )
+                        + _count_pair_solder_blocks(
+                            new_a.solder_zones_mm,
+                            new_a.body_tuples,
+                            new_b.solder_zones_mm,
+                            new_b.body_tuples,
+                        )
+                    )
+                    cur_solder_blocks = old_solder_blocks - old_ab_sb + new_ab_sb
                 _set_grid_slot(new_b, True)
                 cur_slots[ca] = new_a
                 cur_slots[cb] = new_b
@@ -3829,6 +4418,7 @@ def place_components(
                     cur_slots[cb] = old_b
                     court_arr_cache[ca] = old_court_a
                     court_arr_cache[cb] = old_court_b
+                    cur_solder_blocks = old_solder_blocks
 
             temp *= cooling
 
@@ -3844,6 +4434,7 @@ def place_components(
         cur_d2_cost = 0.0
         for sl in cur_slots:
             _set_grid_slot(sl, True)
+        cur_solder_blocks = _total_solder_blocks_fast(cur_slots, zoned_possible_indices)
         all_body_arr, body_own, all_keepout_arr, keepout_own = _rebuild_rect_arrays(cur_slots)
         court_arr_cache = gk.rect_tuples_to_array([sl.court_tuple for sl in cur_slots])
         cur_energy = _compute_energy(cur_slots)
@@ -3863,6 +4454,15 @@ def place_components(
 
                 best_local_sl: _PlacedSlot | None = None
                 best_local_e = cur_energy - 1e-6
+                base_sb_ci = (
+                    _count_slot_solder_blocks_fast(
+                        old_sl, cur_slots, zoned_possible_indices, max_zone_pad_r
+                    )
+                    if (zoned_possible_indices and cur_solder_blocks > 0)
+                    else 0
+                )
+                saved_solder_blocks = cur_solder_blocks
+                best_local_sb = cur_solder_blocks
 
                 old_rd_p = meta.rot_data[old_sl.var_idx][old_sl.rot_idx]
                 cand_moves: list[tuple[int, int, int, int]] = []
@@ -3908,7 +4508,18 @@ def place_components(
                         body_tuples=body_tuples,
                         court_tuple=court_tuple,
                         keepout_tuple=keepout_tuple,
+                        solder_zones_mm=_translate_solder_zones_mm(
+                            nx_, ny_, rdata, board, x_axes_mm, y_axes_mm
+                        ),
                     )
+                    if zoned_possible_indices:
+                        cur_solder_blocks = (
+                            saved_solder_blocks
+                            - base_sb_ci
+                            + _count_slot_solder_blocks_fast(
+                                cand_sl, cur_slots, zoned_possible_indices, max_zone_pad_r
+                            )
+                        )
                     _set_grid_slot(cand_sl, True)
                     cur_slots[ci] = cand_sl
                     old_crow = court_arr_cache[ci].copy()
@@ -3919,17 +4530,21 @@ def place_components(
                     if cand_e < best_local_e:
                         best_local_e = cand_e
                         best_local_sl = cand_sl
+                        best_local_sb = cur_solder_blocks
+                    cur_solder_blocks = saved_solder_blocks
 
                 if best_local_sl is not None:
                     _set_grid_slot(best_local_sl, True)
                     cur_slots[ci] = best_local_sl
                     court_arr_cache[ci] = best_local_sl.court_tuple
+                    cur_solder_blocks = best_local_sb
                     all_body_arr, body_own, all_keepout_arr, keepout_own = _rebuild_rect_arrays(cur_slots)
                     cur_energy = best_local_e
                     improved = True
                 else:
                     _set_grid_slot(old_sl, True)
                     cur_slots[ci] = old_sl
+                    cur_solder_blocks = saved_solder_blocks
             if not improved:
                 break
 

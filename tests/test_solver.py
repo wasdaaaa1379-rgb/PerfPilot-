@@ -2295,6 +2295,278 @@ def test_fast_metrics_and_estimate_match_drc_and_ignore_stale_physical_segments(
     assert est_fl_br < est_fl
 
 
+def test_placement_avoids_solder_access_body_obstruction() -> None:
+    """Automatic solver avoids placing wide-body parts over axial solder_access_zones."""
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.engine import _count_solder_access_body_blocks
+
+    board = get_board_preset("perf_5x7cm")
+    nl = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="J1",
+                    part_def_id="conn_header_2p",
+                    footprint_id="header_1x2",
+                    value="PWR",
+                    role_hint="connector",
+                    header_interface_mode="mated_plug",
+                ),
+                ComponentInstance(
+                    refdes="RV1",
+                    part_def_id="trimmer_pot",
+                    footprint_id="trimmer_3296",
+                    value="10k",
+                ),
+                ComponentInstance(
+                    refdes="R1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="4.7k",
+                ),
+                ComponentInstance(
+                    refdes="R2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="4.7k",
+                ),
+                ComponentInstance(
+                    refdes="D1",
+                    part_def_id="diode_1n4148",
+                    footprint_id="axial_diode_do35",
+                    value="1N4148",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="VIN",
+                    name="VIN",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="1"),
+                        NetNode(refdes="RV1", logical_pin="1"),
+                        NetNode(refdes="R1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VREF",
+                    name="VREF",
+                    net_class="analog_sensitive",
+                    nodes=[
+                        NetNode(refdes="RV1", logical_pin="2"),
+                        NetNode(refdes="R1", logical_pin="2"),
+                        NetNode(refdes="D1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VCLAMP",
+                    name="VCLAMP",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="D1", logical_pin="2"),
+                        NetNode(refdes="R2", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="2"),
+                        NetNode(refdes="RV1", logical_pin="3"),
+                        NetNode(refdes="R2", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(nl)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-solder-access-avoidance",
+        name="test-solder-access-avoidance",
+        created_at="2027-01-01T00:00:00+08:00",
+        updated_at="2027-01-01T00:00:00+08:00",
+        board=board,
+        netlist=nl,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(),
+    )
+
+    cand = solve_project(proj, strategy_profile="easy_solder", timeout_sec=10.0, seed=42)
+    assert cand.solve_status == "success"
+    assert not cand.routing.unrouted_nets
+    assert cand.evaluation.software_solderable is True
+    assert not any(v.severity == "error" for v in cand.evaluation.violations)
+    body_blocks, _ = _count_solder_access_body_blocks(proj, cand.placements)
+    assert body_blocks == 0
+    assert not any(v.code == "solder_access_blocked" for v in cand.evaluation.violations)
+    _attach_and_validate(proj, cand)
+
+
+def test_polish_eliminates_solder_access_body_obstruction() -> None:
+    """_polish_placement_by_routing shifts/rotates parts to eliminate solder_access_blocked while staying routed."""
+    import time
+
+    from perfpilot.ingestion import apply_confirm_verified
+    from perfpilot.library import get_board_preset, resolve_libraries_for_netlist
+    from perfpilot.models.common import SCHEMA_VERSION
+    from perfpilot.models.constraints import DesignConstraints, LockedPlacement
+    from perfpilot.models.netlist import CanonicalNetlist, ComponentInstance, NetDef, NetNode
+    from perfpilot.solver.engine import (
+        _count_solder_access_body_blocks,
+        _make_candidate,
+        _polish_placement_by_routing,
+    )
+    from perfpilot.solver.router import route_board
+
+    board = get_board_preset("perf_5x7cm")
+    nl = apply_confirm_verified(
+        CanonicalNetlist(
+            source_type="manual",
+            components=[
+                ComponentInstance(
+                    refdes="J1",
+                    part_def_id="conn_header_2p",
+                    footprint_id="header_1x2",
+                    value="PWR",
+                    role_hint="connector",
+                    header_interface_mode="mated_plug",
+                ),
+                ComponentInstance(
+                    refdes="RV1",
+                    part_def_id="trimmer_pot",
+                    footprint_id="trimmer_3296",
+                    value="10k",
+                ),
+                ComponentInstance(
+                    refdes="R1",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="10k",
+                ),
+                ComponentInstance(
+                    refdes="R2",
+                    part_def_id="res_generic",
+                    footprint_id="axial_0.25w",
+                    value="10k",
+                ),
+            ],
+            nets=[
+                NetDef(
+                    net_id="VIN",
+                    name="VIN",
+                    net_class="power",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="1"),
+                        NetNode(refdes="RV1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VREF",
+                    name="VREF",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="RV1", logical_pin="2"),
+                        NetNode(refdes="R1", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="VOUT",
+                    name="VOUT",
+                    net_class="signal",
+                    nodes=[
+                        NetNode(refdes="R1", logical_pin="2"),
+                        NetNode(refdes="R2", logical_pin="1"),
+                    ],
+                    verified_by_user=True,
+                ),
+                NetDef(
+                    net_id="GND",
+                    name="GND",
+                    net_class="ground",
+                    nodes=[
+                        NetNode(refdes="J1", logical_pin="2"),
+                        NetNode(refdes="RV1", logical_pin="3"),
+                        NetNode(refdes="R2", logical_pin="2"),
+                    ],
+                    verified_by_user=True,
+                ),
+            ],
+        )
+    )
+    parts, fps = resolve_libraries_for_netlist(nl)
+    proj = ProjectDocument(
+        schema_version=SCHEMA_VERSION,
+        project_id="test-polish-solder-access-fix",
+        name="test-polish-solder-access-fix",
+        created_at="2027-01-01T00:00:00+08:00",
+        updated_at="2027-01-01T00:00:00+08:00",
+        board=board,
+        netlist=nl,
+        parts=parts,
+        footprints=fps,
+        constraints=DesignConstraints(
+            locked_placements=[
+                LockedPlacement(refdes="J1", variant_id="standard", origin={"x": 1, "y": 7}, rotation=0),
+                LockedPlacement(refdes="RV1", variant_id="standard", origin={"x": 5, "y": 7}, rotation=0),
+            ],
+        ),
+    )
+
+    # Place R1 at (8, 7) right beside RV1 (pins at x=5..7, body extends +2.2mm past x=7):
+    # no body-to-body collision (R1 body begins +0.9mm right of x=8), but R1 pad (8, 7) is 0.34mm < 1.2mm from RV1.
+    base_pls = [
+        _build_manual_placement_item(proj, "J1", 1, 7, rotation=0, is_locked=True),
+        _build_manual_placement_item(proj, "RV1", 5, 7, rotation=0, is_locked=True),
+        _build_manual_placement_item(proj, "R1", 8, 7, rotation=0, is_locked=False),
+        _build_manual_placement_item(proj, "R2", 9, 11, rotation=0, is_locked=False),
+    ]
+    base_rt = route_board(proj, base_pls, strategy_profile="easy_solder", seed=42, max_rr_rounds=3)
+    assert not base_rt.unrouted_nets
+    base_cand = _make_candidate(
+        project=proj,
+        candidate_id="cand_solder_blocked_base",
+        strategy_profile="easy_solder",
+        solve_status="success",
+        placements=base_pls,
+        routing=base_rt,
+        failure_reasons=[],
+    )
+    assert base_cand.evaluation.software_solderable is True
+    init_blocks, init_refs = _count_solder_access_body_blocks(proj, base_cand.placements)
+    assert init_blocks >= 1 and {"R1", "RV1"} <= init_refs
+    assert any(v.code == "solder_access_blocked" for v in base_cand.evaluation.violations)
+
+    polished = _polish_placement_by_routing(
+        project=proj,
+        base_cand=base_cand,
+        strategy_profile="easy_solder",
+        seed=42,
+        hard_deadline=time.monotonic() + 8.0,
+    )
+    assert polished is not None, "Expected polish to return a candidate that eliminates solder_access_blocked"
+    assert not polished.routing.unrouted_nets
+    assert polished.evaluation.software_solderable is True
+    assert not any(v.severity == "error" for v in polished.evaluation.violations)
+    final_blocks, _ = _count_solder_access_body_blocks(proj, polished.placements)
+    assert final_blocks == 0
+    assert not any(v.code == "solder_access_blocked" for v in polished.evaluation.violations)
+
+
+
 
 
 

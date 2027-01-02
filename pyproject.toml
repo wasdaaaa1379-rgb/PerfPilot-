@@ -27,5 +27,6 @@ testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
     "slow: long-running high-density (30x40) and 50-seed random stability stress tests",
+    "generalization: independent unseen-circuit generalization benchmark suite (15 circuits)",
 ]
-addopts = "-m 'not slow'"
+addopts = "-m 'not slow and not generalization'"

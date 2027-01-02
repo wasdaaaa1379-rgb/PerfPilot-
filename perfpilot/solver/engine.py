@@ -279,6 +279,56 @@ def _fast_estimate_routing_score(
     return score
 
 
+def _count_solder_access_body_blocks(
+    project: ProjectDocument,
+    placements: Sequence[PlacementItem],
+) -> tuple[int, set[str]]:
+    """Count body-to-solder_access_zone obstructions and involved refdes (exact parity with DRC)."""
+    board = project.board
+    comp_by_refdes = {c.refdes: c for c in project.netlist.components}
+    footprints = project.footprints
+    count = 0
+    involved: set[str] = set()
+    for pl in placements:
+        comp = comp_by_refdes.get(pl.refdes)
+        if comp is None or comp.footprint_id not in footprints:
+            continue
+        fp = footprints[comp.footprint_id]
+        variant = next((v for v in fp.mounting_variants if v.variant_id == pl.variant_id), None)
+        if variant is None or not variant.solder_access_zones:
+            continue
+        for zone in variant.solder_access_zones:
+            pad_pt = gk.place_local_pin_to_grid(
+                pl.origin, zone.pad_offset.x, zone.pad_offset.y, pl.rotation
+            )
+            pad_mm = gk.grid_to_mm(pad_pt, board)
+            rot_side = gk.rotate_approach_cone_side(zone.approach_cone_side, pl.rotation)
+            pad_r = zone.min_clear_radius_mm + 0.2
+            px_mm, py_mm = pad_mm.x_mm, pad_mm.y_mm
+            for other_pl in placements:
+                if other_pl.refdes == pl.refdes:
+                    continue
+                blocked = False
+                for rect in other_pl.occupied_body_rects_mm:
+                    if (
+                        px_mm < rect.x_min - pad_r
+                        or px_mm > rect.x_max + pad_r
+                        or py_mm < rect.y_min - pad_r
+                        or py_mm > rect.y_max + pad_r
+                    ):
+                        continue
+                    if gk.solder_access_zone_blocked_by_rect_mm(
+                        pad_mm, rot_side, zone.min_clear_radius_mm, rect
+                    ):
+                        blocked = True
+                        break
+                if blocked:
+                    count += 1
+                    involved.add(pl.refdes)
+                    involved.add(other_pl.refdes)
+    return count, involved
+
+
 def _solver_candidate_rank_key(
     project: ProjectDocument,
     cand: LayoutCandidate,
@@ -298,7 +348,7 @@ def _solver_candidate_rank_key(
     small_board_craft: bool | None = None,
     hdr_soft_penalty: bool = False,
     include_bare_bends_tie: bool = False,
-) -> tuple[bool, int, int, int, int, int, int, int, int, int, float, int, int, int, float]:
+) -> tuple[bool, int, int, int, int, int, int, int, int, int, int, float, int, int, int, float]:
     """Unified solver candidate rank key backed by scoring.compute_craft_tiebreak_score."""
     ev = cand.evaluation
     m = ev.metrics
@@ -375,6 +425,8 @@ def _solver_candidate_rank_key(
     if hdr_soft_penalty and bare_hdr_groups:
         sc_adj -= 0.15 * hdr_ex3 + 0.15 * hdr_perp
 
+    solder_blk_cnt = sum(1 for v in ev.violations if v.code == "solder_access_blocked")
+
     return (
         ev.software_solderable,
         zero_br,
@@ -386,6 +438,7 @@ def _solver_candidate_rank_key(
         ok_pen,
         1 if hdr_w5 else 0,
         -hdr_ex5,
+        -solder_blk_cnt,
         sc_adj,
         -ok_cnt,
         -jp_cnt,
@@ -1061,6 +1114,10 @@ def solve_project(
             bare_hdr_groups_sp, polish_base.placements, edge_pref_map_sp
         )[0]
     )
+    polish_base_solder_blocked = bool(
+        polish_base is not None
+        and any(v.code == "solder_access_blocked" for v in polish_base.evaluation.violations)
+    )
     if (
         n_comp < 25
         and polish_base is not None
@@ -1069,6 +1126,7 @@ def solve_project(
             polish_base.evaluation.overall_score < 96.0
             or polish_base.evaluation.metrics.bottom_ok_wire_count > 1
             or polish_base_hdr_stretched
+            or polish_base_solder_blocked
         )
         and time.monotonic() < hard_deadline - min_polish_rem
     ):
@@ -1612,7 +1670,7 @@ def _polish_placement_by_routing(
 
     def _cand_rank_key(
         c: LayoutCandidate,
-    ) -> tuple[bool, int, int, int, int, int, int, int, int, int, float, int, int, int, float]:
+    ) -> tuple[bool, int, int, int, int, int, int, int, int, int, int, float, int, int, int, float]:
         return _solver_candidate_rank_key(
             project,
             c,
@@ -1703,6 +1761,8 @@ def _polish_placement_by_routing(
         pass_improved = False
         rerank_now = False
         trouble: dict[str, float] = {c.refdes: 0.0 for c in netlist.components if c.refdes not in locked_set}
+        _pass_sb_cnt, pass_solder_blk_refs = _count_solder_access_body_blocks(project, best_cand.placements)
+        solder_blk_viol_refs: set[str] = set()
         for viol in best_cand.evaluation.violations:
             if viol.code == "routing_solder_bridge_risk":
                 for ref in viol.involved_refdes:
@@ -1712,6 +1772,18 @@ def _polish_placement_by_routing(
                     for ref in net_comps.get(nid, ()):
                         if ref in trouble:
                             trouble[ref] += 20.0
+            elif viol.code == "solder_access_blocked":
+                for ref in viol.involved_refdes:
+                    if ref in trouble:
+                        trouble[ref] += 45.0
+                        solder_blk_viol_refs.add(ref)
+                for nid in viol.involved_nets:
+                    for ref in net_comps.get(nid, ()):
+                        if ref in trouble:
+                            trouble[ref] += 18.0
+        for ref in pass_solder_blk_refs:
+            if ref in trouble and ref not in solder_blk_viol_refs:
+                trouble[ref] += 45.0
         ok_end_coords: list[tuple[int, int]] = []
         ok_w_boost = 12.0 if (len(netlist.components) <= 18 and len(best_cand.routing.bottom_insulated_wires) > 2) else 4.0
         for okw in best_cand.routing.bottom_insulated_wires:
@@ -1840,7 +1912,7 @@ def _polish_placement_by_routing(
             ranked_refs = sorted(
                 trouble.keys(),
                 key=lambda r: (
-                    0 if len(project.parts[comp_by_refdes[r].part_def_id].pins) <= 8 else 1,
+                    0 if (len(project.parts[comp_by_refdes[r].part_def_id].pins) <= 8 or r in pass_solder_blk_refs) else 1,
                     -trouble[r],
                     r,
                 ),
@@ -2207,6 +2279,48 @@ def _polish_placement_by_routing(
                     if hdr_pull_props:
                         proposals = [*hdr_pull_props, *proposals]
 
+            cur_sb_cnt, cur_sb_refs = _count_solder_access_body_blocks(project, cur_pls)
+            if cur_sb_cnt > 0 and ref in cur_sb_refs:
+                for dx_sb, dy_sb in (
+                    (-1, 0),
+                    (1, 0),
+                    (0, -1),
+                    (0, 1),
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                    (1, 1),
+                    (-2, 0),
+                    (2, 0),
+                    (0, -2),
+                    (0, 2),
+                ):
+                    cand_sb = _try_build_item(
+                        pl_old.variant_id,
+                        pl_old.origin.x + dx_sb,
+                        pl_old.origin.y + dy_sb,
+                        pl_old.rotation,
+                        pl_old.pin_swap_map,
+                    )
+                    if cand_sb is not None:
+                        proposals.append(cand_sb)
+                if not preserve_dip_rot:
+                    for dr_sb in (90, 270, 180):
+                        nrot_sb: RotationDeg = ((pl_old.rotation + dr_sb) % 360)  # type: ignore[assignment]
+                        ncx_sb, ncy_sb = _var_rot_center(cur_var, nrot_sb)
+                        ox_sb = pl_old.origin.x + round(old_cx - ncx_sb)
+                        oy_sb = pl_old.origin.y + round(old_cy - ncy_sb)
+                        for dx_sb, dy_sb in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            cand_sb_r = _try_build_item(
+                                pl_old.variant_id,
+                                ox_sb + dx_sb,
+                                oy_sb + dy_sb,
+                                nrot_sb,
+                                pl_old.pin_swap_map,
+                            )
+                            if cand_sb_r is not None:
+                                proposals.append(cand_sb_r)
+
             seen_props: set[tuple[str, int, int, int, tuple[tuple[str, str], ...]]] = {
                 (pl_old.variant_id, pl_old.origin.x, pl_old.origin.y, pl_old.rotation, tuple(sorted(pl_old.pin_swap_map.items())))
             }
@@ -2232,8 +2346,11 @@ def _polish_placement_by_routing(
                 and best_cand.evaluation.metrics is not None
                 and best_cand.evaluation.metrics.max_decoupling_dist_grids <= 1.0
             )
-            valid_props: list[PlacementItem] = []
+            solder_improving_props: list[tuple[int, PlacementItem]] = []
+            solder_neutral_props: list[PlacementItem] = []
+            solder_improving_prop_ids: set[int] = set()
             hdr_tightening_prop_ids: set[int] = set()
+            scan_all_for_solder = cur_sb_cnt > 0 and ref in cur_sb_refs
             for prop in dedup_props:
                 if ep_p is not None and ep_p.preferred_edge != "any":
                     pxs_p = [pt.x for pt in prop.pin_grid_map.values()]
@@ -2286,9 +2403,28 @@ def _polish_placement_by_routing(
                             continue
                         if new_g_ex5 < cur_g_ex5:
                             hdr_tightening_prop_ids.add(id(prop))
-                valid_props.append(prop)
-                if len(valid_props) >= prop_lim:
+                trial_sb_pls = list(cur_pls)
+                trial_sb_pls[idx_c] = prop
+                prop_sb_cnt, _ = _count_solder_access_body_blocks(project, trial_sb_pls)
+                if cur_sb_cnt == 0:
+                    if prop_sb_cnt > 0:
+                        continue
+                    solder_neutral_props.append(prop)
+                else:
+                    if prop_sb_cnt > cur_sb_cnt:
+                        continue
+                    if prop_sb_cnt < cur_sb_cnt:
+                        solder_improving_prop_ids.add(id(prop))
+                        solder_improving_props.append((prop_sb_cnt, prop))
+                    else:
+                        solder_neutral_props.append(prop)
+                if not scan_all_for_solder and len(solder_neutral_props) >= prop_lim:
                     break
+            if solder_improving_props:
+                solder_improving_props.sort(key=lambda item: item[0])
+                valid_props = ([p for _, p in solder_improving_props] + solder_neutral_props)[:prop_lim]
+            else:
+                valid_props = solder_neutral_props[:prop_lim]
 
             for prop in valid_props:
                 if time.monotonic() >= polish_stop_dl:
@@ -2329,9 +2465,10 @@ def _polish_placement_by_routing(
                     cur_best_dec = best_cand.evaluation.metrics.max_decoupling_dist_grids if best_cand.evaluation.metrics else 0.0
                     tightening_prox = bool(prox_rule_map and cur_best_dec > 1.0 and ref in prox_rule_map)
                     tightening_hdr_pair = bool(gid_r is not None and id(prop) in hdr_tightening_prop_ids)
+                    reducing_solder_blk = bool(id(prop) in solder_improving_prop_ids)
                     trial_ok = len(trial_rt.bottom_insulated_wires)
                     trial_jp = len(trial_rt.top_insulated_jumpers)
-                    if not tightening_prox and not tightening_hdr_pair:
+                    if not tightening_prox and not tightening_hdr_pair and not reducing_solder_blk:
                         if cur_best_br == 0 and trial_ok > max(cur_best_ok, ok_target):
                             continue
                         if cur_best_br == 0 and trial_ok > cur_best_ok and trial_jp >= cur_best_jp:
@@ -2376,6 +2513,7 @@ def _polish_placement_by_routing(
                         if bare_hdr_groups
                         else 0
                     )
+                    new_sb_cnt, _ = _count_solder_access_body_blocks(project, trial_cand.placements)
                     best_cand = trial_cand
                     best_key = t_key
                     best_est_sc = max(best_est_sc, trial_cand.evaluation.overall_score or 0.0)
@@ -2384,6 +2522,7 @@ def _polish_placement_by_routing(
                     rerank_now = (
                         (len(netlist.components) <= 18 and (new_ok_cnt < prev_ok_cnt or new_dec > prev_dec))
                         or (new_hdr_ex5 < prev_hdr_ex5)
+                        or (new_sb_cnt < cur_sb_cnt)
                     )
                     break
 
